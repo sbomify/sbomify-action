@@ -9,6 +9,7 @@ report.
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -19,6 +20,7 @@ from sbomify_action._upload.documents import MAX_DOCUMENT_SIZE
 from sbomify_action._upload.documents import upload_document as upload_document_input
 from sbomify_action.cli.main import SBOMIFY_PRODUCTION_API, build_config, run_pipeline
 from sbomify_action.exceptions import AuthError
+from sbomify_action.logging_config import logger
 from sbomify_action.sbomify_api import SbomifyApiClient
 from sbomify_action.upload import upload_document
 
@@ -405,6 +407,53 @@ def test_pipeline_exits_nonzero_on_upload_failure(pdf, monkeypatch, tmp_path):
             run_pipeline(config)
 
     assert exc.value.code == 1
+
+
+def _error_records(config) -> list[logging.LogRecord]:
+    """Run the pipeline and return the error-level records it logged."""
+    records: list[logging.LogRecord] = []
+
+    class _Grab(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    handler = _Grab(level=logging.ERROR)
+    logger.addHandler(handler)
+    try:
+        with pytest.raises(SystemExit) as exc:
+            run_pipeline(config)
+    finally:
+        logger.removeHandler(handler)
+    assert exc.value.code == 1
+    return records
+
+
+def test_pipeline_duplicate_document_is_a_user_error(pdf, monkeypatch, tmp_path):
+    """GITHUB-ACTION-W7 … WD: re-uploading a published name/version was reported as a defect."""
+    config = _doc_config(pdf, monkeypatch, tmp_path)
+    detail = "Failed to upload document. [409] - Document 'Access Control Policy' with version '1.0' already exists"
+
+    with patch("sbomify_action.cli.main.upload_document") as upload:
+        upload.return_value = DocumentUploadResult(success=False, error_message=detail, error_code="DUPLICATE_ARTIFACT")
+        records = _error_records(config)
+
+    assert len(records) == 1
+    assert getattr(records[0], "sbomify_user_error", False)
+    assert detail in records[0].getMessage()
+    assert "DOCUMENT_VERSION" in records[0].getMessage()
+
+
+def test_pipeline_other_document_failures_still_reach_sentry(pdf, monkeypatch, tmp_path):
+    config = _doc_config(pdf, monkeypatch, tmp_path)
+
+    with patch("sbomify_action.cli.main.upload_document") as upload:
+        upload.return_value = DocumentUploadResult(
+            success=False, error_message="Failed to upload document. [500]", error_code=None
+        )
+        records = _error_records(config)
+
+    assert len(records) == 1
+    assert not getattr(records[0], "sbomify_user_error", False)
 
 
 def test_pipeline_tags_document_into_release(pdf, monkeypatch, tmp_path):
