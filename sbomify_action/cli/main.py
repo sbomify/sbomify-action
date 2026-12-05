@@ -2157,7 +2157,18 @@ def _run_document_pipeline(config: "Config") -> None:
     if not result.success:
         if result.error_code == "COMPONENT_NOT_FOUND":
             print_component_not_found_error(config.component_id)
-        logger.error(f"Document upload failed: {result.error_message}")
+        if result.error_code == "DUPLICATE_ARTIFACT":
+            # This name and version is already published: the normal outcome of
+            # re-running a workflow without bumping DOCUMENT_VERSION, as with a
+            # duplicate SBOM. The run still fails so nothing looks published
+            # that wasn't, but it is the user's to fix, not a defect.
+            logger.error(
+                f"Document upload failed: {result.error_message}. "
+                "Set a new DOCUMENT_VERSION to publish a new revision.",
+                extra=USER_ERROR,
+            )
+        else:
+            logger.error(f"Document upload failed: {result.error_message}")
         _log_step_end(1, success=False)
         sys.exit(1)
 
