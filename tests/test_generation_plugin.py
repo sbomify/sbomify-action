@@ -1377,6 +1377,9 @@ class TestDockerImageNotFoundDetection(unittest.TestCase):
             "GET https://ghcr.io/v2/org/app/manifests/1.0: UNAUTHORIZED: authentication required",
             "denied: requested access to the resource is denied",
             "no basic auth credentials",
+            # GitLab's registry, pulled directly by syft
+            "  - oci-registry: failed to get image descriptor from registry: GET https://gitlab.com/jwt/auth"
+            "?scope=repository%3Agroup%2Fapp%3Apull&service=container_registry: DENIED: access forbidden",
         ]
         for stderr in refusals:
             with self.subTest(stderr=stderr):

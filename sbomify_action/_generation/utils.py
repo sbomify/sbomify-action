@@ -413,6 +413,8 @@ DOCKER_IMAGE_NOT_FOUND_PATTERNS = [
     r"unauthorized to access repository",
     r"denied: requested access to the resource is denied",
     r"no basic auth credentials",
+    # GitLab's container registry refusing the pull token.
+    r"denied: access forbidden",
 ]
 
 
