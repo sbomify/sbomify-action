@@ -444,8 +444,11 @@ _DOCKER_DAEMON_LINE_PATTERNS = [
 # A request to the registry API (``/v2/`` in the distribution spec). It names
 # the registry outright, so it wins over the daemon exclusions above: a local
 # registry on ``localhost:5000`` is still a registry, not the Docker daemon,
-# whose API lives under ``/v1.NN/`` and ``/_ping``.
-_REGISTRY_API_REQUEST_PATTERN = r"https?://[^\s\"']+/v2/"
+# whose API lives under ``/v1.NN/`` and ``/_ping``. The authority stops at the
+# first ``/``, so only a path that starts with ``/v2/`` counts: a daemon request
+# such as ``/v1.47/images/registry.example.com/v2/app:1.0/json`` names the
+# registry only inside the image reference.
+_REGISTRY_API_REQUEST_PATTERN = r"https?://[^\s\"'/]+/v2/"
 
 # The registry answered, but with a server-side failure. Tools wrap every
 # source's error in generic lines ("unable to find the specified image", the

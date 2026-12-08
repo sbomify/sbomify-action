@@ -1416,6 +1416,9 @@ class TestDockerImageNotFoundDetection(unittest.TestCase):
             "Cannot connect to the Docker daemon at tcp://docker:2375. Is the docker daemon running?",
             'error during connect: Get "http://docker:2375/_ping": dial tcp 172.17.0.3:2375: connect: connection refused',
             'Get "http://localhost:2376/_ping": dial tcp [::1]:2376: connect: connection refused',
+            # A registry's /v2/ inside the image reference is still a daemon request.
+            'Get "http://docker:2375/v1.47/images/registry.example.com/v2/app:1.0/json": '
+            "dial tcp 172.17.0.3:2375: connect: connection refused",
         ]
         for stderr in daemon_failures:
             with self.subTest(stderr=stderr):
