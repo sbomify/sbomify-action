@@ -1385,6 +1385,28 @@ class TestDockerImageNotFoundDetection(unittest.TestCase):
             with self.subTest(stderr=stderr):
                 self.assertTrue(detect_docker_image_not_found(stderr))
 
+    def test_detect_registry_unreachable(self):
+        """A runner with no route to the registry is the user's to fix, not a defect."""
+        from sbomify_action._generation.utils import detect_docker_image_not_found, detect_registry_unreachable
+
+        unreachable = [
+            # syft pulling directly, egress blocked (seen in the wild)
+            "could not determine source: errors occurred attempting to resolve 'alpine:3.20':\n"
+            "  - docker: docker not available: failed to connect to Docker daemon.\n"
+            '  - oci-registry: failed to get image descriptor from registry: Get "https://index.docker.io/v2/": '
+            "dial tcp [2a03:2880:f12d:83:face:b00c:0:25de]:443: i/o timeout",
+            'Get "https://registry.example.com/v2/": dial tcp 10.0.0.1:443: connect: connection refused',
+            'Get "https://registry.example.com/v2/": dial tcp: lookup registry.example.com on 127.0.0.53:53: no such host',
+            'Get "https://ghcr.io/v2/": net/http: TLS handshake timeout',
+        ]
+        for stderr in unreachable:
+            with self.subTest(stderr=stderr):
+                self.assertTrue(detect_registry_unreachable(stderr))
+                # Not reported as "not found": the message must point at the network.
+                self.assertFalse(detect_docker_image_not_found(stderr))
+
+        self.assertFalse(detect_registry_unreachable("syft command failed: panic: runtime error"))
+
     def test_detect_repository_does_not_exist(self):
         """Test detection of 'repository does not exist' error."""
         from sbomify_action._generation.utils import detect_docker_image_not_found
@@ -1508,6 +1530,28 @@ class TestRunCommandDockerImageNotFound(unittest.TestCase):
 
         # Should NOT be DockerImageNotFoundError
         self.assertNotIsInstance(cm.exception, DockerImageNotFoundError)
+
+    @patch("subprocess.run")
+    def test_unreachable_registry_raises_typed_error_naming_the_network(self, mock_run):
+        """A registry the runner cannot reach is a typed, user-side error whose message says so."""
+        import subprocess
+
+        from sbomify_action._generation.utils import run_command
+        from sbomify_action.exceptions import DockerImageNotFoundError
+
+        mock_run.side_effect = subprocess.CalledProcessError(
+            returncode=1,
+            cmd=["syft", "scan", "alpine:3.20"],
+            stderr="could not determine source: errors occurred attempting to resolve 'alpine:3.20':\n"
+            '  - oci-registry: failed to get image descriptor from registry: Get "https://index.docker.io/v2/": '
+            "dial tcp 1.2.3.4:443: i/o timeout",
+        )
+
+        with self.assertRaises(DockerImageNotFoundError) as cm:
+            run_command(["syft", "scan", "alpine:3.20"], "syft", docker_image="alpine:3.20")
+
+        self.assertIn("could not be reached", str(cm.exception))
+        self.assertNotIn("not found", str(cm.exception))
 
     @patch("subprocess.run")
     def test_no_docker_image_not_found_without_image_param(self, mock_run):
