@@ -1428,6 +1428,35 @@ class TestDockerImageNotFoundDetection(unittest.TestCase):
         )
         self.assertTrue(detect_registry_unreachable(aggregated))
 
+    def test_unreachable_loopback_registry_is_still_a_registry(self):
+        """A registry on localhost is named by its /v2/ API request, so the daemon exclusions don't hide it."""
+        from sbomify_action._generation.utils import detect_registry_unreachable
+
+        loopback_registries = [
+            'Get "http://localhost:5000/v2/": dial tcp 127.0.0.1:5000: connect: connection refused',
+            'Get "http://[::1]:5000/v2/alpine/manifests/3.20": dial tcp [::1]:5000: connect: connection refused',
+            '* remote error: Get "http://127.0.0.1:5000/v2/": dial tcp 127.0.0.1:5000: i/o timeout',
+        ]
+        for stderr in loopback_registries:
+            with self.subTest(stderr=stderr):
+                self.assertTrue(detect_registry_unreachable(stderr))
+
+    def test_registry_server_error_behind_wrapper_lines_is_not_image_not_found(self):
+        """A registry 5xx wrapped in Trivy's generic "unable to find" lines stays an unexpected failure."""
+        from sbomify_action._generation.utils import detect_docker_image_not_found
+
+        stderr = (
+            'FATAL\tFatal error\trun error: image scan error: unable to find the specified image "alpine:3.20" '
+            'in ["docker" "containerd" "podman" "remote"]: 4 errors occurred:\n'
+            "\t* docker error: unable to inspect the image (alpine:3.20): Error response from daemon: "
+            "No such image: alpine:3.20\n"
+            "\t* remote error: GET https://index.docker.io/v2/library/alpine/manifests/3.20: "
+            "unexpected status code 500 Internal Server Error"
+        )
+        self.assertFalse(detect_docker_image_not_found(stderr))
+        # A registry-specific cause still wins over a server error elsewhere.
+        self.assertTrue(detect_docker_image_not_found(stderr + "\nMANIFEST_UNKNOWN: manifest unknown"))
+
     def test_detect_repository_does_not_exist(self):
         """Test detection of 'repository does not exist' error."""
         from sbomify_action._generation.utils import detect_docker_image_not_found
