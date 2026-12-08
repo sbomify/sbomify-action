@@ -417,6 +417,29 @@ DOCKER_IMAGE_NOT_FOUND_PATTERNS = [
     r"denied: access forbidden",
 ]
 
+# The runner could not reach the registry at all: no route out, a DNS name that
+# does not resolve, a firewall dropping the connection. The image may be fine;
+# the network the user runs us on is not, and that is theirs to fix too.
+REGISTRY_UNREACHABLE_PATTERNS = [
+    r"dial tcp [^\n]*: (i/o timeout|connect: connection refused|connect: network is unreachable|connect: no route to host)",
+    r"dial tcp: lookup [^\n]*: no such host",
+    r"net/http: TLS handshake timeout",
+]
+
+
+def detect_registry_unreachable(stderr: str) -> bool:
+    """Detect a pull that failed because the registry could not be reached.
+
+    Examples:
+        >>> detect_registry_unreachable('Get "https://index.docker.io/v2/": dial tcp 1.2.3.4:443: i/o timeout')
+        True
+        >>> detect_registry_unreachable("some other error")
+        False
+    """
+    if not stderr:
+        return False
+    return any(re.search(pattern, stderr, re.IGNORECASE) for pattern in REGISTRY_UNREACHABLE_PATTERNS)
+
 
 def detect_docker_image_not_found(stderr: str) -> bool:
     """
@@ -620,14 +643,23 @@ def run_command(
         # Check if this is a Docker image not found error (user configuration issue)
         # Log at WARNING level since this isn't a bug - user specified a non-existent image
         if docker_image and detect_docker_image_not_found(stderr):
+            message = (
+                f"Docker image '{docker_image}' not found, or the registry refused to pull it. "
+                "Verify the image name and tag, and that this runner is logged in to the registry."
+            )
+        elif docker_image and detect_registry_unreachable(stderr):
+            message = (
+                f"Docker image '{docker_image}' could not be pulled: the registry could not be reached. "
+                "Check that this runner has network access to the registry."
+            )
+        else:
+            message = None
+        if message:
             logger.warning(f"Docker image '{docker_image}' could not be pulled")
             log_command_error(command_name, stderr, stdout, level="warning")
             raise DockerImageNotFoundError(
                 image=docker_image,
-                message=(
-                    f"Docker image '{docker_image}' not found, or the registry refused to pull it. "
-                    "Verify the image name and tag, and that this runner is logged in to the registry."
-                ),
+                message=message,
                 stderr=stderr,
                 stdout=stdout,
                 returncode=e.returncode,
