@@ -441,6 +441,30 @@ _DOCKER_DAEMON_LINE_PATTERNS = [
 ]
 
 
+# A request to the registry API (``/v2/`` in the distribution spec). It names
+# the registry outright, so it wins over the daemon exclusions above: a local
+# registry on ``localhost:5000`` is still a registry, not the Docker daemon,
+# whose API lives under ``/v1.NN/`` and ``/_ping``.
+_REGISTRY_API_REQUEST_PATTERN = r"https?://[^\s\"']+/v2/"
+
+# The registry answered, but with a server-side failure. Tools wrap every
+# source's error in generic lines ("unable to find the specified image", the
+# local daemon's "No such image:"), and those must not turn a registry outage
+# into a "check your tag" message that hides the failure from error reporting.
+_REGISTRY_SERVER_ERROR_PATTERNS = [
+    r"\b5\d\d (Internal Server Error|Bad Gateway|Service Unavailable|Gateway Timeout)\b",
+    r"unexpected status code 5\d\d\b",
+    r"\bstatus(?: code)?[:= ]+5\d\d\b",
+]
+
+# Generic wrapper lines that only say an image source came up empty. They
+# count as "not found" only when no source reports a registry server error.
+_WRAPPER_NOT_FOUND_PATTERNS = [
+    r"unable to find the specified image",
+    r"No such image:",
+]
+
+
 def detect_registry_unreachable(stderr: str) -> bool:
     """Detect a pull that failed because the registry could not be reached.
 
@@ -449,15 +473,19 @@ def detect_registry_unreachable(stderr: str) -> bool:
         True
         >>> detect_registry_unreachable('Get "http://127.0.0.1:2375/_ping": dial tcp 127.0.0.1:2375: connect: connection refused')
         False
+        >>> detect_registry_unreachable('Get "http://localhost:5000/v2/": dial tcp 127.0.0.1:5000: connect: connection refused')
+        True
         >>> detect_registry_unreachable("some other error")
         False
     """
     if not stderr:
         return False
     for line in stderr.splitlines():
-        if any(re.search(pattern, line, re.IGNORECASE) for pattern in _DOCKER_DAEMON_LINE_PATTERNS):
+        if not any(re.search(pattern, line, re.IGNORECASE) for pattern in REGISTRY_UNREACHABLE_PATTERNS):
             continue
-        if any(re.search(pattern, line, re.IGNORECASE) for pattern in REGISTRY_UNREACHABLE_PATTERNS):
+        if re.search(_REGISTRY_API_REQUEST_PATTERN, line, re.IGNORECASE):
+            return True
+        if not any(re.search(pattern, line, re.IGNORECASE) for pattern in _DOCKER_DAEMON_LINE_PATTERNS):
             return True
     return False
 
@@ -486,10 +514,15 @@ def detect_docker_image_not_found(stderr: str) -> bool:
     if not stderr:
         return False
 
+    wrapper_matched = False
     for pattern in DOCKER_IMAGE_NOT_FOUND_PATTERNS:
         if re.search(pattern, stderr, re.IGNORECASE):
-            return True
+            if pattern not in _WRAPPER_NOT_FOUND_PATTERNS:
+                return True
+            wrapper_matched = True
 
+    if wrapper_matched:
+        return not any(re.search(pattern, stderr, re.IGNORECASE) for pattern in _REGISTRY_SERVER_ERROR_PATTERNS)
     return False
 
 
