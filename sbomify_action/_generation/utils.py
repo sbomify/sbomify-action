@@ -407,7 +407,90 @@ DOCKER_IMAGE_NOT_FOUND_PATTERNS = [
     r"pull access denied",
     r"repository does not exist",
     r"name unknown: repository .* not found",
+    # The image may exist, but the registry refused to hand it over: a private
+    # repository the runner is not logged in to. Still the user's to fix.
+    r"unauthorized: ",
+    r"unauthorized to access repository",
+    r"denied: requested access to the resource is denied",
+    r"no basic auth credentials",
+    # GitLab's container registry refusing the pull token.
+    r"denied: access forbidden",
 ]
+
+# The runner could not reach the registry at all: no route out, a DNS name that
+# does not resolve, a firewall dropping the connection. The image may be fine;
+# the network the user runs us on is not, and that is theirs to fix too.
+REGISTRY_UNREACHABLE_PATTERNS = [
+    r"dial tcp [^\n]*: (i/o timeout|connect: connection refused|connect: network is unreachable|connect: no route to host)",
+    r"dial tcp: lookup [^\n]*: no such host",
+    r"net/http: TLS handshake timeout",
+]
+
+
+# Lines that describe the local Docker daemon rather than the registry: a
+# daemon on a TCP socket (``DOCKER_HOST=tcp://...:2375``, GitLab's docker:dind)
+# fails with the same ``dial tcp ...`` wording. Tools aggregate one line per
+# source, so a dead daemon next to a registry that answered must not be read as
+# a network the user has to fix.
+_DOCKER_DAEMON_LINE_PATTERNS = [
+    r"docker daemon",
+    r"error during connect",
+    r"docker\.sock",
+    r":237[56]\b",
+    r"dial tcp (127\.\d+\.\d+\.\d+|\[::1\]|localhost)[:\s]",
+]
+
+
+# A request to the registry API (``/v2/`` in the distribution spec). It names
+# the registry outright, so it wins over the daemon exclusions above: a local
+# registry on ``localhost:5000`` is still a registry, not the Docker daemon,
+# whose API lives under ``/v1.NN/`` and ``/_ping``. The authority stops at the
+# first ``/``, so only a path that starts with ``/v2/`` counts: a daemon request
+# such as ``/v1.47/images/registry.example.com/v2/app:1.0/json`` names the
+# registry only inside the image reference.
+_REGISTRY_API_REQUEST_PATTERN = r"https?://[^\s\"'/]+/v2/"
+
+# The registry answered, but with a server-side failure. Tools wrap every
+# source's error in generic lines ("unable to find the specified image", the
+# local daemon's "No such image:"), and those must not turn a registry outage
+# into a "check your tag" message that hides the failure from error reporting.
+_REGISTRY_SERVER_ERROR_PATTERNS = [
+    r"\b5\d\d (Internal Server Error|Bad Gateway|Service Unavailable|Gateway Timeout)\b",
+    r"unexpected status code 5\d\d\b",
+    r"\bstatus(?: code)?[:= ]+5\d\d\b",
+]
+
+# Generic wrapper lines that only say an image source came up empty. They
+# count as "not found" only when no source reports a registry server error.
+_WRAPPER_NOT_FOUND_PATTERNS = [
+    r"unable to find the specified image",
+    r"No such image:",
+]
+
+
+def detect_registry_unreachable(stderr: str) -> bool:
+    """Detect a pull that failed because the registry could not be reached.
+
+    Examples:
+        >>> detect_registry_unreachable('Get "https://index.docker.io/v2/": dial tcp 1.2.3.4:443: i/o timeout')
+        True
+        >>> detect_registry_unreachable('Get "http://127.0.0.1:2375/_ping": dial tcp 127.0.0.1:2375: connect: connection refused')
+        False
+        >>> detect_registry_unreachable('Get "http://localhost:5000/v2/": dial tcp 127.0.0.1:5000: connect: connection refused')
+        True
+        >>> detect_registry_unreachable("some other error")
+        False
+    """
+    if not stderr:
+        return False
+    for line in stderr.splitlines():
+        if not any(re.search(pattern, line, re.IGNORECASE) for pattern in REGISTRY_UNREACHABLE_PATTERNS):
+            continue
+        if re.search(_REGISTRY_API_REQUEST_PATTERN, line, re.IGNORECASE):
+            return True
+        if not any(re.search(pattern, line, re.IGNORECASE) for pattern in _DOCKER_DAEMON_LINE_PATTERNS):
+            return True
+    return False
 
 
 def detect_docker_image_not_found(stderr: str) -> bool:
@@ -434,10 +517,15 @@ def detect_docker_image_not_found(stderr: str) -> bool:
     if not stderr:
         return False
 
+    wrapper_matched = False
     for pattern in DOCKER_IMAGE_NOT_FOUND_PATTERNS:
         if re.search(pattern, stderr, re.IGNORECASE):
-            return True
+            if pattern not in _WRAPPER_NOT_FOUND_PATTERNS:
+                return True
+            wrapper_matched = True
 
+    if wrapper_matched:
+        return not any(re.search(pattern, stderr, re.IGNORECASE) for pattern in _REGISTRY_SERVER_ERROR_PATTERNS)
     return False
 
 
@@ -611,15 +699,28 @@ def run_command(
 
         # Check if this is a Docker image not found error (user configuration issue)
         # Log at WARNING level since this isn't a bug - user specified a non-existent image
-        if docker_image and detect_docker_image_not_found(stderr):
-            logger.warning(f"Docker image '{docker_image}' not found")
+        # Network first: Trivy and Syft aggregate one line per source, so a
+        # registry that timed out sits next to generic wrapper lines ("unable to
+        # find the specified image", the local daemon's "No such image:") that
+        # would otherwise send the user off to check a tag that may be fine.
+        message = ""
+        if docker_image:
+            if detect_registry_unreachable(stderr):
+                message = (
+                    f"Docker image '{docker_image}' could not be pulled: the registry could not be reached. "
+                    "Check that this runner has network access to the registry."
+                )
+            elif detect_docker_image_not_found(stderr):
+                message = (
+                    f"Docker image '{docker_image}' not found, or the registry refused to pull it. "
+                    "Verify the image name and tag, and that this runner is logged in to the registry."
+                )
+        if docker_image and message:
+            logger.warning(f"Docker image '{docker_image}' could not be pulled")
             log_command_error(command_name, stderr, stdout, level="warning")
             raise DockerImageNotFoundError(
                 image=docker_image,
-                message=(
-                    f"Docker image '{docker_image}' not found. "
-                    "Verify the image exists in the registry and the tag is correct."
-                ),
+                message=message,
                 stderr=stderr,
                 stdout=stdout,
                 returncode=e.returncode,

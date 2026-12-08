@@ -1031,6 +1031,40 @@ class TestRegistryGenerateWithFallback(unittest.TestCase):
         self.assertEqual(cm.exception.input_type, "lock_file")
         self.assertEqual(cm.exception.lock_file, "/path/requirements.txt")
 
+    def test_image_the_registry_will_not_hand_over_stops_the_chain(self):
+        """Every generator pulls the same image, so the first refusal is the answer.
+
+        Falling through would repeat the pull, and in strict mode would report
+        the user's private image as a bug in the sbomify image.
+        """
+        from sbomify_action.exceptions import DockerImageNotFoundError
+
+        def generator(name: str, priority: int) -> MagicMock:
+            mock = MagicMock()
+            mock.name = name
+            mock.priority = priority
+            mock.supported_formats = [FormatVersion("cyclonedx", ("1.6",), "1.6")]
+            mock.supports.return_value = True
+            return mock
+
+        first = generator("syft-image", 10)
+        first.generate.side_effect = DockerImageNotFoundError(image="registry.example.com/team/app:1.0")
+        second = generator("cdxgen-image", 20)
+
+        registry = GeneratorRegistry()
+        registry.register(first)
+        registry.register(second)
+
+        input = GenerationInput(docker_image="registry.example.com/team/app:1.0", output_format="cyclonedx")
+        for strict in (True, False):
+            with (
+                self.subTest(strict=strict),
+                patch("sbomify_action._generation.registry.fallback_is_a_bug", return_value=strict),
+            ):
+                with self.assertRaises(DockerImageNotFoundError):
+                    registry.generate(input)
+                second.generate.assert_not_called()
+
     @patch("sbomify_action._generation.generators.cyclonedx_py.run_command")
     def test_generate_falls_back_on_failure(self, mock_run):
         """Test that generate tries next generator on failure."""
@@ -1330,6 +1364,102 @@ class TestDockerImageNotFoundDetection(unittest.TestCase):
         stderr = "pull access denied for private/image, repository does not exist"
         self.assertTrue(detect_docker_image_not_found(stderr))
 
+    def test_detect_registry_refused_pull(self):
+        """A private image the runner is not logged in to is the user's to fix."""
+        from sbomify_action._generation.utils import detect_docker_image_not_found
+
+        refusals = [
+            # syft, pulling through the Docker daemon
+            "could not determine source: errors occurred attempting to resolve 'registry.example.com/team/app:1.0':\n"
+            "  - docker: pull failed: Error response from daemon: unauthorized: unauthorized to access repository: "
+            "team/app, action: pull: unauthorized to access repository: team/app, action: pull",
+            # ghcr.io and most OCI registries, pulled directly
+            "GET https://ghcr.io/v2/org/app/manifests/1.0: UNAUTHORIZED: authentication required",
+            "denied: requested access to the resource is denied",
+            "no basic auth credentials",
+            # GitLab's registry, pulled directly by syft
+            "  - oci-registry: failed to get image descriptor from registry: GET https://gitlab.com/jwt/auth"
+            "?scope=repository%3Agroup%2Fapp%3Apull&service=container_registry: DENIED: access forbidden",
+        ]
+        for stderr in refusals:
+            with self.subTest(stderr=stderr):
+                self.assertTrue(detect_docker_image_not_found(stderr))
+
+    def test_detect_registry_unreachable(self):
+        """A runner with no route to the registry is the user's to fix, not a defect."""
+        from sbomify_action._generation.utils import detect_docker_image_not_found, detect_registry_unreachable
+
+        unreachable = [
+            # syft pulling directly, egress blocked (seen in the wild)
+            "could not determine source: errors occurred attempting to resolve 'alpine:3.20':\n"
+            "  - docker: docker not available: failed to connect to Docker daemon.\n"
+            '  - oci-registry: failed to get image descriptor from registry: Get "https://index.docker.io/v2/": '
+            "dial tcp [2a03:2880:f12d:83:face:b00c:0:25de]:443: i/o timeout",
+            'Get "https://registry.example.com/v2/": dial tcp 10.0.0.1:443: connect: connection refused',
+            'Get "https://registry.example.com/v2/": dial tcp: lookup registry.example.com on 127.0.0.53:53: no such host',
+            'Get "https://ghcr.io/v2/": net/http: TLS handshake timeout',
+        ]
+        for stderr in unreachable:
+            with self.subTest(stderr=stderr):
+                self.assertTrue(detect_registry_unreachable(stderr))
+                # Not reported as "not found": the message must point at the network.
+                self.assertFalse(detect_docker_image_not_found(stderr))
+
+        self.assertFalse(detect_registry_unreachable("syft command failed: panic: runtime error"))
+
+    def test_docker_daemon_connection_failure_is_not_an_unreachable_registry(self):
+        """A dead local Docker daemon uses the same "dial tcp" wording but says nothing about the registry."""
+        from sbomify_action._generation.utils import detect_registry_unreachable
+
+        daemon_failures = [
+            'Get "http://127.0.0.1:2375/v1.47/images/json": dial tcp 127.0.0.1:2375: connect: connection refused',
+            "Cannot connect to the Docker daemon at tcp://docker:2375. Is the docker daemon running?",
+            'error during connect: Get "http://docker:2375/_ping": dial tcp 172.17.0.3:2375: connect: connection refused',
+            'Get "http://localhost:2376/_ping": dial tcp [::1]:2376: connect: connection refused',
+            # A registry's /v2/ inside the image reference is still a daemon request.
+            'Get "http://docker:2375/v1.47/images/registry.example.com/v2/app:1.0/json": '
+            "dial tcp 172.17.0.3:2375: connect: connection refused",
+        ]
+        for stderr in daemon_failures:
+            with self.subTest(stderr=stderr):
+                self.assertFalse(detect_registry_unreachable(stderr))
+
+        # The registry's own line still counts when it sits next to a dead daemon.
+        aggregated = (
+            "  * docker error: dial tcp 127.0.0.1:2375: connect: connection refused\n"
+            '  * remote error: Get "https://index.docker.io/v2/": dial tcp 1.2.3.4:443: i/o timeout'
+        )
+        self.assertTrue(detect_registry_unreachable(aggregated))
+
+    def test_unreachable_loopback_registry_is_still_a_registry(self):
+        """A registry on localhost is named by its /v2/ API request, so the daemon exclusions don't hide it."""
+        from sbomify_action._generation.utils import detect_registry_unreachable
+
+        loopback_registries = [
+            'Get "http://localhost:5000/v2/": dial tcp 127.0.0.1:5000: connect: connection refused',
+            'Get "http://[::1]:5000/v2/alpine/manifests/3.20": dial tcp [::1]:5000: connect: connection refused',
+            '* remote error: Get "http://127.0.0.1:5000/v2/": dial tcp 127.0.0.1:5000: i/o timeout',
+        ]
+        for stderr in loopback_registries:
+            with self.subTest(stderr=stderr):
+                self.assertTrue(detect_registry_unreachable(stderr))
+
+    def test_registry_server_error_behind_wrapper_lines_is_not_image_not_found(self):
+        """A registry 5xx wrapped in Trivy's generic "unable to find" lines stays an unexpected failure."""
+        from sbomify_action._generation.utils import detect_docker_image_not_found
+
+        stderr = (
+            'FATAL\tFatal error\trun error: image scan error: unable to find the specified image "alpine:3.20" '
+            'in ["docker" "containerd" "podman" "remote"]: 4 errors occurred:\n'
+            "\t* docker error: unable to inspect the image (alpine:3.20): Error response from daemon: "
+            "No such image: alpine:3.20\n"
+            "\t* remote error: GET https://index.docker.io/v2/library/alpine/manifests/3.20: "
+            "unexpected status code 500 Internal Server Error"
+        )
+        self.assertFalse(detect_docker_image_not_found(stderr))
+        # A registry-specific cause still wins over a server error elsewhere.
+        self.assertTrue(detect_docker_image_not_found(stderr + "\nMANIFEST_UNKNOWN: manifest unknown"))
+
     def test_detect_repository_does_not_exist(self):
         """Test detection of 'repository does not exist' error."""
         from sbomify_action._generation.utils import detect_docker_image_not_found
@@ -1455,6 +1585,53 @@ class TestRunCommandDockerImageNotFound(unittest.TestCase):
         self.assertNotIsInstance(cm.exception, DockerImageNotFoundError)
 
     @patch("subprocess.run")
+    def test_unreachable_registry_raises_typed_error_naming_the_network(self, mock_run):
+        """A registry the runner cannot reach is a typed, user-side error whose message says so."""
+        import subprocess
+
+        from sbomify_action._generation.utils import run_command
+        from sbomify_action.exceptions import DockerImageNotFoundError
+
+        mock_run.side_effect = subprocess.CalledProcessError(
+            returncode=1,
+            cmd=["syft", "scan", "alpine:3.20"],
+            stderr="could not determine source: errors occurred attempting to resolve 'alpine:3.20':\n"
+            '  - oci-registry: failed to get image descriptor from registry: Get "https://index.docker.io/v2/": '
+            "dial tcp 1.2.3.4:443: i/o timeout",
+        )
+
+        with self.assertRaises(DockerImageNotFoundError) as cm:
+            run_command(["syft", "scan", "alpine:3.20"], "syft", docker_image="alpine:3.20")
+
+        self.assertIn("could not be reached", str(cm.exception))
+        self.assertNotIn("not found", str(cm.exception))
+
+    @patch("subprocess.run")
+    def test_aggregated_trivy_timeout_names_the_network_not_the_tag(self, mock_run):
+        """Trivy's wrapper lines match the not-found patterns; the remote timeout must still win."""
+        import subprocess
+
+        from sbomify_action._generation.utils import run_command
+        from sbomify_action.exceptions import DockerImageNotFoundError
+
+        mock_run.side_effect = subprocess.CalledProcessError(
+            returncode=1,
+            cmd=["trivy", "image", "alpine:3.20"],
+            stderr='FATAL\tFatal error\trun error: image scan error: unable to find the specified image "alpine:3.20" '
+            'in ["docker" "containerd" "podman" "remote"]: 4 errors occurred:\n'
+            "\t* docker error: unable to inspect the image (alpine:3.20): Error response from daemon: "
+            "No such image: alpine:3.20\n"
+            "\t* containerd error: containerd socket not found: /run/containerd/containerd.sock\n"
+            '\t* remote error: Get "https://index.docker.io/v2/": dial tcp 1.2.3.4:443: i/o timeout',
+        )
+
+        with self.assertRaises(DockerImageNotFoundError) as cm:
+            run_command(["trivy", "image", "alpine:3.20"], "trivy", docker_image="alpine:3.20")
+
+        self.assertIn("could not be reached", str(cm.exception))
+        self.assertNotIn("not found", str(cm.exception))
+
+    @patch("subprocess.run")
     def test_no_docker_image_not_found_without_image_param(self, mock_run):
         """Test that without docker_image param, SBOM error is raised even for manifest errors."""
         import subprocess
@@ -1486,8 +1663,8 @@ class TestTrivyImageGeneratorDockerNotFound(unittest.TestCase):
         self.generator = TrivyImageGenerator()
 
     @patch("sbomify_action._generation.generators.trivy.run_command")
-    def test_returns_clear_error_for_image_not_found(self, mock_run):
-        """Test that clear error is returned when image is not found."""
+    def test_propagates_image_not_found(self, mock_run):
+        """The typed error propagates, so the orchestrator can stop at it."""
         from sbomify_action.exceptions import DockerImageNotFoundError
 
         mock_run.side_effect = DockerImageNotFoundError(
@@ -1500,11 +1677,10 @@ class TestTrivyImageGeneratorDockerNotFound(unittest.TestCase):
             output_file="/tmp/sbom.json",
             output_format="spdx",
         )
-        result = self.generator.generate(gen_input)
+        with self.assertRaises(DockerImageNotFoundError) as cm:
+            self.generator.generate(gen_input)
 
-        self.assertFalse(result.success)
-        self.assertIn("not found", result.error_message)
-        self.assertIn("sbomifyhub/sbomify-action:v0.11", result.error_message)
+        self.assertEqual(cm.exception.image, "sbomifyhub/sbomify-action:v0.11")
 
 
 @patch("sbomify_action._generation.generators.syft._SYFT_AVAILABLE", True)
@@ -1517,8 +1693,8 @@ class TestSyftImageGeneratorDockerNotFound(unittest.TestCase):
 
     @patch("sbomify_action._generation.generators.syft.ensure_runtime", lambda *a, **k: None)
     @patch("sbomify_action._generation.generators.syft.run_command")
-    def test_returns_clear_error_for_image_not_found(self, mock_run):
-        """Test that clear error is returned when image is not found."""
+    def test_propagates_image_not_found(self, mock_run):
+        """The typed error propagates, so the orchestrator can stop at it."""
         from sbomify_action.exceptions import DockerImageNotFoundError
 
         mock_run.side_effect = DockerImageNotFoundError(
@@ -1531,11 +1707,10 @@ class TestSyftImageGeneratorDockerNotFound(unittest.TestCase):
             output_file="/tmp/sbom.json",
             output_format="cyclonedx",
         )
-        result = self.generator.generate(gen_input)
+        with self.assertRaises(DockerImageNotFoundError) as cm:
+            self.generator.generate(gen_input)
 
-        self.assertFalse(result.success)
-        self.assertIn("not found", result.error_message)
-        self.assertIn("sbomifyhub/sbomify-action:v0.11", result.error_message)
+        self.assertEqual(cm.exception.image, "sbomifyhub/sbomify-action:v0.11")
 
 
 @patch("sbomify_action._generation.generators.cdxgen._CDXGEN_AVAILABLE", True)
@@ -1547,8 +1722,8 @@ class TestCdxgenImageGeneratorDockerNotFound(unittest.TestCase):
         self.generator = CdxgenImageGenerator()
 
     @patch("sbomify_action._generation.generators.cdxgen.run_command")
-    def test_returns_clear_error_for_image_not_found(self, mock_run):
-        """Test that clear error is returned when image is not found."""
+    def test_propagates_image_not_found(self, mock_run):
+        """The typed error propagates, so the orchestrator can stop at it."""
         from sbomify_action.exceptions import DockerImageNotFoundError
 
         mock_run.side_effect = DockerImageNotFoundError(
@@ -1561,11 +1736,10 @@ class TestCdxgenImageGeneratorDockerNotFound(unittest.TestCase):
             output_file="/tmp/sbom.json",
             output_format="cyclonedx",
         )
-        result = self.generator.generate(gen_input)
+        with self.assertRaises(DockerImageNotFoundError) as cm:
+            self.generator.generate(gen_input)
 
-        self.assertFalse(result.success)
-        self.assertIn("not found", result.error_message)
-        self.assertIn("sbomifyhub/sbomify-action:v0.11", result.error_message)
+        self.assertEqual(cm.exception.image, "sbomifyhub/sbomify-action:v0.11")
 
 
 class TestToolNotAvailableError(unittest.TestCase):
