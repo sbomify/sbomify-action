@@ -1407,6 +1407,27 @@ class TestDockerImageNotFoundDetection(unittest.TestCase):
 
         self.assertFalse(detect_registry_unreachable("syft command failed: panic: runtime error"))
 
+    def test_docker_daemon_connection_failure_is_not_an_unreachable_registry(self):
+        """A dead local Docker daemon uses the same "dial tcp" wording but says nothing about the registry."""
+        from sbomify_action._generation.utils import detect_registry_unreachable
+
+        daemon_failures = [
+            'Get "http://127.0.0.1:2375/v1.47/images/json": dial tcp 127.0.0.1:2375: connect: connection refused',
+            "Cannot connect to the Docker daemon at tcp://docker:2375. Is the docker daemon running?",
+            'error during connect: Get "http://docker:2375/_ping": dial tcp 172.17.0.3:2375: connect: connection refused',
+            'Get "http://localhost:2376/_ping": dial tcp [::1]:2376: connect: connection refused',
+        ]
+        for stderr in daemon_failures:
+            with self.subTest(stderr=stderr):
+                self.assertFalse(detect_registry_unreachable(stderr))
+
+        # The registry's own line still counts when it sits next to a dead daemon.
+        aggregated = (
+            "  * docker error: dial tcp 127.0.0.1:2375: connect: connection refused\n"
+            '  * remote error: Get "https://index.docker.io/v2/": dial tcp 1.2.3.4:443: i/o timeout'
+        )
+        self.assertTrue(detect_registry_unreachable(aggregated))
+
     def test_detect_repository_does_not_exist(self):
         """Test detection of 'repository does not exist' error."""
         from sbomify_action._generation.utils import detect_docker_image_not_found
@@ -1549,6 +1570,31 @@ class TestRunCommandDockerImageNotFound(unittest.TestCase):
 
         with self.assertRaises(DockerImageNotFoundError) as cm:
             run_command(["syft", "scan", "alpine:3.20"], "syft", docker_image="alpine:3.20")
+
+        self.assertIn("could not be reached", str(cm.exception))
+        self.assertNotIn("not found", str(cm.exception))
+
+    @patch("subprocess.run")
+    def test_aggregated_trivy_timeout_names_the_network_not_the_tag(self, mock_run):
+        """Trivy's wrapper lines match the not-found patterns; the remote timeout must still win."""
+        import subprocess
+
+        from sbomify_action._generation.utils import run_command
+        from sbomify_action.exceptions import DockerImageNotFoundError
+
+        mock_run.side_effect = subprocess.CalledProcessError(
+            returncode=1,
+            cmd=["trivy", "image", "alpine:3.20"],
+            stderr='FATAL\tFatal error\trun error: image scan error: unable to find the specified image "alpine:3.20" '
+            'in ["docker" "containerd" "podman" "remote"]: 4 errors occurred:\n'
+            "\t* docker error: unable to inspect the image (alpine:3.20): Error response from daemon: "
+            "No such image: alpine:3.20\n"
+            "\t* containerd error: containerd socket not found: /run/containerd/containerd.sock\n"
+            '\t* remote error: Get "https://index.docker.io/v2/": dial tcp 1.2.3.4:443: i/o timeout',
+        )
+
+        with self.assertRaises(DockerImageNotFoundError) as cm:
+            run_command(["trivy", "image", "alpine:3.20"], "trivy", docker_image="alpine:3.20")
 
         self.assertIn("could not be reached", str(cm.exception))
         self.assertNotIn("not found", str(cm.exception))

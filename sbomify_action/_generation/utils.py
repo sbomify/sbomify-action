@@ -427,18 +427,39 @@ REGISTRY_UNREACHABLE_PATTERNS = [
 ]
 
 
+# Lines that describe the local Docker daemon rather than the registry: a
+# daemon on a TCP socket (``DOCKER_HOST=tcp://...:2375``, GitLab's docker:dind)
+# fails with the same ``dial tcp ...`` wording. Tools aggregate one line per
+# source, so a dead daemon next to a registry that answered must not be read as
+# a network the user has to fix.
+_DOCKER_DAEMON_LINE_PATTERNS = [
+    r"docker daemon",
+    r"error during connect",
+    r"docker\.sock",
+    r":237[56]\b",
+    r"dial tcp (127\.\d+\.\d+\.\d+|\[::1\]|localhost)[:\s]",
+]
+
+
 def detect_registry_unreachable(stderr: str) -> bool:
     """Detect a pull that failed because the registry could not be reached.
 
     Examples:
         >>> detect_registry_unreachable('Get "https://index.docker.io/v2/": dial tcp 1.2.3.4:443: i/o timeout')
         True
+        >>> detect_registry_unreachable('Get "http://127.0.0.1:2375/_ping": dial tcp 127.0.0.1:2375: connect: connection refused')
+        False
         >>> detect_registry_unreachable("some other error")
         False
     """
     if not stderr:
         return False
-    return any(re.search(pattern, stderr, re.IGNORECASE) for pattern in REGISTRY_UNREACHABLE_PATTERNS)
+    for line in stderr.splitlines():
+        if any(re.search(pattern, line, re.IGNORECASE) for pattern in _DOCKER_DAEMON_LINE_PATTERNS):
+            continue
+        if any(re.search(pattern, line, re.IGNORECASE) for pattern in REGISTRY_UNREACHABLE_PATTERNS):
+            return True
+    return False
 
 
 def detect_docker_image_not_found(stderr: str) -> bool:
@@ -642,19 +663,23 @@ def run_command(
 
         # Check if this is a Docker image not found error (user configuration issue)
         # Log at WARNING level since this isn't a bug - user specified a non-existent image
-        if docker_image and detect_docker_image_not_found(stderr):
-            message = (
-                f"Docker image '{docker_image}' not found, or the registry refused to pull it. "
-                "Verify the image name and tag, and that this runner is logged in to the registry."
-            )
-        elif docker_image and detect_registry_unreachable(stderr):
-            message = (
-                f"Docker image '{docker_image}' could not be pulled: the registry could not be reached. "
-                "Check that this runner has network access to the registry."
-            )
-        else:
-            message = None
-        if message:
+        # Network first: Trivy and Syft aggregate one line per source, so a
+        # registry that timed out sits next to generic wrapper lines ("unable to
+        # find the specified image", the local daemon's "No such image:") that
+        # would otherwise send the user off to check a tag that may be fine.
+        message = ""
+        if docker_image:
+            if detect_registry_unreachable(stderr):
+                message = (
+                    f"Docker image '{docker_image}' could not be pulled: the registry could not be reached. "
+                    "Check that this runner has network access to the registry."
+                )
+            elif detect_docker_image_not_found(stderr):
+                message = (
+                    f"Docker image '{docker_image}' not found, or the registry refused to pull it. "
+                    "Verify the image name and tag, and that this runner is logged in to the registry."
+                )
+        if docker_image and message:
             logger.warning(f"Docker image '{docker_image}' could not be pulled")
             log_command_error(command_name, stderr, stdout, level="warning")
             raise DockerImageNotFoundError(
