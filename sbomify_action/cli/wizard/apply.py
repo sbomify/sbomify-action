@@ -188,7 +188,7 @@ def apply_plan(state: WizardState, opts: WizardOptions, *, log: LogFn = _noop) -
         # the time we get here we're definitely doing a real write.
         json_path = opts.repo_root / "sbomify.json"
         try:
-            write_sbomify_json(json_path, plan.sbomify_json_data)
+            write_sbomify_json(json_path, plan.sbomify_json_data, repo_root=opts.repo_root)
         except SbomifyJsonOwnershipError:
             # A hand-authored sbomify.json already lives here (no wizard
             # sentinel). Don't clobber it — but don't dead-end the whole
@@ -243,7 +243,7 @@ def apply_plan(state: WizardState, opts: WizardOptions, *, log: LogFn = _noop) -
     )
     target = workflow_path(opts.repo_root)
     try:
-        write_workflow(target, rendered)
+        write_workflow(target, rendered, repo_root=opts.repo_root)
     except WorkflowOwnershipError as e:
         # Unlike the sbomify.json ownership conflict above (which we soften to
         # a warning and skip), a hand-authored workflow IS fatal: sboms.yml is

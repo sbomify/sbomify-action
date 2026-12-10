@@ -19,6 +19,7 @@ import sentry_sdk
 
 # Add cyclonedx imports for proper SBOM handling
 from .. import format_display_name
+from .._generation.utils import move_token_off_command_line, protect_process_environment
 from .._runtime import CIPlatform, get_platform, legacy_workspaces, workspace_candidates
 from .._upload import VALID_BOM_TYPES, VALID_DESTINATIONS
 from ..additional_packages import inject_additional_packages
@@ -1002,7 +1003,7 @@ def build_config(
     # keyword means "build from additional packages alone", which is a
     # statement about lock files and has no reading for a directory.
     expanded_source_dir = directory_expansion(source_dir) if source_dir else None
-    expanded_document_file = path_expansion(document_file) if document_file else None
+    expanded_document_file = _refuse_symlink_out_of_checkout(path_expansion(document_file)) if document_file else None
 
     # A document carries its own version, but most workflows already compute
     # one for the component and mean the same thing by it; fall back to that
@@ -1464,6 +1465,41 @@ def path_expansion(path: str) -> str:
             f"Specified input file '{path}' not found. "
             f"Searched in: {_format_search_locations(Path(path), relative_path, *workspace_paths)}"
         )
+
+
+def _refuse_symlink_out_of_checkout(path: str) -> str:
+    """Return ``path``, unless it lies in the checkout but resolves outside it.
+
+    For a file that is uploaded byte for byte (DOCUMENT_FILE). A checkout is
+    content its contributors control, and a symlink committed at the path the
+    workflow uploads, to /proc/self/environ say, would otherwise publish the
+    action's environment, upload token included, as a document. A path outside
+    the checkout was chosen by whoever wrote the workflow, so it is left alone.
+    """
+    # Where the path *is* (checkout membership) is decided lexically, with
+    # ``..`` collapsed, so ``../shared/report.pdf`` from a subdirectory counts
+    # as wherever it names, not as inside that subdirectory. What it *reads*
+    # is decided by resolving the path exactly as given: the uploader opens the
+    # original string, and the OS follows a symlink before applying ``..``, so
+    # with ``docs`` linked outside the checkout ``docs/../report.pdf`` reads
+    # the outside directory's parent, not ``<checkout>/report.pdf``.
+    absolute = Path(path).absolute()
+    given = Path(os.path.normpath(absolute))
+    resolved = absolute.resolve()
+    if resolved == given:
+        return path
+    # The checkout is the workspace root, not the working directory: with
+    # --working-dir set to a subdirectory, a link to a sibling directory of the
+    # same repository is still in the checkout. workspace_candidates() already
+    # falls back to the working directory when the platform names no workspace.
+    containing = [
+        root for root in workspace_candidates() if given.is_relative_to(Path(os.path.normpath(root.absolute())))
+    ]
+    if containing and not any(resolved.is_relative_to(root.resolve()) for root in containing):
+        raise FileProcessingError(
+            f"Refusing to upload '{path}': it is a symlink in the checkout that points outside it, to '{resolved}'."
+        )
+    return path
 
 
 def _expand_lock_file_or_substitute(path: str) -> str:
@@ -4597,6 +4633,8 @@ def main() -> None:
     When called without arguments, it will use environment variables for configuration.
     When called with CLI arguments, those take precedence over environment variables.
     """
+    move_token_off_command_line()
+    protect_process_environment()
     cli(standalone_mode=True)
 
 

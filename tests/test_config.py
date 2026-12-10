@@ -1440,6 +1440,19 @@ class TestActionYmlExposesTheFormatKnobs(unittest.TestCase):
         for name in action["inputs"]:
             self.assertIn(f"inputs['{name}']", wired, f"{name} is declared but reaches no env var")
 
+    def test_image_is_pinned_to_this_release(self):
+        """A floating tag such as `latest` meant that pinning the action to a
+        release or SHA did not pin the container that runs."""
+        import tomllib
+
+        pyproject = tomllib.loads((Path(__file__).parent.parent / "pyproject.toml").read_text())
+        version = pyproject["project"]["version"]
+
+        self.assertEqual(
+            self._action_yml()["runs"]["image"],
+            f"docker://ghcr.io/sbomify/sbomify-action:{version}",
+        )
+
 
 class TestTheInputsSurviveBeingOmitted(unittest.TestCase):
     """GitHub Actions passes an omitted input as an empty string, not as
