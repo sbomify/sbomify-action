@@ -19,6 +19,7 @@ import sentry_sdk
 
 # Add cyclonedx imports for proper SBOM handling
 from .. import format_display_name
+from .._generation.utils import protect_process_environment
 from .._runtime import CIPlatform, get_platform, legacy_workspaces, workspace_candidates
 from .._upload import VALID_BOM_TYPES, VALID_DESTINATIONS
 from ..additional_packages import inject_additional_packages
@@ -1475,15 +1476,23 @@ def _refuse_symlink_out_of_checkout(path: str) -> str:
     action's environment, upload token included, as a document. A path outside
     the checkout was chosen by whoever wrote the workflow, so it is left alone.
     """
-    given = Path(path).absolute()
+    # ``..`` is collapsed lexically, so ``../shared/report.pdf`` from a
+    # subdirectory counts as wherever it names, not as inside that subdirectory.
+    given = Path(os.path.normpath(Path(path).absolute()))
     resolved = given.resolve()
     if resolved == given:
         return path
-    for root in (Path.cwd(), *workspace_candidates()):
-        if given.is_relative_to(root.absolute()) and not resolved.is_relative_to(root.resolve()):
-            raise FileProcessingError(
-                f"Refusing to upload '{path}': it is a symlink in the checkout that points outside it, to '{resolved}'."
-            )
+    # The checkout is the workspace root, not the working directory: with
+    # --working-dir set to a subdirectory, a link to a sibling directory of the
+    # same repository is still in the checkout. workspace_candidates() already
+    # falls back to the working directory when the platform names no workspace.
+    containing = [
+        root for root in workspace_candidates() if given.is_relative_to(Path(os.path.normpath(root.absolute())))
+    ]
+    if containing and not any(resolved.is_relative_to(root.resolve()) for root in containing):
+        raise FileProcessingError(
+            f"Refusing to upload '{path}': it is a symlink in the checkout that points outside it, to '{resolved}'."
+        )
     return path
 
 
@@ -4618,6 +4627,7 @@ def main() -> None:
     When called without arguments, it will use environment variables for configuration.
     When called with CLI arguments, those take precedence over environment variables.
     """
+    protect_process_environment()
     cli(standalone_mode=True)
 
 
