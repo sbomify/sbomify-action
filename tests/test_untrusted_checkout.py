@@ -151,7 +151,10 @@ class TestDocumentFileSymlink:
         (checkout / "doc.pdf").symlink_to(outside)
         monkeypatch.chdir(checkout)
 
-        with pytest.raises(FileProcessingError, match="points outside"):
+        with (
+            patch("sbomify_action.cli.main.workspace_candidates", return_value=(checkout,)),
+            pytest.raises(FileProcessingError, match="points outside"),
+        ):
             _refuse_symlink_out_of_checkout(str(checkout / "doc.pdf"))
 
     def test_symlinked_directory_in_checkout_is_refused(self, tmp_path, monkeypatch):
@@ -163,8 +166,36 @@ class TestDocumentFileSymlink:
         (checkout / "docs").symlink_to(outside)
         monkeypatch.chdir(checkout)
 
-        with pytest.raises(FileProcessingError):
+        with (
+            patch("sbomify_action.cli.main.workspace_candidates", return_value=(checkout,)),
+            pytest.raises(FileProcessingError),
+        ):
             _refuse_symlink_out_of_checkout(str(checkout / "docs" / "environ"))
+
+    def test_dotdot_through_a_symlinked_directory_is_refused(self, tmp_path, monkeypatch):
+        """``docs/../report.pdf`` collapses to the checkout lexically but the OS follows ``docs`` first."""
+        outside = tmp_path / "outside"
+        (outside / "subdir").mkdir(parents=True)
+        (outside / "report.pdf").write_text("secret")
+        checkout = tmp_path / "checkout"
+        checkout.mkdir()
+        (checkout / "report.pdf").write_text("decoy")
+        (checkout / "docs").symlink_to(outside / "subdir")
+        monkeypatch.chdir(checkout)
+
+        with (
+            patch("sbomify_action.cli.main.workspace_candidates", return_value=(checkout,)),
+            pytest.raises(FileProcessingError, match="points outside"),
+        ):
+            _refuse_symlink_out_of_checkout("docs/../report.pdf")
+
+    def test_dotdot_without_symlinks_is_fine(self, tmp_path, monkeypatch):
+        (tmp_path / "docs").mkdir()
+        (tmp_path / "report.pdf").write_text("doc")
+        monkeypatch.chdir(tmp_path)
+
+        with patch("sbomify_action.cli.main.workspace_candidates", return_value=(tmp_path,)):
+            assert _refuse_symlink_out_of_checkout("docs/../report.pdf") == "docs/../report.pdf"
 
     def test_symlink_that_stays_in_checkout_is_fine(self, tmp_path, monkeypatch):
         (tmp_path / "real.pdf").write_text("doc")
