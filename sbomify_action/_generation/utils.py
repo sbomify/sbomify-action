@@ -16,6 +16,31 @@ from sbomify_action.logging_config import logger
 from sbomify_action.release_version import normalize_release_version, tag_from_ci
 from sbomify_action.runtimes import ensure_runtime, fetching_is_enabled
 
+# Credentials the action itself uses, which no generator needs. Generators run
+# code from the scanned project -- a committed mvnw/gradlew, build.gradle,
+# build.sbt -- so whatever the child inherits, that code can read. The upload
+# token and the OIDC request pair are what would let it publish SBOMs as the
+# victim, so they never reach a child.
+_CHILD_ENV_DENYLIST = frozenset(
+    {
+        "TOKEN",
+        "SBOMIFY_TOKEN",
+        "DTRACK_API_KEY",
+        "ACTIONS_ID_TOKEN_REQUEST_URL",
+        "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+    }
+)
+
+
+def child_process_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    """The environment for a generator child: ours, minus the action's credentials.
+
+    ``extra`` is layered on top, so a caller can still set what its tool needs.
+    """
+    env = {k: v for k, v in os.environ.items() if k not in _CHILD_ENV_DENYLIST}
+    return {**env, **git_safe_directory_env(), **(extra or {})}
+
+
 # Track whether Java/Maven has been installed on-demand
 _java_maven_installed = False
 _java_maven_lock = threading.Lock()
@@ -545,7 +570,10 @@ def run_command(
             in the chain fails.
         env: Extra environment variables for the child, layered over the
             current environment rather than replacing it — the generators need
-            PATH, HOME and the proxy settings they were started with. Every
+            PATH, HOME and the proxy settings they were started with. The
+            action's own credentials (the upload token, the Dependency-Track
+            key, the OIDC request pair) are removed first, because generators
+            run build code from the scanned project. Every
             child also gets ``safe.directory`` via git's environment
             configuration (see ``git_safe_directory_env``), since generators
             routinely shell out to tools that ask git about the workspace.
@@ -587,10 +615,12 @@ def run_command(
     progress_thread.start()
 
     try:
-        # Safe by invariant: the executable (cmd[0]) is always an internal generator
-        # constant ("syft", "cdxgen", "trivy", ...), never user-controlled. Untrusted
-        # values (lockfile paths, image refs) reach only argv, and shell=False means
-        # no shell parsing — so neither command nor shell injection is reachable.
+        # Untrusted values (lockfile paths, image refs) reach only argv, and
+        # shell=False means no shell parsing, so shell injection is not reachable.
+        # cmd[0] is a generator constant ("syft", "cdxgen", "trivy", ...) except
+        # for the JVM generators, which run the project's own mvnw/gradlew; build
+        # tools run project code anyway. That is why the child never gets the
+        # action's credentials (see child_process_env).
         # nosemgrep: dangerous-subprocess-use-audit
         result = subprocess.run(
             cmd,
@@ -602,7 +632,7 @@ def run_command(
             cwd=cwd,
             # The caller's own overrides win over the safe.directory default,
             # so a generator that deliberately configures git keeps control.
-            env={**os.environ, **git_safe_directory_env(), **(env or {})},
+            env=child_process_env(env),
         )
         return result
     except subprocess.CalledProcessError as e:
