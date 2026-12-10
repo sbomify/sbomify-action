@@ -183,19 +183,22 @@ class ReviewScreen(WizardScreen):
             sup_name = supplier.get("name") if isinstance(supplier, dict) and supplier.get("name") else "(unnamed)"
             augmentation_label = f"sbomify.json · supplier [b]{_esc(_clip(str(sup_name)))}[/]"
         credentials_label: str = plan.credential_mode
+        trusted_publisher = ""
         if plan.credential_mode == "oidc":
             # Apply registers this repository as a trusted publisher on every
             # component, reused ones included, and the slug comes from
             # remote.origin.url. Show it here, where Apply confirms it: a
             # clone of someone else's repository would otherwise hand them
-            # upload rights without the user ever seeing the name.
+            # upload rights without the user ever seeing the name. It is
+            # shown whole, below the rows, never ellipsized: a clipped
+            # "organization-security/repo-…" cannot tell repo-a from repo-b,
+            # and the last line can wrap without misaligning anything.
             slug = self.wizard.state.facts.owner_repo_slug
-            prefix = "oidc · trusts "
-            credentials_label = (
-                f"{prefix}[b]{_esc(ellipsize(slug, _SUMMARY_VALUE_WIDTH - len(prefix)))}[/]"
-                if slug
-                else "oidc · no GitHub repo detected"
-            )
+            if slug:
+                credentials_label = "oidc · trusts the repository below"
+                trusted_publisher = f"\n\n[#CBCCCE]Trusted publisher [/]  [b]{_esc(slug)}[/]"
+            else:
+                credentials_label = "oidc · no GitHub repo detected"
         return (
             f"[#CBCCCE]Product           [/]  {product_label}\n"
             f"[#CBCCCE]Release strategy  [/]  {plan.release_strategy}\n"
@@ -204,6 +207,7 @@ class ReviewScreen(WizardScreen):
             f"[#CBCCCE]Enrichment        [/]  {enrich_label}\n"
             f"[#CBCCCE]SBOM formats      [/]  {formats_label}\n"
             f"[#CBCCCE]Build provenance  [/]  {attest_label}"
+            f"{trusted_publisher}"
         )
 
     def _render_diff(self, action_ref: str | None = None) -> None:

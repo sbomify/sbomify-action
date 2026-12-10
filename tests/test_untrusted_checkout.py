@@ -5,13 +5,17 @@ to reach the action's credentials, or a file outside the checkout.
 """
 
 import os
+import subprocess
+import sys
+import textwrap
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
 from sbomify_action._enrichment.sources import conan
-from sbomify_action._generation.utils import child_process_env, run_command
+from sbomify_action._generation.utils import child_process_env, protect_process_environment, run_command
 from sbomify_action.cli.main import _refuse_symlink_out_of_checkout
 from sbomify_action.cli.wizard.io import (
     SbomifyJsonOwnershipError,
@@ -19,6 +23,8 @@ from sbomify_action.cli.wizard.io import (
     write_sbomify_json,
     write_workflow,
 )
+from sbomify_action.cli.wizard.screens.review import ReviewScreen
+from sbomify_action.cli.wizard.state import RepoFacts, WizardState
 from sbomify_action.exceptions import FileProcessingError
 
 _SECRETS = {
@@ -53,6 +59,48 @@ class TestGeneratorChildrenDoNotGetTheCredentials:
 
         assert result.stdout.strip() == "absent"
 
+    @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="procfs and prctl are Linux-only")
+    def test_child_cannot_read_the_token_from_the_parents_procfs(self, tmp_path):
+        """Scrubbing the child's environment is not enough if it can read ours."""
+        parent = tmp_path / "parent.py"
+        parent.write_text(
+            textwrap.dedent(
+                """
+                import subprocess, sys
+                from sbomify_action._generation.utils import child_process_env, protect_process_environment
+                assert protect_process_environment()
+                probe = (
+                    "import os\\n"
+                    "for name in ('environ', 'mem'):\\n"
+                    "    try:\\n"
+                    "        open(f'/proc/{os.getppid()}/{name}', 'rb').read(1)\\n"
+                    "        print(name, 'readable')\\n"
+                    "    except OSError:\\n"
+                    "        print(name, 'denied')\\n"
+                )
+                result = subprocess.run([sys.executable, "-c", probe], env=child_process_env(), capture_output=True, text=True)
+                print(result.stdout, end="")
+                """
+            )
+        )
+        env = {**os.environ, **_SECRETS}
+        result = subprocess.run([sys.executable, str(parent)], env=env, capture_output=True, text=True, timeout=60)
+
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.split("\n")[:2] == ["environ denied", "mem denied"]
+
+    @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="procfs and prctl are Linux-only")
+    def test_children_stay_dumpable(self):
+        """The protection is ours alone; generators must not inherit it."""
+        protect_process_environment()
+        result = subprocess.run(
+            [sys.executable, "-c", "import ctypes; print(ctypes.CDLL(None).prctl(3, 0, 0, 0, 0))"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert result.stdout.strip() == "1"
+
 
 class TestConanHomeIsNotChosenByTheCheckout:
     def test_fresh_home_when_conan_home_is_unset(self):
@@ -66,6 +114,18 @@ class TestConanHomeIsNotChosenByTheCheckout:
     def test_operator_conan_home_is_respected(self, tmp_path):
         with patch.dict(os.environ, {"CONAN_HOME": str(tmp_path)}):
             assert conan._conan_home() == str(tmp_path)
+
+    def test_profiles_load_in_a_fresh_home(self, monkeypatch):
+        """A fresh home has no default profile; _get_profiles must not need one."""
+        pytest.importorskip("conan")
+        monkeypatch.delenv("CONAN_HOME", raising=False)
+        conan.clear_cache()
+
+        api = conan._get_conan_api()
+        assert api is not None
+        assert not (Path(api.home_folder) / "profiles" / "default").exists()
+        assert conan._get_profiles(api) is not None
+        conan.clear_cache()
 
     def test_conanrc_in_the_checkout_is_ignored(self, tmp_path, monkeypatch):
         pytest.importorskip("conan")
@@ -126,6 +186,70 @@ class TestDocumentFileSymlink:
         path = str(elsewhere / "link.pdf")
         with patch("sbomify_action.cli.main.workspace_candidates", return_value=(checkout,)):
             assert _refuse_symlink_out_of_checkout(path) == path
+
+    def test_symlink_to_a_sibling_directory_from_a_working_dir_is_fine(self, tmp_path, monkeypatch):
+        """--working-dir points at a subdirectory; the checkout is still the repository."""
+        (tmp_path / "docs").mkdir()
+        (tmp_path / "docs" / "report.pdf").write_text("doc")
+        sub = tmp_path / "service"
+        sub.mkdir()
+        (sub / "report.pdf").symlink_to(tmp_path / "docs" / "report.pdf")
+        monkeypatch.chdir(sub)
+
+        with patch("sbomify_action.cli.main.workspace_candidates", return_value=(tmp_path,)):
+            assert _refuse_symlink_out_of_checkout(str(sub / "report.pdf")) == str(sub / "report.pdf")
+            assert _refuse_symlink_out_of_checkout("../docs/report.pdf") == "../docs/report.pdf"
+
+    def test_dot_dot_out_of_the_checkout_is_left_to_the_workflow(self, tmp_path, monkeypatch):
+        checkout = tmp_path / "checkout"
+        checkout.mkdir()
+        (tmp_path / "shared").mkdir()
+        (tmp_path / "shared" / "report.pdf").write_text("doc")
+        monkeypatch.chdir(checkout)
+
+        with patch("sbomify_action.cli.main.workspace_candidates", return_value=(checkout,)):
+            assert _refuse_symlink_out_of_checkout("../shared/report.pdf") == "../shared/report.pdf"
+
+    def test_symlink_out_of_the_repository_from_a_working_dir_is_refused(self, tmp_path, monkeypatch):
+        (tmp_path / "outside.txt").write_text("secret")
+        repo = tmp_path / "repo"
+        sub = repo / "service"
+        sub.mkdir(parents=True)
+        (sub / "doc.pdf").symlink_to(tmp_path / "outside.txt")
+        monkeypatch.chdir(sub)
+
+        with patch("sbomify_action.cli.main.workspace_candidates", return_value=(repo,)):
+            with pytest.raises(FileProcessingError, match="points outside"):
+                _refuse_symlink_out_of_checkout("doc.pdf")
+
+
+class TestReviewShowsTheWholeTrustedPublisher:
+    def _summary(self, monkeypatch, slug):
+        facts = RepoFacts(
+            repo_root=Path("/tmp"),
+            is_git=True,
+            remote_url=f"git@github.com:{slug}.git",
+            suggested_repo_name="r",
+            default_branch="main",
+            current_branch="main",
+            has_release_tags=False,
+            owner_repo_slug=slug,
+            visibility="public",
+        )
+        state = WizardState(facts=facts)
+        state.plan.credential_mode = "oidc"
+        screen = ReviewScreen.__new__(ReviewScreen)
+        fake = SimpleNamespace(state=state, opts=SimpleNamespace(api_base_url="https://app.test"))
+        monkeypatch.setattr(ReviewScreen, "wizard", property(lambda self: fake))
+        return screen._summary()
+
+    def test_long_slugs_stay_distinguishable(self, monkeypatch):
+        a = self._summary(monkeypatch, "organization-security/repo-a")
+        b = self._summary(monkeypatch, "organization-security/repo-b")
+
+        assert "organization-security/repo-a" in a
+        assert "organization-security/repo-b" in b
+        assert a != b
 
 
 class TestWizardWritesDoNotFollowSymlinks:

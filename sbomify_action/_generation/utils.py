@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 from collections.abc import Callable
 from pathlib import Path
@@ -39,6 +40,38 @@ def child_process_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     """
     env = {k: v for k, v in os.environ.items() if k not in _CHILD_ENV_DENYLIST}
     return {**env, **git_safe_directory_env(), **(extra or {})}
+
+
+_PR_SET_DUMPABLE = 4
+
+
+def protect_process_environment() -> bool:
+    """Stop processes running as our user from reading our memory or environment.
+
+    Scrubbing a child's environment is not enough on its own: the child runs as
+    the same user, so a committed mvnw could read the credentials straight from
+    ``/proc/$PPID/environ`` (or ``/proc/$PPID/mem``). Marking this process
+    non-dumpable makes the kernel refuse that to anyone without
+    ``CAP_SYS_PTRACE``, which the container does not grant. It does not carry
+    over to children: exec makes them dumpable again, so generators run as
+    before. Call it once, at startup.
+
+    Returns True when the protection is in place. Linux only; elsewhere, and if
+    the call fails, it returns False and the action carries on.
+    """
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(_PR_SET_DUMPABLE, 0, 0, 0, 0) != 0:
+            logger.debug(f"prctl(PR_SET_DUMPABLE, 0) failed: errno {ctypes.get_errno()}")
+            return False
+    except (OSError, AttributeError) as e:
+        logger.debug(f"Could not mark the process non-dumpable: {e}")
+        return False
+    return True
 
 
 # Track whether Java/Maven has been installed on-demand
