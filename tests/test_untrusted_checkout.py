@@ -15,7 +15,12 @@ from unittest.mock import patch
 import pytest
 
 from sbomify_action._enrichment.sources import conan
-from sbomify_action._generation.utils import child_process_env, protect_process_environment, run_command
+from sbomify_action._generation.utils import (
+    _strip_token_args,
+    child_process_env,
+    protect_process_environment,
+    run_command,
+)
 from sbomify_action.cli.main import _refuse_symlink_out_of_checkout
 from sbomify_action.cli.wizard.io import (
     SbomifyJsonOwnershipError,
@@ -100,6 +105,59 @@ class TestGeneratorChildrenDoNotGetTheCredentials:
             timeout=30,
         )
         assert result.stdout.strip() == "1"
+
+
+class TestTokenIsMovedOffTheCommandLine:
+    """``/proc/<pid>/cmdline`` is readable even when the process is non-dumpable."""
+
+    @pytest.mark.parametrize(
+        ("args", "rest", "token"),
+        [
+            (["--token", "abc", "--upload"], ["--upload"], "abc"),
+            (["--upload", "--token=abc"], ["--upload"], "abc"),
+            (["wizard", "--token", "abc"], ["wizard"], "abc"),
+            (["--upload"], ["--upload"], None),
+            (["--", "--token", "abc"], ["--", "--token", "abc"], None),
+            (["--token"], ["--token"], None),
+        ],
+    )
+    def test_strip_token_args(self, args, rest, token):
+        assert _strip_token_args(args) == (rest, token)
+
+    @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="procfs is Linux-only")
+    def test_child_cannot_read_the_token_from_the_parents_cmdline(self, tmp_path):
+        parent = tmp_path / "parent.py"
+        parent.write_text(
+            textwrap.dedent(
+                """
+                import os, subprocess, sys
+                from sbomify_action._generation.utils import (
+                    child_process_env, move_token_off_command_line, protect_process_environment,
+                )
+                move_token_off_command_line()
+                assert protect_process_environment()
+                probe = (
+                    "import os\\n"
+                    "data = open(f'/proc/{os.getppid()}/cmdline', 'rb').read()\\n"
+                    "print('leaked' if b'tok-secret' in data else 'clean')\\n"
+                )
+                result = subprocess.run([sys.executable, "-c", probe], env=child_process_env(), capture_output=True, text=True)
+                print(result.stdout, end="")
+                print(os.environ.get("SBOMIFY_TOKEN"), sys.argv[1:])
+                """
+            )
+        )
+        env = {k: v for k, v in os.environ.items() if k not in _SECRETS}
+        result = subprocess.run(
+            [sys.executable, str(parent), "--token", "tok-secret", "--upload"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.splitlines() == ["clean", "tok-secret ['--upload']"]
 
 
 class TestConanHomeIsNotChosenByTheCheckout:

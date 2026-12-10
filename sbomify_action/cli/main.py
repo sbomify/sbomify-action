@@ -19,7 +19,7 @@ import sentry_sdk
 
 # Add cyclonedx imports for proper SBOM handling
 from .. import format_display_name
-from .._generation.utils import protect_process_environment
+from .._generation.utils import move_token_off_command_line, protect_process_environment
 from .._runtime import CIPlatform, get_platform, legacy_workspaces, workspace_candidates
 from .._upload import VALID_BOM_TYPES, VALID_DESTINATIONS
 from ..additional_packages import inject_additional_packages
@@ -4633,6 +4633,7 @@ def main() -> None:
     When called without arguments, it will use environment variables for configuration.
     When called with CLI arguments, those take precedence over environment variables.
     """
+    move_token_off_command_line()
     protect_process_environment()
     cli(standalone_mode=True)
 
