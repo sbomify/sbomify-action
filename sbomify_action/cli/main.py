@@ -1002,7 +1002,7 @@ def build_config(
     # keyword means "build from additional packages alone", which is a
     # statement about lock files and has no reading for a directory.
     expanded_source_dir = directory_expansion(source_dir) if source_dir else None
-    expanded_document_file = path_expansion(document_file) if document_file else None
+    expanded_document_file = _refuse_symlink_out_of_checkout(path_expansion(document_file)) if document_file else None
 
     # A document carries its own version, but most workflows already compute
     # one for the component and mean the same thing by it; fall back to that
@@ -1464,6 +1464,27 @@ def path_expansion(path: str) -> str:
             f"Specified input file '{path}' not found. "
             f"Searched in: {_format_search_locations(Path(path), relative_path, *workspace_paths)}"
         )
+
+
+def _refuse_symlink_out_of_checkout(path: str) -> str:
+    """Return ``path``, unless it lies in the checkout but resolves outside it.
+
+    For a file that is uploaded byte for byte (DOCUMENT_FILE). A checkout is
+    content its contributors control, and a symlink committed at the path the
+    workflow uploads, to /proc/self/environ say, would otherwise publish the
+    action's environment, upload token included, as a document. A path outside
+    the checkout was chosen by whoever wrote the workflow, so it is left alone.
+    """
+    given = Path(path).absolute()
+    resolved = given.resolve()
+    if resolved == given:
+        return path
+    for root in (Path.cwd(), *workspace_candidates()):
+        if given.is_relative_to(root.absolute()) and not resolved.is_relative_to(root.resolve()):
+            raise FileProcessingError(
+                f"Refusing to upload '{path}': it is a symlink in the checkout that points outside it, to '{resolved}'."
+            )
+    return path
 
 
 def _expand_lock_file_or_substitute(path: str) -> str:
