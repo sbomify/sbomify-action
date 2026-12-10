@@ -56,6 +56,14 @@ def protect_process_environment() -> bool:
     over to children: exec makes them dumpable again, so generators run as
     before. Call it once, at startup.
 
+    It covers this process only. A launcher above us that holds the same
+    credentials -- the CI job's shell on GitLab or Bitbucket, a developer's
+    shell running the CLI -- stays readable to a generator. That is outside
+    what this guards: those launchers run the checkout's own pipeline file, so
+    whoever controls the checkout already controls them. In the GitHub Action
+    this process is the container's entrypoint, with no ancestor in its PID
+    namespace for a generator to reach.
+
     Returns True when the protection is in place. Linux only; elsewhere, and if
     the call fails, it returns False and the action carries on.
     """
@@ -72,6 +80,66 @@ def protect_process_environment() -> bool:
         logger.debug(f"Could not mark the process non-dumpable: {e}")
         return False
     return True
+
+
+_TOKEN_ENV = "SBOMIFY_TOKEN"
+_REEXEC_MARKER = "_SBOMIFY_TOKEN_MOVED"
+
+
+def _strip_token_args(args: list[str]) -> tuple[list[str], str | None]:
+    """Remove every ``--token X`` / ``--token=X`` from ``args``; return the rest and the last value.
+
+    Stops at ``--``, after which nothing is an option.
+    """
+    rest: list[str] = []
+    token: str | None = None
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            rest.extend(args[i:])
+            break
+        if arg == "--token" and i + 1 < len(args):
+            token = args[i + 1]
+            i += 2
+            continue
+        if arg.startswith("--token="):
+            token = arg[len("--token=") :]
+            i += 1
+            continue
+        rest.append(arg)
+        i += 1
+    return rest, token
+
+
+def move_token_off_command_line() -> None:
+    """Re-exec ourselves with a ``--token`` value moved into the environment.
+
+    ``/proc/<pid>/cmdline`` stays readable to our own user even once the
+    process is non-dumpable, so a token given as ``--token`` would be there for
+    any generator child to read via its parent. Moving it to ``$SBOMIFY_TOKEN``
+    -- which ``--token`` already falls back to, and which outranks ``$TOKEN``
+    just as ``--token`` does -- puts it in ``environ``, which
+    :func:`protect_process_environment` does cover. Linux only, since that is
+    where procfs exposes it; a no-op when no ``--token`` is given.
+    """
+    if os.environ.pop(_REEXEC_MARKER, None) or not sys.platform.startswith("linux"):
+        return
+    user_args = sys.argv[1:]
+    rest, token = _strip_token_args(user_args)
+    if token is None:
+        return
+    # sys.orig_argv is what was exec'd (interpreter, its flags, the script or
+    # -m module); its tail is exactly the user's arguments.
+    orig = sys.orig_argv
+    if user_args and orig[len(orig) - len(user_args) :] != user_args:
+        return
+    launcher = orig[: len(orig) - len(user_args)]
+    env = {**os.environ, _TOKEN_ENV: token, _REEXEC_MARKER: "1"}
+    try:
+        os.execve(sys.executable, [*launcher, *rest], env)
+    except OSError as e:
+        logger.debug(f"Could not re-exec to move --token off the command line: {e}")
 
 
 # Track whether Java/Maven has been installed on-demand
