@@ -1476,10 +1476,16 @@ def _refuse_symlink_out_of_checkout(path: str) -> str:
     action's environment, upload token included, as a document. A path outside
     the checkout was chosen by whoever wrote the workflow, so it is left alone.
     """
-    # ``..`` is collapsed lexically, so ``../shared/report.pdf`` from a
-    # subdirectory counts as wherever it names, not as inside that subdirectory.
-    given = Path(os.path.normpath(Path(path).absolute()))
-    resolved = given.resolve()
+    # Where the path *is* (checkout membership) is decided lexically, with
+    # ``..`` collapsed, so ``../shared/report.pdf`` from a subdirectory counts
+    # as wherever it names, not as inside that subdirectory. What it *reads*
+    # is decided by resolving the path exactly as given: the uploader opens the
+    # original string, and the OS follows a symlink before applying ``..``, so
+    # with ``docs`` linked outside the checkout ``docs/../report.pdf`` reads
+    # the outside directory's parent, not ``<checkout>/report.pdf``.
+    absolute = Path(path).absolute()
+    given = Path(os.path.normpath(absolute))
+    resolved = absolute.resolve()
     if resolved == given:
         return path
     # The checkout is the workspace root, not the working directory: with
