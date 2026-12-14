@@ -1,8 +1,8 @@
-ARG UV_VERSION=0.13.5
+ARG UV_VERSION=0.13.13
 
 
 # UV binary stage
-FROM ghcr.io/astral-sh/uv:${UV_VERSION}@sha256:32a7bb39b496babbd997b0a39a4d66c126bdaf5661b302bf6f06abda8deca6ff AS uv-fetcher
+FROM ghcr.io/astral-sh/uv:${UV_VERSION}@sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af AS uv-fetcher
 
 # Python builder stage
 FROM python:3.14-slim-trixie AS builder
