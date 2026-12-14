@@ -1,5 +1,6 @@
 """Test Sentry error filtering for user vs system errors."""
 
+import logging
 import os
 import unittest
 from unittest.mock import patch
@@ -640,6 +641,22 @@ class TestSentryFiltering(unittest.TestCase):
         # generation error through, so the assertion those tests make is not
         # quietly passing because nothing happens any more.
         self.assertEqual(len(client.transport.envelopes), 1)
+
+    def test_logged_errors_still_become_sentry_events(self):
+        """
+        sentry-sdk 3 dropped LoggingIntegration from the defaults and changed
+        its event_level default to None. Without registering it explicitly a
+        caught-and-logged failure (``logger.error(...)``) never reaches Sentry,
+        and the log-record filters in before_send never run.
+        """
+        clear_sentry_state()
+        initialize_sentry()
+
+        integration = sentry_sdk.get_client().integrations.get("logging")
+        self.assertIsNotNone(integration, "LoggingIntegration must be registered")
+        event_handler = integration._event_handler
+        self.assertIsNotNone(event_handler, "logged errors must be captured as events")
+        self.assertEqual(event_handler.level, logging.ERROR)
 
     @patch.dict(os.environ, {"TELEMETRY": "false"}, clear=True)
     def test_sentry_telemetry_disabled(self):

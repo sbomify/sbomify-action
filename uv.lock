@@ -1969,7 +1969,7 @@ requires-dist = [
     { name = "referencing", specifier = ">=0.28.4" },
     { name = "requests", specifier = ">=2.32.3,<3" },
     { name = "rich", specifier = ">=14.2.0" },
-    { name = "sentry-sdk", specifier = ">=2.21.0,<4" },
+    { name = "sentry-sdk", specifier = ">=3.0.2,<4" },
     { name = "spdx-tools", specifier = ">=0.8.3" },
     { name = "textual", specifier = ">=0.85.0" },
     { name = "zstandard", specifier = ">=0.25.0" },
