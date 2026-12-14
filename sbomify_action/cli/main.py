@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 
 import click
 import sentry_sdk
+from sentry_sdk.integrations.logging import LoggingIntegration
 
 # Add cyclonedx imports for proper SBOM handling
 from .. import format_display_name
@@ -1267,6 +1268,11 @@ def initialize_sentry() -> None:
             # tokens if an unexpected exception fires inside sbomify_action.oidc.
             "stack_frame_variables": False,
         },
+        # sentry-sdk 3 no longer enables LoggingIntegration by default, and its
+        # event_level now defaults to None. Register it with the 2.x default so
+        # caught-and-logged errors keep reaching Sentry (and the log-record
+        # filters in before_send above keep applying to them).
+        integrations=[LoggingIntegration(event_level=logging.ERROR)],
     )
 
     # Set the action version as a tag (always safe to send)
