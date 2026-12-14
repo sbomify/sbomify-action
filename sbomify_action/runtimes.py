@@ -436,6 +436,14 @@ def _verify_attestation(artifact: Path, bundle_url: str, label: str) -> None:
     def _fetch_bundle() -> bytes:
         response = requests.get(bundle_url, timeout=(_CONNECT_TIMEOUT, _READ_TIMEOUT))
         response.raise_for_status()
+        # A proxy or an error page can answer 200 with HTML. Handed to cosign,
+        # that fails as an unproven binary, which reads as tampering when it
+        # is a download that went wrong. Treat it as one: retry, then say so.
+        if response.content.lstrip()[:1] == b"<":
+            content_type = response.headers.get("Content-Type") or "an HTML page"
+            raise requests.exceptions.ContentDecodingError(
+                f"got {content_type} instead of a Sigstore bundle from {bundle_url}"
+            )
         return response.content
 
     try:

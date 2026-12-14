@@ -434,6 +434,50 @@ class TestAttestationVerification:
         # single fetch.
         assert "--new-bundle-format" not in seen["cmd"]
 
+    def test_an_html_page_for_the_bundle_is_a_failed_download_not_a_bad_binary(self, monkeypatch):
+        """A proxy or an error page answering 200 with HTML used to reach cosign,
+        which failed with "invalid character '<'" and the fetch reported a binary
+        that does not prove it came from our build."""
+        payload = b"bytes-that-hash-correctly"
+        _register(monkeypatch, self._attested_spec(payload))
+        html = _FakeResponse(b"<!DOCTYPE html><html>Service unavailable</html>")
+        html.headers["Content-Type"] = "text/html"
+        monkeypatch.setattr(
+            runtimes.requests,
+            "get",
+            lambda url, *a, **k: html if url == "https://example.invalid/b" else _FakeResponse(payload),
+        )
+        monkeypatch.setattr(runtimes.time, "sleep", lambda s: None)
+        monkeypatch.setattr(runtimes.shutil, "which", lambda n: "/usr/bin/cosign" if n == "cosign" else None)
+        monkeypatch.setattr(
+            runtimes.subprocess, "run", lambda *a, **k: pytest.fail("cosign was handed a page that is not a bundle")
+        )
+
+        with pytest.raises(SBOMGenerationError, match="Failed to download the attestation bundle.*text/html"):
+            ensure_runtime("ourtool")
+        assert not list(Path(cache_root()).rglob("ourtool")), "unverified binary was left on disk"
+
+    def test_an_html_page_once_is_retried(self, monkeypatch):
+        payload = b"bytes-that-hash-correctly"
+        _register(monkeypatch, self._attested_spec(payload))
+        bundles = iter([b"<html>502</html>", b'{"mediaType": "bundle"}'])
+        monkeypatch.setattr(
+            runtimes.requests,
+            "get",
+            lambda url, *a, **k: (
+                _FakeResponse(next(bundles)) if url == "https://example.invalid/b" else _FakeResponse(payload)
+            ),
+        )
+        monkeypatch.setattr(runtimes.time, "sleep", lambda s: None)
+        monkeypatch.setattr(runtimes.shutil, "which", lambda n: "/usr/bin/cosign" if n == "cosign" else None)
+        monkeypatch.setattr(
+            runtimes.subprocess,
+            "run",
+            lambda cmd, *a, **k: runtimes.subprocess.CompletedProcess(cmd, 0, "Verified OK", ""),
+        )
+
+        assert (ensure_runtime("ourtool") / "ourtool").read_bytes() == payload
+
     def test_upstream_downloads_are_digest_pinned_only(self, monkeypatch):
         """No bundle declared means no cosign call, not a silent pass."""
         payload = b"vendor-bytes"
