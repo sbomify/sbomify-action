@@ -9,15 +9,14 @@ on:
       - master
 
 jobs:
-  build-and-publish-testpypi:
-    name: Build and publish to TestPyPI
+  sbom-testpypi:
+    name: Generate SBOM for TestPyPI
     runs-on: ubuntu-latest
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
-    environment:
-      name: testpypi
-      url: https://test.pypi.org/p/sbomify-action
+    # Kept out of the publish job: the action runs a container image, and the
+    # publish job holds id-token: write. Nothing here can mint a PyPI token.
     permissions:
-      id-token: write  # IMPORTANT: mandatory for trusted publishing and PEP 740 attestations
+      contents: read
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -37,6 +36,34 @@ jobs:
           AUGMENT: "true"
           ENRICH: "true"
           UPLOAD: "false"
+
+      - name: Upload SBOM
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom-testpypi
+          path: sbomify-action.cdx.json
+          if-no-files-found: error
+
+  build-and-publish-testpypi:
+    name: Build and publish to TestPyPI
+    needs: sbom-testpypi
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/p/sbomify-action
+    permissions:
+      id-token: write  # IMPORTANT: mandatory for trusted publishing and PEP 740 attestations
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download SBOM
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sbom-testpypi
 
       - name: Determine version
         id: version
@@ -73,15 +100,14 @@ jobs:
           repository-url: https://test.pypi.org/legacy/
           attestations: true  # PEP 740 digital attestations
 
-  build-and-publish-pypi:
-    name: Build and publish to PyPI
+  sbom-pypi:
+    name: Generate SBOM for PyPI
     runs-on: ubuntu-latest
     if: github.event_name == 'release'
-    environment:
-      name: pypi
-      url: https://pypi.org/p/sbomify-action
+    # Kept out of the publish job: the action runs a container image, and the
+    # publish job holds id-token: write. Nothing here can mint a PyPI token.
     permissions:
-      id-token: write  # IMPORTANT: mandatory for trusted publishing and PEP 740 attestations
+      contents: read
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -100,6 +126,34 @@ jobs:
           AUGMENT: "true"
           ENRICH: "true"
           UPLOAD: "false"
+
+      - name: Upload SBOM
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom-pypi
+          path: sbomify-action.cdx.json
+          if-no-files-found: error
+
+  build-and-publish-pypi:
+    name: Build and publish to PyPI
+    needs: sbom-pypi
+    runs-on: ubuntu-latest
+    if: github.event_name == 'release'
+    environment:
+      name: pypi
+      url: https://pypi.org/p/sbomify-action
+    permissions:
+      id-token: write  # IMPORTANT: mandatory for trusted publishing and PEP 740 attestations
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download SBOM
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sbom-pypi
 
       - name: Determine version
         id: version

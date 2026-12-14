@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 from collections.abc import Callable
 from pathlib import Path
@@ -15,6 +16,131 @@ from sbomify_action.logging_config import ESCAPE_RE as _ANSI_RE
 from sbomify_action.logging_config import logger
 from sbomify_action.release_version import normalize_release_version, tag_from_ci
 from sbomify_action.runtimes import ensure_runtime, fetching_is_enabled
+
+# Credentials the action itself uses, which no generator needs. Generators run
+# code from the scanned project -- a committed mvnw/gradlew, build.gradle,
+# build.sbt -- so whatever the child inherits, that code can read. The upload
+# token and the OIDC request pair are what would let it publish SBOMs as the
+# victim, so they never reach a child.
+_CHILD_ENV_DENYLIST = frozenset(
+    {
+        "TOKEN",
+        "SBOMIFY_TOKEN",
+        "DTRACK_API_KEY",
+        "ACTIONS_ID_TOKEN_REQUEST_URL",
+        "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+    }
+)
+
+
+def child_process_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    """The environment for a generator child: ours, minus the action's credentials.
+
+    ``extra`` is layered on top, so a caller can still set what its tool needs.
+    """
+    env = {k: v for k, v in os.environ.items() if k not in _CHILD_ENV_DENYLIST}
+    return {**env, **git_safe_directory_env(), **(extra or {})}
+
+
+_PR_SET_DUMPABLE = 4
+
+
+def protect_process_environment() -> bool:
+    """Stop processes running as our user from reading our memory or environment.
+
+    Scrubbing a child's environment is not enough on its own: the child runs as
+    the same user, so a committed mvnw could read the credentials straight from
+    ``/proc/$PPID/environ`` (or ``/proc/$PPID/mem``). Marking this process
+    non-dumpable makes the kernel refuse that to anyone without
+    ``CAP_SYS_PTRACE``, which the container does not grant. It does not carry
+    over to children: exec makes them dumpable again, so generators run as
+    before. Call it once, at startup.
+
+    It covers this process only. A launcher above us that holds the same
+    credentials -- the CI job's shell on GitLab or Bitbucket, a developer's
+    shell running the CLI -- stays readable to a generator. That is outside
+    what this guards: those launchers run the checkout's own pipeline file, so
+    whoever controls the checkout already controls them. In the GitHub Action
+    this process is the container's entrypoint, with no ancestor in its PID
+    namespace for a generator to reach.
+
+    Returns True when the protection is in place. Linux only; elsewhere, and if
+    the call fails, it returns False and the action carries on.
+    """
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(_PR_SET_DUMPABLE, 0, 0, 0, 0) != 0:
+            logger.debug(f"prctl(PR_SET_DUMPABLE, 0) failed: errno {ctypes.get_errno()}")
+            return False
+    except (OSError, AttributeError) as e:
+        logger.debug(f"Could not mark the process non-dumpable: {e}")
+        return False
+    return True
+
+
+_TOKEN_ENV = "SBOMIFY_TOKEN"
+_REEXEC_MARKER = "_SBOMIFY_TOKEN_MOVED"
+
+
+def _strip_token_args(args: list[str]) -> tuple[list[str], str | None]:
+    """Remove every ``--token X`` / ``--token=X`` from ``args``; return the rest and the last value.
+
+    Stops at ``--``, after which nothing is an option.
+    """
+    rest: list[str] = []
+    token: str | None = None
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            rest.extend(args[i:])
+            break
+        if arg == "--token" and i + 1 < len(args):
+            token = args[i + 1]
+            i += 2
+            continue
+        if arg.startswith("--token="):
+            token = arg[len("--token=") :]
+            i += 1
+            continue
+        rest.append(arg)
+        i += 1
+    return rest, token
+
+
+def move_token_off_command_line() -> None:
+    """Re-exec ourselves with a ``--token`` value moved into the environment.
+
+    ``/proc/<pid>/cmdline`` stays readable to our own user even once the
+    process is non-dumpable, so a token given as ``--token`` would be there for
+    any generator child to read via its parent. Moving it to ``$SBOMIFY_TOKEN``
+    -- which ``--token`` already falls back to, and which outranks ``$TOKEN``
+    just as ``--token`` does -- puts it in ``environ``, which
+    :func:`protect_process_environment` does cover. Linux only, since that is
+    where procfs exposes it; a no-op when no ``--token`` is given.
+    """
+    if os.environ.pop(_REEXEC_MARKER, None) or not sys.platform.startswith("linux"):
+        return
+    user_args = sys.argv[1:]
+    rest, token = _strip_token_args(user_args)
+    if token is None:
+        return
+    # sys.orig_argv is what was exec'd (interpreter, its flags, the script or
+    # -m module); its tail is exactly the user's arguments.
+    orig = sys.orig_argv
+    if user_args and orig[len(orig) - len(user_args) :] != user_args:
+        return
+    launcher = orig[: len(orig) - len(user_args)]
+    env = {**os.environ, _TOKEN_ENV: token, _REEXEC_MARKER: "1"}
+    try:
+        os.execve(sys.executable, [*launcher, *rest], env)
+    except OSError as e:
+        logger.debug(f"Could not re-exec to move --token off the command line: {e}")
+
 
 # Track whether Java/Maven has been installed on-demand
 _java_maven_installed = False
@@ -545,7 +671,10 @@ def run_command(
             in the chain fails.
         env: Extra environment variables for the child, layered over the
             current environment rather than replacing it — the generators need
-            PATH, HOME and the proxy settings they were started with. Every
+            PATH, HOME and the proxy settings they were started with. The
+            action's own credentials (the upload token, the Dependency-Track
+            key, the OIDC request pair) are removed first, because generators
+            run build code from the scanned project. Every
             child also gets ``safe.directory`` via git's environment
             configuration (see ``git_safe_directory_env``), since generators
             routinely shell out to tools that ask git about the workspace.
@@ -587,10 +716,12 @@ def run_command(
     progress_thread.start()
 
     try:
-        # Safe by invariant: the executable (cmd[0]) is always an internal generator
-        # constant ("syft", "cdxgen", "trivy", ...), never user-controlled. Untrusted
-        # values (lockfile paths, image refs) reach only argv, and shell=False means
-        # no shell parsing — so neither command nor shell injection is reachable.
+        # Untrusted values (lockfile paths, image refs) reach only argv, and
+        # shell=False means no shell parsing, so shell injection is not reachable.
+        # cmd[0] is a generator constant ("syft", "cdxgen", "trivy", ...) except
+        # for the JVM generators, which run the project's own mvnw/gradlew; build
+        # tools run project code anyway. That is why the child never gets the
+        # action's credentials (see child_process_env).
         # nosemgrep: dangerous-subprocess-use-audit
         result = subprocess.run(
             cmd,
@@ -602,7 +733,7 @@ def run_command(
             cwd=cwd,
             # The caller's own overrides win over the safe.directory default,
             # so a generator that deliberately configures git keeps control.
-            env={**os.environ, **git_safe_directory_env(), **(env or {})},
+            env=child_process_env(env),
         )
         return result
     except subprocess.CalledProcessError as e:
