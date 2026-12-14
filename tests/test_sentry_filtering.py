@@ -658,6 +658,24 @@ class TestSentryFiltering(unittest.TestCase):
         self.assertIsNotNone(event_handler, "logged errors must be captured as events")
         self.assertEqual(event_handler.level, logging.ERROR)
 
+    def test_log_records_are_not_sent_as_sentry_logs(self):
+        """
+        sentry-sdk 3's LoggingIntegration ships every INFO+ record as a Sentry
+        Log by default. Those uploads bypass before_send, so user-error and
+        auth-failure records it drops would still leave the runner that way.
+        """
+        clear_sentry_state()
+        initialize_sentry()
+
+        integration = sentry_sdk.get_client().integrations.get("logging")
+        self.assertIsNone(integration._logs_handler, "log records must not be sent as Sentry Logs")
+
+        client = sentry_sdk.get_client()
+        logging.getLogger("sbomify_action").warning("Configuration error: no SBOM file found")
+        client.flush()
+        sent = [item.type for envelope in client.transport.envelopes for item in envelope.items]
+        self.assertNotIn("log", sent)
+
     @patch.dict(os.environ, {"TELEMETRY": "false"}, clear=True)
     def test_sentry_telemetry_disabled(self):
         """

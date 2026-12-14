@@ -1273,8 +1273,10 @@ def initialize_sentry() -> None:
         # sentry-sdk 3 no longer enables LoggingIntegration by default, and its
         # event_level now defaults to None. Register it with the 2.x default so
         # caught-and-logged errors keep reaching Sentry (and the log-record
-        # filters in before_send above keep applying to them).
-        integrations=[LoggingIntegration(event_level=logging.ERROR)],
+        # filters in before_send above keep applying to them). level=None turns
+        # off 3.x's Sentry Logs upload, which ships INFO+ records past
+        # before_send and so past the user-error and auth-failure filters.
+        integrations=[LoggingIntegration(level=None, event_level=logging.ERROR)],
     )
 
     # Set the action version as a tag (always safe to send)
