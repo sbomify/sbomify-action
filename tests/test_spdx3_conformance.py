@@ -633,6 +633,9 @@ class TestEnrichAndAugmentProduceValidDocuments:
             def fetch_metadata(self, purl, merge_results=True):
                 return metadata
 
+            def fetch_cryptography(self):
+                return {}
+
         source_path, out = tmp_path / "in.json", tmp_path / "out.json"
         source_path.write_text(json.dumps(source))
         _enrich_spdx3_sbom(source_path, out, _Enricher())
