@@ -252,6 +252,8 @@ In this repository:
 
 **Tool runtimes.** Only `cyclonedx-py` ships with the package. Syft, cdxgen, the JVM toolchain, Go, Rust, PHP, .NET, `crane` and `cosign` are not baked into the image — they are downloaded on first use, verified against a digest pinned at build time, and cached. Set `SBOMIFY_TOOL_CACHE` to persist that cache across CI runs, or `SBOMIFY_FETCH_RUNTIMES=0` to opt out for air-gapped builds. See [tool runtimes](https://sbomify.com/sbomify-action/advanced/#tool-runtimes).
 
+**Cryptography in dependencies (off by default).** With `ENRICH=true`, set `SBOMIFY_ENRICH_CRYPTOGRAPHY=true` to record which quantum-vulnerable and post-quantum algorithms [opencbom](https://opencbom.com) has found in each open-source package, as `opencbom:*` properties (CycloneDX) or in the package comment (SPDX). Post-quantum migration plans start with this inventory. It sends the names and versions of packages found in a public registry to opencbom.com; packages no public registry knows are not sent. `opencbom:versionMatch: nearest` marks a result from another version than yours, and an empty result is not proof that a package contains no cryptography.
+
 **Trivy** is currently not shipped, after [compromised releases in March 2026](https://sbomify.com/2026/03/26/trivy-compromise-hardening-sbomify-action/). The remaining generators cover every supported ecosystem.
 
 **Pinning.** Examples here use `@master` so they stay correct as the action moves. Do not ship that: pin to a release tag, or for production to a full 40-character commit SHA — see [SECURITY.md](https://github.com/sbomify/sbomify-action/blob/master/SECURITY.md). The wizard does this automatically for the workflows it generates.
