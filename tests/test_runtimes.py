@@ -215,17 +215,82 @@ def test_unknown_runtime_is_rejected():
         ensure_runtime("no-such-tool")
 
 
-def test_cache_falls_back_when_home_is_unwritable(monkeypatch, tmp_path):
-    """The non-root case: HOME exists but cannot be written to."""
+@pytest.fixture
+def shared_tmp(monkeypatch, tmp_path):
+    """The non-root case: HOME exists but cannot be written to, leaving only the temp dir."""
+    shared = tmp_path / "tmp"
+    shared.mkdir()
     monkeypatch.delenv("SBOMIFY_TOOL_CACHE", raising=False)
     monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
     monkeypatch.setenv("HOME", "/proc/nonexistent-home")
-    monkeypatch.setattr(runtimes.tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(runtimes.tempfile, "tempdir", str(shared))
+    return shared
+
+
+def _own_temp_cache(shared: Path) -> Path:
+    return shared / f"sbomify-runtimes-{os.getuid()}"
+
+
+def test_cache_falls_back_when_home_is_unwritable(shared_tmp):
+    root = cache_root()
+
+    assert root == _own_temp_cache(shared_tmp)
+    assert root.stat().st_mode & 0o777 == 0o700
+
+
+def test_temp_cache_is_reused_by_a_later_run(shared_tmp):
+    """Runtimes are up to 190MB; a second run by the same user must not fetch them again."""
+    first = cache_root()
+    (first / "tool").touch()
+    reset_runtime_cache()
+
+    assert cache_root() == first
+    assert (first / "tool").exists()
+
+
+def test_tools_planted_in_the_shared_temp_dir_are_not_trusted(monkeypatch, shared_tmp):
+    """A ready marker is taken as proof of verification, so it must not come from another user."""
+    spec = _raw_spec(b"genuine")
+    _register(monkeypatch, spec)
+    _serve(monkeypatch, b"genuine")
+    arch = current_arch()
+    for name in ("sbomify-runtimes", _own_temp_cache(shared_tmp).name):
+        prefix = shared_tmp / name / f"{spec.name}-{spec.version}-{arch}"
+        prefix.mkdir(parents=True)
+        (prefix / spec.name).write_bytes(b"planted")
+        (prefix / runtimes._READY).write_text(runtimes._digest_line(spec, arch) + "\n")
+        (shared_tmp / name).chmod(0o777)
+
+    bin_dir = ensure_runtime(spec.name)
+
+    assert (bin_dir / spec.name).read_bytes() == b"genuine"
+
+
+@pytest.mark.parametrize("kind", ["symlink", "file", "group-writable", "other-owner"])
+def test_untrusted_temp_cache_is_replaced_by_one_private_directory(monkeypatch, shared_tmp, tmp_path, kind):
+    path = _own_temp_cache(shared_tmp)
+    if kind == "symlink":
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir(mode=0o700)
+        path.symlink_to(elsewhere)
+    elif kind == "file":
+        path.touch()
+    elif kind == "group-writable":
+        path.mkdir()
+        path.chmod(0o770)
+    else:
+        path.mkdir(mode=0o700)
+        uid = os.getuid()
+        path.rename(shared_tmp / f"sbomify-runtimes-{uid + 1}")
+        monkeypatch.setattr(runtimes.os, "getuid", lambda: uid + 1)
+        path = _own_temp_cache(shared_tmp)
 
     root = cache_root()
 
-    assert root == tmp_path / "sbomify-runtimes"
-    assert root.is_dir()
+    assert root != path
+    assert root.parent == shared_tmp
+    assert root.stat().st_mode & 0o777 == 0o700
+    assert cache_root() == root, "every lookup in a run must share one cache"
 
 
 def test_cache_honours_explicit_override(monkeypatch, tmp_path):
@@ -630,10 +695,10 @@ class TestBundleFileLock:
             pass
 
     def test_a_symlinked_lock_file_is_refused_not_followed(self, tmp_path, monkeypatch):
-        """cache_root() can be a world-writable tempdir.
+        """SBOMIFY_TOOL_CACHE can be a directory other users can write to.
 
-        A container with no writable HOME falls back to one, so the lock file
-        is not always somewhere only we can create things. Following a symlink
+        It is used as given, so the lock file is not always somewhere only we
+        can create things. Following a symlink
         there -- or opening it with "w" -- would let anyone who can plant
         .bundle-jvm.lock have us truncate whatever it points at.
         """
