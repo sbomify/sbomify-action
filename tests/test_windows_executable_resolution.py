@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -50,7 +52,7 @@ def test_run_command_executes_the_resolved_path_with_the_child_path(monkeypatch:
         calls["which_path"] = path
         return SHIM
 
-    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+    def fake_run(cmd: str, **kwargs: Any) -> subprocess.CompletedProcess[str]:
         calls["cmd"] = cmd
         calls["env_path"] = kwargs["env"].get("PATH")
         return subprocess.CompletedProcess(cmd, 0, "", "")
@@ -59,8 +61,24 @@ def test_run_command_executes_the_resolved_path_with_the_child_path(monkeypatch:
     monkeypatch.setattr(utils.shutil, "which", which)
     monkeypatch.setattr(utils.subprocess, "run", fake_run)
 
-    run_command(["cdxgen", "."], "cdxgen", env={"PATH": r"C:\tools"})
+    monkeypatch.setenv("SystemRoot", r"C:\Windows")
+    run_command(["cdxgen", r"C:\work\R&D\sbom.json"], "cdxgen", env={"PATH": r"C:\tools"})
 
-    assert calls["cmd"] == [SHIM, "."]
+    assert calls["cmd"] == rf'"C:\Windows\System32\cmd.exe" /d /v:off /s /c ""{SHIM}" "C:\work\R&D\sbom.json""'
     # Resolved against the PATH the child will actually see, not ours.
     assert calls["which_path"] == calls["env_path"] == r"C:\tools"
+
+
+@pytest.mark.parametrize("arg", ['a"b', "%PATH%", "a\nb", "a\rb"])
+def test_batch_rejects_expansion_and_broken_quotes(arg: str) -> None:
+    with pytest.raises(utils.SBOMGenerationError):
+        utils._windows_batch_command([SHIM, arg])
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires Windows cmd.exe")
+def test_batch_receives_ampersand_path_intact(tmp_path: Path) -> None:
+    shim = tmp_path / "fake tool.cmd"
+    shim.write_text("@echo off\necho %1\n")
+    output = r"C:\work\R&D\sbom.json"
+    result = run_command([str(shim), output], "fake tool", capture_output=True)
+    assert result.stdout.strip() == f'"{output}"'

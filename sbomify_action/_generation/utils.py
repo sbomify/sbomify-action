@@ -1,5 +1,6 @@
 """Shared utilities for SBOM generation."""
 
+import ntpath
 import os
 import re
 import shutil
@@ -527,6 +528,18 @@ def resolve_windows_executable(cmd: list[str], path: str | None = None) -> list[
     return [resolved, *cmd[1:]] if resolved else cmd
 
 
+def _windows_batch_command(cmd: list[str]) -> str:
+    """Quote every token for cmd.exe, including paths without spaces like R&D."""
+    # /s strips the outer pair. Disable AutoRun and delayed expansion.
+    # Percent expansion works even inside quotes. Refuse it, embedded
+    # quotes and line breaks rather than letting them change the command.
+    if any(re.search(r'["%\r\n]', arg) for arg in cmd):
+        raise SBOMGenerationError("Unsafe argument for a Windows batch file")
+    shell = ntpath.join(os.environ["SystemRoot"], "System32", "cmd.exe")
+    tokens = " ".join(f'"{arg}"' for arg in cmd)
+    return f'"{shell}" /d /v:off /s /c "{tokens}"'
+
+
 def run_command(
     cmd: list[str],
     command_name: str,
@@ -613,8 +626,10 @@ def run_command(
         # values (lockfile paths, image refs) reach only argv, and shell=False means
         # no shell parsing — so neither command nor shell injection is reachable.
         # nosemgrep: dangerous-subprocess-use-audit
+        resolved = resolve_windows_executable(cmd, child_env.get("PATH"))
+        is_batch = os.name == "nt" and resolved and resolved[0].lower().endswith((".cmd", ".bat"))
         result = subprocess.run(
-            resolve_windows_executable(cmd, child_env.get("PATH")),
+            _windows_batch_command(resolved) if is_batch else resolved,
             capture_output=capture_output,
             check=True,
             text=True,
