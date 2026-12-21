@@ -1,9 +1,16 @@
 """Tests for license database cache directory configuration."""
 
+import gzip
+import json
 import os
+import stat
+from collections.abc import Iterator
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+import pytest
+
+import sbomify_action._enrichment.sources.license_db as license_db
 from sbomify_action._enrichment.sources.license_db import get_cache_dir
 
 
@@ -86,3 +93,50 @@ class TestLicenseDBCacheDir:
             assert "license-db" in str(cache_dir)
             # Should NOT be empty string path
             assert str(cache_dir) != "/license-db"
+
+    @pytest.fixture
+    def fallback_env(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+        """An uncreatable cache dir, and an empty shared temp dir to fall back to."""
+        blocked = tmp_path / "blocked"
+        blocked.write_text("")  # a file, so mkdir beneath it fails like a read-only /.cache
+        shared_tmp = tmp_path / "tmp"
+        shared_tmp.mkdir()
+        monkeypatch.setenv("SBOMIFY_CACHE_DIR", str(blocked))
+        monkeypatch.setattr(license_db.tempfile, "tempdir", str(shared_tmp))
+        license_db._private_temp_cache_dir.cache_clear()
+        license_db.clear_cache()
+        yield shared_tmp
+        license_db._private_temp_cache_dir.cache_clear()
+        license_db.clear_cache()
+
+    def test_unwritable_cache_dir_falls_back_to_private_tempdir(self, fallback_env: Path):
+        """A home without write access (HOME=/ under a non-root uid) must not abort enrichment."""
+        cache_dir = license_db.get_cache_dir()
+
+        assert cache_dir.parent == fallback_env
+        assert cache_dir.is_dir()
+        if os.name == "posix":
+            assert stat.S_IMODE(cache_dir.stat().st_mode) == 0o700
+
+    def test_fallback_ignores_databases_planted_in_shared_tempdir(self, fallback_env: Path):
+        """Another user's files under the shared temp dir must never be read as license data."""
+        planted = fallback_env / "sbomify" / "license-db"
+        planted.mkdir(parents=True)
+        with gzip.open(planted / "alpine-3.20.json.gz", "wt", encoding="utf-8") as f:
+            json.dump({"packages": {"planted": {}}}, f)
+
+        genuine = {"packages": {"genuine": {}}}
+        source = license_db.LicenseDBSource()
+        with patch.object(source, "_download_from_release", return_value=genuine) as download:
+            assert source._load_database("alpine", "3.20", Mock()) == genuine
+        download.assert_called_once()
+
+    def test_fallback_downloads_a_database_once_per_run(self, fallback_env: Path):
+        """Every source in a run shares the fallback, even once the in-memory cache is cleared."""
+        first, second = license_db.LicenseDBSource(), license_db.LicenseDBSource()
+        genuine = {"packages": {"genuine": {}}}
+        with patch.object(license_db.LicenseDBSource, "_download_from_release", return_value=genuine) as download:
+            assert first._load_database("alpine", "3.20", Mock()) == genuine
+            license_db.clear_cache()
+            assert second._load_database("alpine", "3.20", Mock()) == genuine
+        download.assert_called_once()
