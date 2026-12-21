@@ -99,14 +99,41 @@ def sbomify_json_has_wizard_sentinel(path: Path) -> bool:
     return isinstance(data, dict) and WIZARD_JSON_SENTINEL_KEY in data
 
 
-def write_workflow(path: Path, content: str) -> None:
+def _escapes_repo(path: Path, repo_root: Path | None) -> bool:
+    """True if writing ``path`` would follow a symlink, or land outside ``repo_root``.
+
+    The wizard runs on checkouts it did not write, and ``write_text`` and
+    ``mkdir`` follow symlinks. A repository could commit ``sboms.yml``,
+    ``sbomify.json.bak`` or ``.github/workflows`` itself as a link to a file
+    elsewhere, and the wizard would create or overwrite that file as the user.
+    """
+    if path.is_symlink():
+        return True
+    if repo_root is None:
+        return False
+    # The nearest ancestor that exists: mkdir creates the rest, and a link
+    # anywhere above shows up as a resolved path outside the repository.
+    parent = path.parent
+    while not parent.exists() and parent != parent.parent:
+        parent = parent.parent
+    return not parent.resolve().is_relative_to(repo_root.resolve())
+
+
+def write_workflow(path: Path, content: str, repo_root: Path | None = None) -> None:
     """Write the wizard's workflow file at ``path``.
 
     Raises ``WorkflowOwnershipError`` if the file exists but has no
     sentinel — the apply phase translates that into a clear error
     message. Otherwise overwrites in-place; git tracks the previous
     version so we don't bother with ``.bak``.
+
+    Also refuses a ``path`` that is a symlink, or whose directory resolves
+    outside ``repo_root`` when one is given.
     """
+    if _escapes_repo(path, repo_root):
+        raise WorkflowOwnershipError(
+            f"{path} is a symlink or lies outside the repository. Refusing to write through it."
+        )
     if path.exists() and not file_has_wizard_header(path):
         raise WorkflowOwnershipError(
             f"{path} exists but does not appear to be wizard-generated "
@@ -118,7 +145,7 @@ def write_workflow(path: Path, content: str) -> None:
     path.write_text(content, encoding="utf-8")
 
 
-def write_sbomify_json(path: Path, payload: dict[str, Any]) -> None:
+def write_sbomify_json(path: Path, payload: dict[str, Any], repo_root: Path | None = None) -> None:
     """Write a wizard-stamped sbomify.json at ``path``.
 
     Mirrors ``write_workflow``: refuses to overwrite a file that exists
@@ -138,7 +165,15 @@ def write_sbomify_json(path: Path, payload: dict[str, Any]) -> None:
     ``.bak`` for byte-identical writes (re-running the wizard with no
     edits) so the bak doesn't get spuriously refreshed with the same
     content on every dry-run-then-real cycle.
+
+    Neither ``path`` nor its ``.bak`` is written through a symlink, and with
+    ``repo_root`` given both must stay inside the repository.
     """
+    backup = path.with_suffix(path.suffix + ".bak")
+    if _escapes_repo(path, repo_root) or _escapes_repo(backup, repo_root):
+        raise SbomifyJsonOwnershipError(
+            f"{path} or {backup.name} is a symlink or lies outside the repository. Refusing to write through it."
+        )
     if path.exists() and not sbomify_json_has_wizard_sentinel(path):
         raise SbomifyJsonOwnershipError(
             f"{path} exists but does not appear to be wizard-generated "
@@ -160,6 +195,6 @@ def write_sbomify_json(path: Path, payload: dict[str, Any]) -> None:
         except OSError:
             previous = None
         if previous is not None and previous != serialized:
-            path.with_suffix(path.suffix + ".bak").write_text(previous, encoding="utf-8")
+            backup.write_text(previous, encoding="utf-8")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(serialized, encoding="utf-8")
