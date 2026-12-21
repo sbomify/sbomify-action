@@ -1,5 +1,6 @@
 """Test Sentry error filtering for user vs system errors."""
 
+import logging
 import os
 import unittest
 from unittest.mock import patch
@@ -640,6 +641,40 @@ class TestSentryFiltering(unittest.TestCase):
         # generation error through, so the assertion those tests make is not
         # quietly passing because nothing happens any more.
         self.assertEqual(len(client.transport.envelopes), 1)
+
+    def test_logged_errors_still_become_sentry_events(self):
+        """
+        sentry-sdk 3 dropped LoggingIntegration from the defaults and changed
+        its event_level default to None. Without registering it explicitly a
+        caught-and-logged failure (``logger.error(...)``) never reaches Sentry,
+        and the log-record filters in before_send never run.
+        """
+        clear_sentry_state()
+        initialize_sentry()
+
+        integration = sentry_sdk.get_client().integrations.get("logging")
+        self.assertIsNotNone(integration, "LoggingIntegration must be registered")
+        event_handler = integration._event_handler
+        self.assertIsNotNone(event_handler, "logged errors must be captured as events")
+        self.assertEqual(event_handler.level, logging.ERROR)
+
+    def test_log_records_are_not_sent_as_sentry_logs(self):
+        """
+        sentry-sdk 3's LoggingIntegration ships every INFO+ record as a Sentry
+        Log by default. Those uploads bypass before_send, so user-error and
+        auth-failure records it drops would still leave the runner that way.
+        """
+        clear_sentry_state()
+        initialize_sentry()
+
+        integration = sentry_sdk.get_client().integrations.get("logging")
+        self.assertIsNone(integration._logs_handler, "log records must not be sent as Sentry Logs")
+
+        client = sentry_sdk.get_client()
+        logging.getLogger("sbomify_action").warning("Configuration error: no SBOM file found")
+        client.flush()
+        sent = [item.type for envelope in client.transport.envelopes for item in envelope.items]
+        self.assertNotIn("log", sent)
 
     @patch.dict(os.environ, {"TELEMETRY": "false"}, clear=True)
     def test_sentry_telemetry_disabled(self):

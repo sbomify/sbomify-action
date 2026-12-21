@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 
 import click
 import sentry_sdk
+from sentry_sdk.integrations.logging import LoggingIntegration
 
 # Add cyclonedx imports for proper SBOM handling
 from .. import format_display_name
@@ -1254,14 +1255,28 @@ def initialize_sentry() -> None:
 
     sentry_sdk.init(
         dsn=sentry_dsn,
-        send_default_pii=True,
         traces_sample_rate=1.0,
-        profiles_sample_rate=1.0,
+        # sentry-sdk 3 replaced transaction-based profiles_sample_rate with
+        # a session sample rate; "trace" profiles while a transaction runs.
+        profile_session_sample_rate=1.0,
+        profile_lifecycle="trace",
         before_send=before_send,  # type: ignore[arg-type]
         release=f"sbomify-action@{SBOMIFY_VERSION}",
-        # Don't capture frame locals — they can hold OIDC JWTs / Bearer tokens
-        # if an unexpected exception fires inside sbomify_action.oidc.
-        include_local_variables=False,
+        # sentry-sdk 3 folds send_default_pii and include_local_variables into
+        # data_collection. user_info keeps what send_default_pii=True sent.
+        data_collection={
+            "user_info": True,
+            # Don't capture frame locals — they can hold OIDC JWTs / Bearer
+            # tokens if an unexpected exception fires inside sbomify_action.oidc.
+            "stack_frame_variables": False,
+        },
+        # sentry-sdk 3 no longer enables LoggingIntegration by default, and its
+        # event_level now defaults to None. Register it with the 2.x default so
+        # caught-and-logged errors keep reaching Sentry (and the log-record
+        # filters in before_send above keep applying to them). level=None turns
+        # off 3.x's Sentry Logs upload, which ships INFO+ records past
+        # before_send and so past the user-error and auth-failure filters.
+        integrations=[LoggingIntegration(level=None, event_level=logging.ERROR)],
     )
 
     # Set the action version as a tag (always safe to send)
