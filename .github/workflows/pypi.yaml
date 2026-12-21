@@ -8,10 +8,14 @@ on:
     branches:
       - master
 
+permissions:
+  contents: read
+
 jobs:
   build-and-publish-testpypi:
     name: Build and publish to TestPyPI
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     needs: sbom
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
     environment:
@@ -70,6 +74,7 @@ jobs:
   build-and-publish-pypi:
     name: Build and publish to PyPI
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     needs: sbom
     if: github.event_name == 'release'
     environment:
@@ -131,6 +136,7 @@ jobs:
   sbom:
     name: Generate SBOM (PEP 770)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
 
@@ -185,6 +191,9 @@ jobs:
           uv sync --frozen --no-dev
           rm -f sbomify-action.cdx.json
           uv run --frozen --no-dev --no-sync sbomify-action
+
+      - name: Fail if the SBOM lists no components
+        run: jq -e '.components | length > 0' sbomify-action.cdx.json
 
       - name: Upload SBOM
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
