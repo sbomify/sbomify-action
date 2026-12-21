@@ -293,6 +293,29 @@ def test_untrusted_temp_cache_is_replaced_by_one_private_directory(monkeypatch, 
     assert cache_root() == root, "every lookup in a run must share one cache"
 
 
+def test_cache_location_does_not_change_during_a_run(shared_tmp):
+    """The bundle lock and the files it protects are looked up separately and must stay together."""
+    path = _own_temp_cache(shared_tmp)
+    path.touch()  # unusable, so the run gets a directory of its own
+    root = cache_root()
+
+    path.unlink()  # the per-user directory would now be accepted
+
+    assert cache_root() == root
+
+
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 0)() == 0, reason="root ignores mode bits")
+def test_read_only_per_user_cache_does_not_stop_the_run(shared_tmp):
+    path = _own_temp_cache(shared_tmp)
+    path.mkdir(mode=0o500)
+
+    root = cache_root()
+
+    assert root != path
+    assert root.parent == shared_tmp
+    (root / "tool").touch()
+
+
 def test_cache_honours_explicit_override(monkeypatch, tmp_path):
     target = tmp_path / "pinned-cache"
     monkeypatch.setenv("SBOMIFY_TOOL_CACHE", str(target))

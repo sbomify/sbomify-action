@@ -37,7 +37,6 @@ from __future__ import annotations
 
 import atexit
 import contextlib
-import functools
 import hashlib
 import os
 import platform
@@ -255,39 +254,6 @@ def current_arch() -> str:
     raise SBOMGenerationError(f"No pinned tool runtimes for architecture {platform.machine()!r}")
 
 
-@functools.lru_cache(maxsize=1)
-def _process_temp_cache() -> Path:
-    """Create a cache under the temp directory for this process only, removed at exit."""
-    path = Path(tempfile.mkdtemp(prefix="sbomify-runtimes-"))
-    atexit.register(shutil.rmtree, path, ignore_errors=True)
-    return path
-
-
-def _private_temp_cache() -> Path:
-    """Return a cache directory under the temp directory that only this user can write to.
-
-    Anything carrying a ready marker is executed without being verified again,
-    and the temp directory is shared with every other user on the machine. So
-    the per-user directory, which lets consecutive runs reuse their downloads,
-    is used only if it is a real directory we own and nobody else can access.
-    Otherwise this process gets a new directory of its own.
-    """
-    if not hasattr(os, "getuid"):  # Windows: no owner or mode bits to check
-        return _process_temp_cache()
-    path = Path(tempfile.gettempdir()) / f"sbomify-runtimes-{os.getuid()}"
-    try:
-        with contextlib.suppress(FileExistsError):
-            path.mkdir(mode=0o700)
-        info = path.lstat()  # not stat(): a symlink must fail the check, not be followed
-    except OSError:
-        return _process_temp_cache()
-    if stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077:
-        return path
-    if not _process_temp_cache.cache_info().currsize:  # once per run, not once per lookup
-        logger.warning(f"Not using {path} for tool runtimes: it is not a directory private to this user")
-    return _process_temp_cache()
-
-
 def _is_writable(directory: Path) -> bool:
     """Whether a file can be created in directory, creating it first if needed."""
     try:
@@ -300,16 +266,30 @@ def _is_writable(directory: Path) -> bool:
         return False
 
 
-def cache_root() -> Path:
-    """Return the first writable cache location.
+def _per_user_temp_cache() -> Path | None:
+    """Return this user's cache directory under the temp directory, if it is safe to use.
 
-    Ordered so that operators can pin the cache somewhere persistent (and so
-    CI can point it at a restored cache), falling back to locations that
-    exist even when the container runs as a uid with no home directory --
-    which is the normal case once the image stops running as root. The last
-    of those is under the shared temp directory, so it has to be private to
-    this user; the others are the operator's choice and are used as given.
+    Anything carrying a ready marker is executed without being verified again,
+    and the temp directory is shared with every other user on the machine. So
+    the directory must be a real one that we own and nobody else can access.
     """
+    if not hasattr(os, "getuid"):  # Windows: no owner or mode bits to check
+        return None
+    path = Path(tempfile.gettempdir()) / f"sbomify-runtimes-{os.getuid()}"
+    try:
+        with contextlib.suppress(FileExistsError):
+            path.mkdir(mode=0o700)
+        info = path.lstat()  # not stat(): a symlink must fail the check, not be followed
+    except OSError:
+        return None
+    private = stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077
+    if private and _is_writable(path):
+        return path
+    logger.warning(f"Not using {path} for tool runtimes: it is not a writable directory private to this user")
+    return None
+
+
+def _select_cache_root() -> Path:
     candidates = []
     if explicit := os.environ.get("SBOMIFY_TOOL_CACHE"):
         candidates.append(Path(explicit))
@@ -321,12 +301,40 @@ def cache_root() -> Path:
     for candidate in candidates:
         if _is_writable(candidate):
             return candidate
-    with contextlib.suppress(OSError):
-        fallback = _private_temp_cache()
-        if _is_writable(fallback):
-            return fallback
+    if per_user := _per_user_temp_cache():
+        return per_user
+    try:
+        path = Path(tempfile.mkdtemp(prefix="sbomify-runtimes-"))
+    except OSError as exc:
+        raise SBOMGenerationError(
+            "No writable directory for tool runtimes. Set SBOMIFY_TOOL_CACHE to a writable path."
+        ) from exc
+    atexit.register(shutil.rmtree, path, ignore_errors=True)
+    return path
 
-    raise SBOMGenerationError("No writable directory for tool runtimes. Set SBOMIFY_TOOL_CACHE to a writable path.")
+
+_cache_root: Path | None = None
+_cache_root_lock = threading.Lock()
+
+
+def cache_root() -> Path:
+    """Return the first writable cache location, chosen once per run.
+
+    Ordered so that operators can pin the cache somewhere persistent (and so
+    CI can point it at a restored cache), falling back to locations that
+    exist even when the container runs as a uid with no home directory --
+    which is the normal case once the image stops running as root. Those are
+    under the shared temp directory, so they have to be private to this user;
+    the others are the operator's choice and are used as given.
+
+    The choice is kept because _bundle_file_lock() and the code it protects
+    each ask for it, and have to be given the same directory.
+    """
+    global _cache_root
+    with _cache_root_lock:
+        if _cache_root is None:
+            _cache_root = _select_cache_root()
+        return _cache_root
 
 
 def _human(size: float) -> str:
@@ -1199,5 +1207,6 @@ def _prepend_path(directory: Path) -> None:
 
 def reset_runtime_cache() -> None:
     """Forget memoised lookups. For tests."""
+    global _cache_root
     _resolved.clear()
-    _process_temp_cache.cache_clear()
+    _cache_root = None
