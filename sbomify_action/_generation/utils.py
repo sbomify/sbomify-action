@@ -427,27 +427,9 @@ REGISTRY_UNREACHABLE_PATTERNS = [
 ]
 
 
-# Lines that describe the local Docker daemon rather than the registry: a
-# daemon on a TCP socket (``DOCKER_HOST=tcp://...:2375``, GitLab's docker:dind)
-# fails with the same ``dial tcp ...`` wording. Tools aggregate one line per
-# source, so a dead daemon next to a registry that answered must not be read as
-# a network the user has to fix.
-_DOCKER_DAEMON_LINE_PATTERNS = [
-    r"docker daemon",
-    r"error during connect",
-    r"docker\.sock",
-    r":237[56]\b",
-    r"dial tcp (127\.\d+\.\d+\.\d+|\[::1\]|localhost)[:\s]",
-]
-
-
-# A request to the registry API (``/v2/`` in the distribution spec). It names
-# the registry outright, so it wins over the daemon exclusions above: a local
-# registry on ``localhost:5000`` is still a registry, not the Docker daemon,
-# whose API lives under ``/v1.NN/`` and ``/_ping``. The authority stops at the
-# first ``/``, so only a path that starts with ``/v2/`` counts: a daemon request
-# such as ``/v1.47/images/registry.example.com/v2/app:1.0/json`` names the
-# registry only inside the image reference.
+# Require a registry API request on the failing line. A daemon connection
+# or an unrelated update check can time out alongside a cataloger failure.
+# Match the start of the path so /v2/ inside an image name does not count.
 _REGISTRY_API_REQUEST_PATTERN = r"https?://[^\s\"'/]+/v2/"
 
 # The registry answered, but with a server-side failure. Tools wrap every
@@ -487,8 +469,6 @@ def detect_registry_unreachable(stderr: str) -> bool:
         if not any(re.search(pattern, line, re.IGNORECASE) for pattern in REGISTRY_UNREACHABLE_PATTERNS):
             continue
         if re.search(_REGISTRY_API_REQUEST_PATTERN, line, re.IGNORECASE):
-            return True
-        if not any(re.search(pattern, line, re.IGNORECASE) for pattern in _DOCKER_DAEMON_LINE_PATTERNS):
             return True
     return False
 

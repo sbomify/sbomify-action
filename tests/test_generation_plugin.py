@@ -1585,6 +1585,23 @@ class TestRunCommandDockerImageNotFound(unittest.TestCase):
         self.assertNotIsInstance(cm.exception, DockerImageNotFoundError)
 
     @patch("subprocess.run")
+    def test_update_timeout_does_not_hide_cataloger_failure(self, mock_run):
+        import subprocess
+
+        from sbomify_action._generation.utils import run_command
+        from sbomify_action.exceptions import DockerImageNotFoundError, SBOMGenerationError
+
+        cmd = ["syft", "scan", "alpine:3.20"]
+        stderr = (
+            'WARN update check: Get "https://toolbox-data.anchore.io/syft/releases/latest/VERSION": '
+            "net/http: TLS handshake timeout\nERROR cataloger failed"
+        )
+        mock_run.side_effect = subprocess.CalledProcessError(1, cmd, stderr=stderr)
+        with self.assertRaises(SBOMGenerationError) as cm:
+            run_command(cmd, "syft", docker_image="alpine:3.20")
+        self.assertNotIsInstance(cm.exception, DockerImageNotFoundError)
+
+    @patch("subprocess.run")
     def test_unreachable_registry_raises_typed_error_naming_the_network(self, mock_run):
         """A registry the runner cannot reach is a typed, user-side error whose message says so."""
         import subprocess
