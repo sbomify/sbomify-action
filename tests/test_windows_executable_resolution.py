@@ -82,3 +82,13 @@ def test_batch_receives_ampersand_path_intact(tmp_path: Path) -> None:
     output = r"C:\work\R&D\sbom.json"
     result = run_command([str(shim), output], "fake tool", capture_output=True)
     assert result.stdout.strip() == f'"{output}"'
+
+
+def test_relative_path_shim_is_anchored_before_changing_cwd(monkeypatch: pytest.MonkeyPatch) -> None:
+    import ntpath
+
+    relative = r"node_modules\.bin\cdxgen.cmd"
+    expected = ntpath.normpath(ntpath.join(os.getcwd(), relative))
+    monkeypatch.setattr(utils.os, "name", "nt")
+    monkeypatch.setattr(utils.shutil, "which", lambda *a, **k: relative)
+    assert resolve_windows_executable(["cdxgen", "."], r"node_modules\.bin") == [expected, "."]

@@ -525,7 +525,8 @@ def resolve_windows_executable(cmd: list[str], path: str | None = None) -> list[
     if os.name != "nt" or not cmd:
         return cmd
     resolved = shutil.which(cmd[0], path=path)
-    return [resolved, *cmd[1:]] if resolved else cmd
+    # Anchor relative PATH entries before the child switches to the lockfile directory.
+    return [ntpath.abspath(resolved), *cmd[1:]] if resolved else cmd
 
 
 def _windows_batch_command(cmd: list[str]) -> str:
