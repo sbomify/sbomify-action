@@ -19,8 +19,8 @@ from sbomify_action._upload import DocumentUploadInput, DocumentUploadResult
 from sbomify_action._upload.documents import MAX_DOCUMENT_SIZE
 from sbomify_action._upload.documents import upload_document as upload_document_input
 from sbomify_action.cli.main import SBOMIFY_PRODUCTION_API, build_config, run_pipeline
-from sbomify_action.logging_config import logger
 from sbomify_action.exceptions import APIError, AuthError
+from sbomify_action.logging_config import logger
 from sbomify_action.sbomify_api import SbomifyApiClient
 from sbomify_action.upload import upload_document
 
