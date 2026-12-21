@@ -17,11 +17,14 @@ Strategy:
 4. Cache the result locally for future use
 """
 
+import atexit
+import functools
 import gzip
 import io
 import json
 import os
 import re
+import shutil
 import tempfile
 import threading
 from pathlib import Path
@@ -132,6 +135,20 @@ def clear_cache() -> None:
     _release_assets_cache = None
 
 
+@functools.lru_cache(maxsize=1)
+def _private_temp_cache_dir() -> Path:
+    """Create this process's private cache directory, removed again at exit.
+
+    Cached databases are trusted as they are, so they must never be read from
+    a fixed path under the shared temp directory: another local user could
+    create it first and plant their own. mkdtemp() picks an unused name and
+    makes the directory accessible to this user only.
+    """
+    path = Path(tempfile.mkdtemp(prefix="sbomify-license-db-"))
+    atexit.register(shutil.rmtree, path, ignore_errors=True)
+    return path
+
+
 def get_cache_dir() -> Path:
     """Get the cache directory, creating it if needed.
 
@@ -139,9 +156,10 @@ def get_cache_dir() -> Path:
     1. SBOMIFY_CACHE_DIR environment variable (explicit cache location)
     2. XDG_CACHE_HOME/sbomify/license-db (XDG standard)
     3. ~/.cache/sbomify/license-db (fallback)
-    4. <tmp>/sbomify/license-db, when the above cannot be created -- a
+    4. A private temp directory, when the above cannot be created -- a
        container run as a uid without a home directory gets HOME=/, and
-       /.cache is not writable there
+       /.cache is not writable there. It lasts for this process only; set
+       SBOMIFY_CACHE_DIR to a writable path to keep the cache between runs
     """
     explicit_cache = os.environ.get("SBOMIFY_CACHE_DIR")
     if explicit_cache:
@@ -153,9 +171,8 @@ def get_cache_dir() -> Path:
         cache_dir.mkdir(parents=True, exist_ok=True)
         return cache_dir
     except OSError as e:
-        fallback = Path(tempfile.gettempdir()) / "sbomify" / "license-db"
-        logger.warning(f"License database cache {cache_dir} is not writable ({e}); using {fallback} instead")
-        fallback.mkdir(parents=True, exist_ok=True)
+        fallback = _private_temp_cache_dir()
+        logger.warning(f"License database cache {cache_dir} is not writable ({e}); using {fallback} for this run")
         return fallback
 
 
