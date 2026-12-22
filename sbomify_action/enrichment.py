@@ -76,10 +76,14 @@ from spdx_tools.spdx.model import (  # type: ignore[attr-defined]
 from spdx_tools.spdx.parser.jsonlikedict.license_expression_parser import LicenseExpressionParser
 from spdx_tools.spdx.parser.parse_anything import parse_file as spdx_parse_file
 from spdx_tools.spdx.writer.write_anything import write_file as spdx_write_file
+from spdx_tools.spdx3.model.software.package import Package as Spdx3Package
 
 from . import format_display_name
 
 # Import from plugin architecture
+from ._enrichment.cryptography import PROPERTY_PREFIX as CRYPTOGRAPHY_PREFIX
+from ._enrichment.cryptography import SOURCE_NAME as CRYPTOGRAPHY_SOURCE
+from ._enrichment.cryptography import CryptographyEvidence
 from ._enrichment.enricher import Enricher, clear_all_caches
 from ._enrichment.lifecycle_data import get_distro_lifecycle
 from ._enrichment.metadata import NormalizedMetadata
@@ -1454,6 +1458,73 @@ def _enrich_spdx_document_with_plugin_architecture(document: Document, enricher:
     return stats
 
 
+def _add_cryptography_to_cyclonedx(bom: Bom, enricher: Enricher) -> None:
+    """Add the cryptography found in each dependency as component properties."""
+    found = enricher.fetch_cryptography()
+    added: list[CryptographyEvidence] = []
+    for component in bom.components:
+        purl_str = str(component.purl) if component.purl else ""
+        if not (evidence := found.get(purl_str)):
+            continue
+        # Never mix two assessments: one added before this run stays as it is.
+        if any(prop.name.startswith(CRYPTOGRAPHY_PREFIX) for prop in component.properties):
+            continue
+        properties = evidence.properties()
+        for name, value in properties:
+            component.properties.add(Property(name=name, value=value))
+        get_audit_trail().record_component_enriched(purl_str, [name for name, _ in properties], CRYPTOGRAPHY_SOURCE)
+        added.append(evidence)
+    _log_cryptography_summary(added)
+
+
+def _cryptography_comment(existing: str | None, evidence: CryptographyEvidence) -> str | None:
+    """The package comment with the evidence appended, or None if it already holds some."""
+    if existing and CRYPTOGRAPHY_PREFIX in existing:
+        return None
+    note = "; ".join(f"{name}={value}" for name, value in evidence.properties())
+    return f"{existing}{COMMENT_DELIMITER}{note}" if existing else note
+
+
+def _add_cryptography_to_spdx(document: Document, enricher: Enricher) -> None:
+    """Add the cryptography found in each dependency to the package comment, as for lifecycle data."""
+    found = enricher.fetch_cryptography()
+    added: list[CryptographyEvidence] = []
+    for package, purl_str in _extract_packages_from_spdx(document):
+        if (evidence := found.get(purl_str)) and (comment := _cryptography_comment(package.comment, evidence)):
+            package.comment = comment
+            get_audit_trail().record_component_enriched(purl_str, ["comment (cryptography)"], CRYPTOGRAPHY_SOURCE)
+            added.append(evidence)
+    _log_cryptography_summary(added)
+
+
+def _add_cryptography_to_spdx3(packages: list[Spdx3Package], enricher: Enricher) -> None:
+    """Add the cryptography found in each dependency to the comment of an SPDX 3 package."""
+    found = enricher.fetch_cryptography()
+    added: list[CryptographyEvidence] = []
+    for package in packages:
+        purl_str = package.package_url or ""
+        if (evidence := found.get(purl_str)) and (comment := _cryptography_comment(package.comment, evidence)):
+            package.comment = comment
+            get_audit_trail().record_component_enriched(purl_str, ["comment (cryptography)"], CRYPTOGRAPHY_SOURCE)
+            added.append(evidence)
+    _log_cryptography_summary(added)
+
+
+def _log_cryptography_summary(added: list[CryptographyEvidence]) -> None:
+    """Say what was added, and how much of it is about another version."""
+    if not added:
+        return
+    vulnerable = sum(bool(e.quantum_vulnerable) for e in added)
+    post_quantum = sum(bool(e.post_quantum) for e in added)
+    other_version = sum(not e.exact_version for e in added)
+    not_analysed = sum(e.analysis == "not-analysed" for e in added)
+    logger.info(
+        f"Cryptography evidence from {CRYPTOGRAPHY_SOURCE} added to {len(added)} component(s): "
+        f"{vulnerable} with quantum-vulnerable algorithms, {post_quantum} with post-quantum algorithms, "
+        f"{other_version} assessed in another version, {not_analysed} whose source could not be analysed"
+    )
+
+
 def _enrich_spdx3_sbom(input_path: Path, output_path: Path, enricher: Enricher) -> None:
     """Enrich an SPDX 3 SBOM using Payload model objects."""
     from .spdx3 import (
@@ -1613,6 +1684,8 @@ def _enrich_spdx3_sbom(input_path: Path, output_path: Path, enricher: Enricher) 
                 elif "externalRef" in field_name:
                     stats["external_refs_added"] += 1
 
+    _add_cryptography_to_spdx3(packages, enricher)
+
     # Print summary
     from .console import print_enrichment_summary
 
@@ -1764,6 +1837,8 @@ def _enrich_cyclonedx_sbom(data: Dict[str, Any], input_path: Path, output_path: 
         stats["components_enriched"] += self_ref_enriched
         stats["publishers_added"] += self_ref_enriched
 
+    _add_cryptography_to_cyclonedx(bom, enricher)
+
     # Print summary
     _log_cyclonedx_enrichment_summary(stats, len(components))
 
@@ -1815,6 +1890,8 @@ def _enrich_spdx_sbom(input_path: Path, output_path: Path, enricher: Enricher) -
     os_stats = _enrich_spdx_os_packages(document)
     if os_stats.get("lifecycle_added", 0) > 0:
         stats["os_lifecycle_added"] = os_stats["lifecycle_added"]
+
+    _add_cryptography_to_spdx(document, enricher)
 
     # Print summary
     _log_spdx_enrichment_summary(stats, len(packages))

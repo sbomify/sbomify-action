@@ -17,6 +17,7 @@ from packageurl import PackageURL
 from sbomify_action.http_client import USER_AGENT
 from sbomify_action.logging_config import logger
 
+from . import cryptography
 from .metadata import NormalizedMetadata
 from .registry import SourceRegistry
 from .sources import (
@@ -118,6 +119,7 @@ class Enricher:
         """
         self._registry = registry or create_default_registry()
         self._session: Optional[requests.Session] = None
+        self._public_purls: list[str] = []
 
     @property
     def registry(self) -> SourceRegistry:
@@ -166,7 +168,30 @@ class Enricher:
             return None
 
         session = self._get_session()
-        return self._registry.fetch_metadata(purl, session, merge_results)
+        metadata = self._registry.fetch_metadata(purl, session, merge_results)
+        if cryptography.is_public(metadata):
+            self._public_purls.append(purl_str)
+        return metadata
+
+    def fetch_cryptography(self) -> dict[str, cryptography.CryptographyEvidence]:
+        """
+        Look up which cryptography has been found in the packages of this run.
+
+        Off unless SBOMIFY_ENRICH_CRYPTOGRAPHY is set, because it sends package
+        names to opencbom.com. Asks only about packages that fetch_metadata()
+        found in a public registry.
+
+        Returns:
+            Dictionary mapping PURL string to the evidence found for it
+        """
+        if not cryptography.is_enabled() or not self._public_purls:
+            return {}
+        found = cryptography.lookup(self._public_purls, self._get_session())
+        logger.info(
+            f"Cryptography lookup at {cryptography.SOURCE_NAME}: {len(found)} of {len(self._public_purls)} "
+            "public package(s) have a record"
+        )
+        return found
 
     def fetch_all_metadata(
         self, purl_strs: List[str], merge_results: bool = True
