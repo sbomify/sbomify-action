@@ -1515,10 +1515,13 @@ def _log_cryptography_summary(added: list[CryptographyEvidence]) -> None:
     if not added:
         return
     vulnerable = sum(bool(e.quantum_vulnerable) for e in added)
+    post_quantum = sum(bool(e.post_quantum) for e in added)
     other_version = sum(not e.exact_version for e in added)
+    not_analysed = sum(e.analysis == "not-analysed" for e in added)
     logger.info(
         f"Cryptography evidence from {CRYPTOGRAPHY_SOURCE} added to {len(added)} component(s): "
-        f"{vulnerable} with quantum-vulnerable algorithms, {other_version} assessed in another version"
+        f"{vulnerable} with quantum-vulnerable algorithms, {post_quantum} with post-quantum algorithms, "
+        f"{other_version} assessed in another version, {not_analysed} whose source could not be analysed"
     )
 
 

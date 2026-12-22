@@ -186,7 +186,12 @@ class Enricher:
         """
         if not cryptography.is_enabled() or not self._public_purls:
             return {}
-        return cryptography.lookup(self._public_purls, self._get_session())
+        found = cryptography.lookup(self._public_purls, self._get_session())
+        logger.info(
+            f"Cryptography lookup at {cryptography.SOURCE_NAME}: {len(found)} of {len(self._public_purls)} "
+            "public package(s) have a record"
+        )
+        return found
 
     def fetch_all_metadata(
         self, purl_strs: List[str], merge_results: bool = True
