@@ -270,6 +270,24 @@ class TestTransientFailuresAreNotPersisted:
         with pytest.raises(TransientSourceError):
             ClearlyDefinedSource().fetch(PackageURL.from_string("pkg:pypi/requests@2.32.3"), session)
 
+    @pytest.mark.parametrize("statuses", [[503], [404, 429]], ids=["versioned request", "latest fallback"])
+    def test_a_throttled_pypi_answer_is_not_stored_as_a_miss(self, statuses):
+        """The PyPI source returned None for these, which the registry
+        stored as "PyPI has no such package" for the miss TTL."""
+        from unittest.mock import Mock
+
+        from sbomify_action._enrichment.sources import pypi
+
+        pypi.clear_cache()
+        registry = SourceRegistry()
+        registry.register(pypi.PyPISource())
+        session = Mock(spec=requests.Session)
+        session.get.side_effect = [Mock(status_code=status) for status in statuses]
+        purl = PackageURL.from_string("pkg:pypi/example@2.0.0")
+
+        assert registry.fetch_metadata(purl, session) is None
+        assert cache.get("pypi.org", purl.to_string()) == (False, None)
+
     def test_a_404_is_still_a_cacheable_miss(self):
         """Only transient failures are exempt; a genuine absence still caches."""
         from unittest.mock import Mock

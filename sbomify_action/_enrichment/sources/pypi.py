@@ -250,6 +250,7 @@ class PyPISource:
                     logger.warning(
                         f"Transient PyPI error on latest fallback for {purl.name}: HTTP {response.status_code}"
                     )
+                    raise TransientSourceError(f"HTTP {response.status_code} from {self.name}")
                 return metadata
 
             metadata = None
@@ -273,6 +274,9 @@ class PyPISource:
                     f"Transient PyPI error for {purl.name}@{purl.version or 'latest'}: "
                     f"HTTP {response.status_code} (not caching — later components will retry)"
                 )
+                # Returning None here would reach the registry as "PyPI has
+                # no such package" and be stored as a miss.
+                raise TransientSourceError(f"HTTP {response.status_code} from {self.name}")
             return metadata
 
         except requests.exceptions.Timeout:

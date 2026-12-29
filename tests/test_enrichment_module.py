@@ -1013,9 +1013,8 @@ class TestPyPISource:
         transient.status_code = 503
         mock_session.get.side_effect = [versioned, transient]
 
-        metadata = source.fetch(purl, mock_session)
-
-        assert metadata is None
+        with pytest.raises(TransientSourceError):
+            source.fetch(purl, mock_session)
         assert f"pypi:foo{pypi_module._LATEST_CACHE_SUFFIX}" not in pypi_module._cache, (
             "transient 5xx must not be cached — retries can still succeed later"
         )
@@ -1207,6 +1206,7 @@ class TestPyPISource:
     @pytest.mark.parametrize(
         "status_code",
         [
+            403,  # blocked before reaching PyPI, says nothing about the package
             429,  # rate limit — always transient
             500,  # internal server error
             502,  # bad gateway
@@ -1229,9 +1229,8 @@ class TestPyPISource:
         failed.status_code = status_code
         mock_session.get.return_value = failed
 
-        metadata = source.fetch(purl, mock_session)
-
-        assert metadata is None
+        with pytest.raises(TransientSourceError):
+            source.fetch(purl, mock_session)
         assert "pypi:foo:1.0" not in pypi_module._cache, (
             f"transient HTTP {status_code} on the primary URL must not be cached"
         )
