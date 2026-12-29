@@ -193,8 +193,15 @@ class PyPISource:
                 response = session.get(latest_url, timeout=DEFAULT_TIMEOUT)
                 metadata = None
                 if response.status_code == 200:
-                    metadata = self._normalize_response(purl.name, response.json())
+                    data = response.json()
+                    # The unversioned record describes PyPI's latest release,
+                    # which is some other version unless it says otherwise.
+                    # The name-only slot is shared by every version of the
+                    # package, so it never holds release data.
+                    metadata = self._normalize_response(purl.name, data, version_specific=False)
                     _cache[latest_cache_key] = metadata
+                    if data.get("info", {}).get("version") == raw_version:
+                        metadata = self._normalize_response(purl.name, data)
                     _cache[cache_key] = metadata
                 elif response.status_code == 404:
                     # Genuine "package gone" — permanent, safe to cache.
@@ -210,7 +217,9 @@ class PyPISource:
 
             metadata = None
             if response.status_code == 200:
-                metadata = self._normalize_response(purl.name, response.json())
+                # A PURL without a version was answered by the unversioned
+                # endpoint, whose release files are the latest release's.
+                metadata = self._normalize_response(purl.name, response.json(), version_specific=bool(raw_version))
                 _cache[cache_key] = metadata
             elif response.status_code == 404:
                 # Package genuinely missing — permanent, safe to cache so
@@ -256,13 +265,19 @@ class PyPISource:
             _cache[cache_key] = None
             return None
 
-    def _normalize_response(self, package_name: str, data: Dict[str, Any]) -> NormalizedMetadata:
+    def _normalize_response(
+        self, package_name: str, data: Dict[str, Any], version_specific: bool = True
+    ) -> NormalizedMetadata:
         """
         Normalize PyPI API response to NormalizedMetadata.
 
         Args:
             package_name: Name of the package
             data: Raw PyPI JSON API response
+            version_specific: False when `data` is not known to describe the
+                release being enriched. The fields read from its release
+                files (filename, hashes, release date, yanked state) are
+                then left out, because they belong to another release.
 
         Returns:
             NormalizedMetadata with extracted fields
@@ -325,7 +340,7 @@ class PyPISource:
         # the same artifact.
         distribution_filename = None
         distribution_hashes: Dict[str, str] = {}
-        urls = data.get("urls", [])
+        urls = data.get("urls", []) if version_specific else []
         selected_dist: Optional[Dict[str, Any]] = None
         for dist in urls:
             fn = dist.get("filename", "")
@@ -363,7 +378,7 @@ class PyPISource:
                 upload_date = upload_time.strip().split("T", 1)[0]
                 cle_release_date = upload_date
 
-        is_yanked = is_pep691_yanked(info.get("yanked"))
+        is_yanked = version_specific and is_pep691_yanked(info.get("yanked"))
         if not is_yanked and selected_dist is not None:
             is_yanked = is_pep691_yanked(selected_dist.get("yanked"))
         if is_yanked and upload_date:

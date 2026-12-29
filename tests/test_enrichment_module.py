@@ -1019,6 +1019,135 @@ class TestPyPISource:
             "transient 5xx must not be cached — retries can still succeed later"
         )
 
+    # --- The unversioned record describes the latest release only -------------
+
+    @staticmethod
+    def _missing() -> Mock:
+        response = Mock()
+        response.status_code = 404
+        return response
+
+    @staticmethod
+    def _torch_record(version: str) -> Mock:
+        """A PyPI record for torch whose release files belong to `version`."""
+        response = Mock()
+        response.status_code = 200
+        response.json.return_value = {
+            "info": {
+                "version": version,
+                "summary": "Tensors and dynamic neural networks",
+                "license": "BSD-3-Clause",
+                "author": "PyTorch Team",
+                "project_urls": {"Source": "https://github.com/pytorch/pytorch"},
+                "yanked": True,
+            },
+            "urls": [
+                {
+                    "filename": f"torch-{version}-cp311-none-any.whl",
+                    "digests": {"sha256": "a" * 64},
+                    "upload_time_iso_8601": "2024-01-30T00:00:00Z",
+                    "yanked": True,
+                }
+            ],
+        }
+        return response
+
+    @staticmethod
+    def _assert_package_fields_only(metadata):
+        """Package-level fields are filled, nothing describes a release."""
+        assert metadata.description == "Tensors and dynamic neural networks"
+        assert metadata.licenses == ["BSD-3-Clause"]
+        assert metadata.maintainer_name == "PyTorch Team"
+        assert metadata.repository_url == "git+https://github.com/pytorch/pytorch"
+        assert metadata.hashes == {}
+        assert metadata.distribution_filename is None
+        assert metadata.cle_release_date is None
+        assert metadata.cle_eol is None
+        assert not {"hashes", "distribution_filename", "cle_release_date", "cle_eol"} & set(metadata.field_sources)
+
+    def test_versioned_404_fallback_does_not_borrow_latest_release_data(self, mock_session):
+        """PyPI has no record of a `+local` build, so the lookup falls back to
+        the unversioned record, which describes the latest release. That
+        release's filename, digests, upload date and yanked state are not
+        this component's, and must not be written onto it."""
+        source = PyPISource()
+        purl = PackageURL.from_string("pkg:pypi/torch@2.1.0%2Bcu118")
+        assert purl.version == "2.1.0+cu118"
+        mock_session.get.side_effect = [self._missing(), self._torch_record("2.2.0")]
+
+        metadata = source.fetch(purl, mock_session)
+
+        self._assert_package_fields_only(metadata)
+
+        component = Component(name="torch", version="2.1.0+cu118", type=ComponentType.LIBRARY)
+        _apply_metadata_to_cyclonedx_component(component, metadata)
+        assert component.description == "Tensors and dynamic neural networks"
+        assert len(component.licenses) > 0
+        assert not component.hashes
+        assert not {p.name for p in component.properties} & {
+            "bsi:component:filename",
+            "cdx:lifecycle:milestone:generalAvailability",
+            "cdx:lifecycle:milestone:endOfLife",
+        }
+
+        package = Package(spdx_id="SPDXRef-torch", name="torch", download_location="NOASSERTION")
+        _apply_metadata_to_spdx_package(package, metadata)
+        assert package.description == "Tensors and dynamic neural networks"
+        assert not package.checksums
+
+    def test_versionless_purl_gets_no_release_data(self, mock_session):
+        """A PURL without a version names no release, so the latest release's
+        artifact is not its artifact either."""
+        source = PyPISource()
+        mock_session.get.return_value = self._torch_record("2.2.0")
+
+        metadata = source.fetch(PackageURL.from_string("pkg:pypi/torch"), mock_session)
+
+        self._assert_package_fields_only(metadata)
+
+    def test_exact_version_record_still_carries_its_hashes(self, mock_session):
+        """The versioned endpoint answers for the release that was asked for,
+        so its artifact data still reaches the component."""
+        source = PyPISource()
+        mock_session.get.return_value = self._torch_record("2.2.0")
+
+        metadata = source.fetch(PackageURL.from_string("pkg:pypi/torch@2.2.0"), mock_session)
+
+        assert metadata.hashes == {"sha256": "a" * 64}
+        assert metadata.distribution_filename == "torch-2.2.0-cp311-none-any.whl"
+        assert metadata.cle_release_date == "2024-01-30"
+        assert metadata.cle_eol == "2024-01-30"
+
+        component = Component(name="torch", version="2.2.0", type=ComponentType.LIBRARY)
+        _apply_metadata_to_cyclonedx_component(component, metadata)
+        assert [h.content for h in component.hashes] == ["a" * 64]
+
+    def test_versioned_404_fallback_keeps_release_data_when_latest_is_that_version(self, mock_session):
+        """If the unversioned record says the latest release is the requested
+        version, its artifact data does describe the component."""
+        source = PyPISource()
+        mock_session.get.side_effect = [self._missing(), self._torch_record("2.2.0")]
+
+        metadata = source.fetch(PackageURL.from_string("pkg:pypi/torch@2.2.0"), mock_session)
+
+        assert metadata.hashes == {"sha256": "a" * 64}
+        assert metadata.distribution_filename == "torch-2.2.0-cp311-none-any.whl"
+        assert metadata.cle_release_date == "2024-01-30"
+
+    def test_latest_cache_slot_never_hands_release_data_to_another_version(self, mock_session):
+        """Every version that 404s shares the name-only cache slot. A lookup
+        that matched the latest release must not leave that release's hashes
+        there for the next, different version to pick up."""
+        source = PyPISource()
+        mock_session.get.side_effect = [self._missing(), self._torch_record("2.2.0"), self._missing()]
+
+        matched = source.fetch(PackageURL.from_string("pkg:pypi/torch@2.2.0"), mock_session)
+        other = source.fetch(PackageURL.from_string("pkg:pypi/torch@2.1.0%2Bcu118"), mock_session)
+
+        assert matched.hashes == {"sha256": "a" * 64}
+        self._assert_package_fields_only(other)
+        assert mock_session.get.call_count == 3, "the second 404 must reuse the name-only slot"
+
     @pytest.mark.parametrize(
         "status_code",
         [
