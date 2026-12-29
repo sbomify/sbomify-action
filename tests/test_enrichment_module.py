@@ -1125,33 +1125,28 @@ class TestPyPISource:
         _apply_metadata_to_cyclonedx_component(component, metadata)
         assert [h.content for h in component.hashes] == ["a" * 64]
 
-    def test_versioned_404_fallback_keeps_release_data_when_latest_is_that_version(self, mock_session):
-        """If the unversioned record says the latest release is the requested
-        version, its artifact data does describe the component."""
+    def test_versioned_404_fallback_does_not_depend_on_component_order(self, mock_session):
+        """A 404 for a version that the unversioned record then names as the
+        latest is a race with a release being published. Every version that
+        404s shares the name-only cache slot, so trusting that match would
+        give the component hashes only when it is the first of them."""
+        from sbomify_action._enrichment.sources import pypi as pypi_module
+
         source = PyPISource()
+        latest = PackageURL.from_string("pkg:pypi/torch@2.2.0")
+        other = PackageURL.from_string("pkg:pypi/torch@2.1.0%2Bcu118")
+
         mock_session.get.side_effect = [self._missing(), self._torch_record("2.2.0")]
+        asked_first = source.fetch(latest, mock_session)
 
-        metadata = source.fetch(PackageURL.from_string("pkg:pypi/torch@2.2.0"), mock_session)
-
-        assert metadata.hashes == {"sha256": "a" * 64}
-        assert metadata.distribution_filename == "torch-2.2.0-cp311-none-any.whl"
-        assert metadata.cle_release_date == "2024-01-30"
-
-    def test_latest_cache_slot_never_hands_release_data_to_another_version(self, mock_session):
-        """Every version that 404s shares the name-only cache slot. A lookup
-        that matched the latest release must not leave that release's hashes
-        there for the next, different version to pick up."""
-        source = PyPISource()
+        pypi_module._cache.clear()
         mock_session.get.side_effect = [self._missing(), self._torch_record("2.2.0"), self._missing()]
+        source.fetch(other, mock_session)
+        asked_second = source.fetch(latest, mock_session)
 
-        matched = source.fetch(PackageURL.from_string("pkg:pypi/torch@2.2.0"), mock_session)
-        other = source.fetch(PackageURL.from_string("pkg:pypi/torch@2.1.0%2Bcu118"), mock_session)
-
-        assert matched.hashes == {"sha256": "a" * 64}
-        assert matched.version_fallback is False
-        self._assert_package_fields_only(other)
-        assert other.version_fallback is True
-        assert mock_session.get.call_count == 3, "the second 404 must reuse the name-only slot"
+        assert asked_first == asked_second
+        self._assert_package_fields_only(asked_first)
+        assert asked_first.version_fallback is True
 
     @pytest.mark.parametrize(
         "status_code",

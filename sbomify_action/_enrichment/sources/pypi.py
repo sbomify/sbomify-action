@@ -196,17 +196,15 @@ class PyPISource:
                 response = session.get(latest_url, timeout=DEFAULT_TIMEOUT)
                 metadata = None
                 if response.status_code == 200:
-                    data = response.json()
-                    # The unversioned record describes PyPI's latest release,
-                    # which is some other version unless it says otherwise.
-                    # The name-only slot is shared by every version of the
-                    # package, so it never holds release data.
-                    metadata = self._normalize_response(purl.name, data, version_specific=False)
+                    # The unversioned record describes PyPI's latest release.
+                    # Its release files are never taken, not even when it
+                    # names the version asked for: every version that 404s
+                    # shares the name-only slot, so honouring that match
+                    # would depend on which component came first. The
+                    # versioned endpoint supplies them on a later run.
+                    metadata = self._normalize_response(purl.name, response.json(), version_specific=False)
                     _cache[latest_cache_key] = metadata
-                    if data.get("info", {}).get("version") == raw_version:
-                        metadata = self._normalize_response(purl.name, data)
-                    else:
-                        metadata = replace(metadata, version_fallback=True)
+                    metadata = replace(metadata, version_fallback=True)
                     _cache[cache_key] = metadata
                 elif response.status_code == 404:
                     # Genuine "package gone" — permanent, safe to cache.
