@@ -1,5 +1,6 @@
 """Shared utilities for SBOM generation."""
 
+import ntpath
 import os
 import re
 import shutil
@@ -510,6 +511,36 @@ def extract_error_summary(output: str | None, max_chars: int = 500) -> str:
     return summary
 
 
+def resolve_windows_executable(cmd: list[str], path: str | None = None) -> list[str]:
+    """Give Windows the full path of ``cmd[0]``, so npm's ``.cmd`` shims run.
+
+    Without a shell, Windows looks up a bare command name as ``name.exe`` only;
+    it does not try the other ``PATHEXT`` extensions. npm installs cdxgen as
+    ``cdxgen.cmd``, so ``subprocess.run(["cdxgen", ...])`` raised
+    FileNotFoundError on a host where the tool was installed and had just been
+    found on PATH. ``shutil.which`` honours ``PATHEXT``, and a full path to a
+    ``.cmd`` file is something Windows can start. Elsewhere the command is
+    returned unchanged.
+    """
+    if os.name != "nt" or not cmd:
+        return cmd
+    resolved = shutil.which(cmd[0], path=path)
+    # Anchor relative PATH entries before the child switches to the lockfile directory.
+    return [ntpath.abspath(resolved), *cmd[1:]] if resolved else cmd
+
+
+def _windows_batch_command(cmd: list[str]) -> str:
+    """Quote every token for cmd.exe, including paths without spaces like R&D."""
+    # /s strips the outer pair. Disable AutoRun and delayed expansion.
+    # Percent expansion works even inside quotes. Refuse it, embedded
+    # quotes and line breaks rather than letting them change the command.
+    if any(re.search(r'["%\r\n]', arg) for arg in cmd):
+        raise SBOMGenerationError("Unsafe argument for a Windows batch file")
+    shell = ntpath.join(os.environ["SystemRoot"], "System32", "cmd.exe")
+    tokens = " ".join(f'"{arg}"' for arg in cmd)
+    return f'"{shell}" /d /v:off /s /c "{tokens}"'
+
+
 def run_command(
     cmd: list[str],
     command_name: str,
@@ -586,23 +617,27 @@ def run_command(
     progress_thread = threading.Thread(target=log_progress, daemon=True)
     progress_thread.start()
 
+    # The caller's own overrides win over the safe.directory default,
+    # so a generator that deliberately configures git keeps control.
+    child_env = {**os.environ, **git_safe_directory_env(), **(env or {})}
+
     try:
         # Safe by invariant: the executable (cmd[0]) is always an internal generator
         # constant ("syft", "cdxgen", "trivy", ...), never user-controlled. Untrusted
         # values (lockfile paths, image refs) reach only argv, and shell=False means
         # no shell parsing — so neither command nor shell injection is reachable.
         # nosemgrep: dangerous-subprocess-use-audit
+        resolved = resolve_windows_executable(cmd, child_env.get("PATH"))
+        is_batch = os.name == "nt" and resolved and resolved[0].lower().endswith((".cmd", ".bat"))
         result = subprocess.run(
-            cmd,
+            _windows_batch_command(resolved) if is_batch else resolved,
             capture_output=capture_output,
             check=True,
             text=True,
             shell=False,
             timeout=timeout,
             cwd=cwd,
-            # The caller's own overrides win over the safe.directory default,
-            # so a generator that deliberately configures git keeps control.
-            env={**os.environ, **git_safe_directory_env(), **(env or {})},
+            env=child_env,
         )
         return result
     except subprocess.CalledProcessError as e:
