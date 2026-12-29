@@ -416,7 +416,9 @@ def test_emit_token_mode_with_attestation_permissions(tmp_path: Path) -> None:
     assert "TOKEN: ${{ secrets.SBOMIFY_TOKEN }}" in yaml
 
 
-def test_emit_token_mode_no_attestation_no_permissions_block(tmp_path: Path) -> None:
+def test_emit_token_mode_no_attestation_read_only_permissions(tmp_path: Path) -> None:
+    """Token mode still pins the job token to contents: read, so a read-write
+    repository default never reaches the action's container."""
     facts = _facts(tmp_path)
     plan = Plan(
         use_product_id="prod-1",
@@ -424,7 +426,9 @@ def test_emit_token_mode_no_attestation_no_permissions_block(tmp_path: Path) -> 
         create_components=[PlannedComponent(lockfile=_python_lockfile(tmp_path), name="widget-py")],
     )
     yaml = emit_workflow(plan, facts=facts, api_base_url="https://app.sbomify.com")
-    assert "permissions:" not in yaml
+    assert "    permissions:\n      contents: read\n" in yaml
+    assert "id-token" not in yaml
+    assert "persist-credentials: false" in yaml
     assert "TOKEN: ${{ secrets.SBOMIFY_TOKEN }}" in yaml
 
 

@@ -33,8 +33,10 @@ inputs:
     required: false
 runs:
   using: 'docker'
-  # Bump/pin this to release
-  image: 'docker://ghcr.io/sbomify/sbomify-action:latest'
+  # Pinned to the release this file ships in, so pinning the action to a tag
+  # or SHA pins the code that runs. Bump it together with the version in
+  # pyproject.toml; tests/test_config.py fails when the two disagree.
+  image: 'docker://ghcr.io/sbomify/sbomify-action:26.11.1'
   env:
     WORKING_DIR: ${{ inputs['working-dir'] }}
     COMPONENT_PURL: ${{ inputs['component-purl'] }}

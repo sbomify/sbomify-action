@@ -4,6 +4,10 @@ Uses the Conan Python API to fetch package metadata from Conan Center on-demand.
 This is the authoritative source for Conan packages.
 """
 
+import atexit
+import os
+import shutil
+import tempfile
 from typing import Any, Dict, Optional
 
 import requests
@@ -33,6 +37,24 @@ def clear_cache() -> None:
     _profiles = None
 
 
+def _conan_home() -> str:
+    """The Conan home to use: the operator's ``CONAN_HOME``, or a fresh one.
+
+    Never left to Conan to pick. Conan takes its home from a ``.conanrc`` found
+    by walking up from the current directory, ahead of ``CONAN_HOME``, and the
+    current directory is the scanned checkout. A repository could commit one
+    pointing at a home of its own, whose ``extensions/plugins/profile.py``
+    Conan then runs inside this process, next to the upload token. Passing the
+    home explicitly skips that lookup. A fresh home holds only the default
+    conancenter remote and no plugins.
+    """
+    if home := os.environ.get("CONAN_HOME"):
+        return home
+    home = tempfile.mkdtemp(prefix="sbomify-conan-")
+    atexit.register(shutil.rmtree, home, ignore_errors=True)
+    return home
+
+
 def _get_conan_api() -> Optional[Any]:
     """Get or create the Conan API instance."""
     global _conan_api, _conan_available
@@ -46,7 +68,7 @@ def _get_conan_api() -> Optional[Any]:
     try:
         from conan.api.conan_api import ConanAPI
 
-        _conan_api = ConanAPI()
+        _conan_api = ConanAPI(cache_folder=_conan_home())
         _conan_available = True
         logger.debug("Conan API initialized successfully")
         return _conan_api
