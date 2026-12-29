@@ -356,22 +356,29 @@ class TestStats:
 
 class TestEntriesFromOlderBuilds:
     """Builds before the PyPI fallback fix cached another release's hashes
-    under the versioned PURL. Those entries must not outlive the upgrade."""
+    under the versioned PURL, and one that shares this cache file still does."""
 
     KEY = "pkg:pypi/torch@2.1.0+cu118"
 
-    def test_pypi_entries_written_before_the_fallback_fix_are_dropped(self):
-        cache.set("pypi.org", self.KEY, _metadata(hashes={"sha256": "a" * 64}))
-        cache.set("deps.dev", self.KEY, _metadata())
-        # What an older build left behind: it never set a data version.
-        cache._connect().execute("PRAGMA user_version = 0")
-        cache.close()
+    def _store_as_an_older_build(self, source: str) -> None:
+        conn = cache._connect()
+        conn.execute(
+            "INSERT INTO entries (source, key, payload, fetched_at) VALUES (?, ?, ?, ?)",
+            (source, self.KEY, cache._serialize(_metadata(hashes={"sha256": "a" * 64})), time.time()),
+        )
+        conn.commit()
+
+    def test_pypi_rows_an_older_build_stored_are_never_read(self):
+        """Whichever build ran first: here the older one writes after this
+        one has opened the file, which a one-time purge would not catch."""
+        self._store_as_an_older_build("pypi.org")
+        self._store_as_an_older_build("deps.dev")
 
         assert cache.get("pypi.org", self.KEY) == (False, None)
         assert cache.get("deps.dev", self.KEY)[0] is True
 
-    def test_entries_written_by_this_build_survive_a_reopen(self):
+    def test_rows_this_build_stores_survive_a_reopen(self):
         cache.set("pypi.org", self.KEY, _metadata())
         cache.close()
 
-        assert cache.get("pypi.org", self.KEY)[0] is True
+        assert cache.get("pypi.org", self.KEY) == (True, _metadata())
