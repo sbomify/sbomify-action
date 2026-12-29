@@ -56,6 +56,13 @@ CREATE TABLE IF NOT EXISTS entries (
 )
 """
 
+# Stored in the file's ``user_version``. Bump it when entries an older build
+# wrote can no longer be trusted, so they are dropped on first open instead of
+# being served until they expire.
+#   1: pypi.org entries could hold the latest release's filename, hashes and
+#      dates under another version's PURL (the versioned-404 fallback).
+_DATA_VERSION = 1
+
 _lock = threading.Lock()
 _conn: Optional[sqlite3.Connection] = None
 _disabled: Optional[bool] = None
@@ -106,6 +113,9 @@ def _connect() -> Optional[sqlite3.Connection]:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute(_SCHEMA)
+        if conn.execute("PRAGMA user_version").fetchone()[0] < _DATA_VERSION:
+            conn.execute("DELETE FROM entries WHERE source = 'pypi.org'")
+            conn.execute(f"PRAGMA user_version = {_DATA_VERSION}")
         conn.commit()
         _conn = conn
         logger.debug(f"Enrichment cache at {directory / 'metadata.sqlite'}")

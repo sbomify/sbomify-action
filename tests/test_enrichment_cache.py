@@ -334,3 +334,26 @@ class TestStats:
         cache.set("src", "a", _metadata())
         cache.clear()
         assert cache.stats()["entries"] == 0
+
+
+class TestEntriesFromOlderBuilds:
+    """Builds before the PyPI fallback fix cached another release's hashes
+    under the versioned PURL. Those entries must not outlive the upgrade."""
+
+    KEY = "pkg:pypi/torch@2.1.0+cu118"
+
+    def test_pypi_entries_written_before_the_fallback_fix_are_dropped(self):
+        cache.set("pypi.org", self.KEY, _metadata(hashes={"sha256": "a" * 64}))
+        cache.set("deps.dev", self.KEY, _metadata())
+        # What an older build left behind: it never set a data version.
+        cache._connect().execute("PRAGMA user_version = 0")
+        cache.close()
+
+        assert cache.get("pypi.org", self.KEY) == (False, None)
+        assert cache.get("deps.dev", self.KEY)[0] is True
+
+    def test_entries_written_by_this_build_survive_a_reopen(self):
+        cache.set("pypi.org", self.KEY, _metadata())
+        cache.close()
+
+        assert cache.get("pypi.org", self.KEY)[0] is True
