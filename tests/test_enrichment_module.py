@@ -991,7 +991,8 @@ class TestPyPISource:
 
         metadata = source.fetch(purl, mock_session)
 
-        assert metadata is pre_cached
+        assert metadata.description == "cached foo"
+        assert metadata.version_fallback is True
         assert mock_session.get.call_count == 1, "versioned 404 with a warm latest cache must NOT issue a second GET"
 
     def test_versioned_404_transient_error_not_cached(self, mock_session):
@@ -1078,6 +1079,7 @@ class TestPyPISource:
         metadata = source.fetch(purl, mock_session)
 
         self._assert_package_fields_only(metadata)
+        assert metadata.version_fallback is True
 
         component = Component(name="torch", version="2.1.0+cu118", type=ComponentType.LIBRARY)
         _apply_metadata_to_cyclonedx_component(component, metadata)
@@ -1104,6 +1106,7 @@ class TestPyPISource:
         metadata = source.fetch(PackageURL.from_string("pkg:pypi/torch"), mock_session)
 
         self._assert_package_fields_only(metadata)
+        assert metadata.version_fallback is False
 
     def test_exact_version_record_still_carries_its_hashes(self, mock_session):
         """The versioned endpoint answers for the release that was asked for,
@@ -1145,7 +1148,9 @@ class TestPyPISource:
         other = source.fetch(PackageURL.from_string("pkg:pypi/torch@2.1.0%2Bcu118"), mock_session)
 
         assert matched.hashes == {"sha256": "a" * 64}
+        assert matched.version_fallback is False
         self._assert_package_fields_only(other)
+        assert other.version_fallback is True
         assert mock_session.get.call_count == 3, "the second 404 must reuse the name-only slot"
 
     @pytest.mark.parametrize(

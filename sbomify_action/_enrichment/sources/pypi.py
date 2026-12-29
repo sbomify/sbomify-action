@@ -8,6 +8,7 @@ key and the `::latest` sentinel key in two separate statements.
 """
 
 import json
+from dataclasses import replace
 from typing import Any, Dict, Optional
 from urllib.parse import quote
 
@@ -184,6 +185,8 @@ class PyPISource:
                 if latest_cache_key in _cache:
                     logger.debug(f"Cache hit (PyPI latest) for 404 fallback: {purl.name}")
                     metadata = _cache[latest_cache_key]
+                    if metadata is not None:
+                        metadata = replace(metadata, version_fallback=True)
                     _cache[cache_key] = metadata
                     return metadata
                 logger.debug(
@@ -202,6 +205,8 @@ class PyPISource:
                     _cache[latest_cache_key] = metadata
                     if data.get("info", {}).get("version") == raw_version:
                         metadata = self._normalize_response(purl.name, data)
+                    else:
+                        metadata = replace(metadata, version_fallback=True)
                     _cache[cache_key] = metadata
                 elif response.status_code == 404:
                     # Genuine "package gone" — permanent, safe to cache.

@@ -160,7 +160,11 @@ class SourceRegistry:
                     logger.debug(f"Cache hit ({source.name}) for {purl.name}")
                 else:
                     metadata = source.fetch(purl, session)
-                    cache.set(source.name, cache_key, metadata)
+                    # Package-level data standing in for a version the source
+                    # lacks is not that version's record. Stored under this
+                    # key it would be served as one until the entry expired.
+                    if not (metadata and metadata.version_fallback):
+                        cache.set(source.name, cache_key, metadata)
 
                 if metadata and metadata.has_data():
                     logger.debug(f"Fetched metadata from {source.name} for {purl.name}")

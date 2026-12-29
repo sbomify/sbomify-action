@@ -185,6 +185,50 @@ class TestRegistryIntegration:
         registry.fetch_metadata(PURL, session)
         assert len(source.calls) == 2
 
+    def test_a_version_fallback_is_not_persisted_as_the_versioned_record(self):
+        """Package-level data standing in for a version the source lacks is
+        used for this run, then asked for again. Stored under the versioned
+        PURL it would be served as that version's record for the hit TTL."""
+        source = RecordingSource(result=_metadata(version_fallback=True))
+        registry = SourceRegistry()
+        registry.register(source)
+        session = requests.Session()
+
+        assert registry.fetch_metadata(PURL, session).supplier == "Acme"
+        assert cache.get(source.name, PURL.to_string()) == (False, None)
+
+        registry.fetch_metadata(PURL, session)
+        assert len(source.calls) == 2
+
+    def test_pypi_fallback_gives_way_once_the_version_is_published(self):
+        from unittest.mock import Mock
+
+        from sbomify_action._enrichment.sources import pypi
+
+        def record(version: str, sha256: str) -> Mock:
+            response = Mock(status_code=200)
+            response.json.return_value = {
+                "info": {"version": version, "summary": "Example"},
+                "urls": [{"filename": f"example-{version}-py3-none-any.whl", "digests": {"sha256": sha256}}],
+            }
+            return response
+
+        registry = SourceRegistry()
+        registry.register(pypi.PyPISource())
+        session = Mock(spec=requests.Session)
+        session.get.side_effect = [Mock(status_code=404), record("1.0.0", "a" * 64), record("2.0.0", "b" * 64)]
+        purl = PackageURL.from_string("pkg:pypi/example@2.0.0")
+
+        pypi.clear_cache()
+        before = registry.fetch_metadata(purl, session)
+        pypi.clear_cache()  # a later run: only the on-disk cache survives
+        after = registry.fetch_metadata(purl, session)
+        pypi.clear_cache()
+
+        assert before.description == "Example"
+        assert before.hashes == {}
+        assert after.hashes == {"sha256": "b" * 64}
+
 
 class TestTransientFailuresAreNotPersisted:
     """A transient failure must never be remembered as "this package has no data".
