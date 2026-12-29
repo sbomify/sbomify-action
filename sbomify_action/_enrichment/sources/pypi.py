@@ -10,7 +10,7 @@ key and the `::latest` sentinel key in two separate statements.
 import json
 from dataclasses import replace
 from typing import Any, Dict, Optional
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import requests
 from packageurl import PackageURL
@@ -32,6 +32,31 @@ _LATEST_CACHE_SUFFIX = "::latest"
 
 # Simple in-memory cache; see module docstring for thread-safety contract.
 _cache: Dict[str, Optional[NormalizedMetadata]] = {}
+
+# Hosts that serve PyPI's own index and files.
+_PYPI_HOSTS = {"pypi.org", "files.pythonhosted.org"}
+
+
+def _names_another_origin(purl: PackageURL) -> bool:
+    """True when the PURL's qualifiers say the artifact is not PyPI's file.
+
+    cyclonedx-py sets ``vcs_url`` for a git checkout, ``download_url`` for a
+    direct download and ``repository_url`` for another index, and leaves all
+    three out when the file came from PyPI. A same-named release on pypi.org
+    is then a different artifact, with its own hashes and dates.
+    """
+    qualifiers = purl.qualifiers
+    if qualifiers.get("vcs_url"):
+        return True
+    try:
+        return any(
+            urlsplit(url).hostname not in _PYPI_HOSTS
+            for url in (qualifiers.get("download_url"), qualifiers.get("repository_url"))
+            if url
+        )
+    except ValueError:
+        # Not a URL at all, so not one of PyPI's.
+        return True
 
 
 def is_pep691_yanked(value: Any) -> bool:
@@ -154,6 +179,15 @@ class PyPISource:
         else:
             cache_key = f"pypi:{raw_name}{_LATEST_CACHE_SUFFIX}"
 
+        # pypi.org's release files describe the component only when the PURL
+        # names a version and does not say the artifact came from elsewhere.
+        # A PURL that does say so is answered without them, in a slot of its
+        # own: the plain PURL for the same version carries hashes it must
+        # not pick up, and must not lose them to it either.
+        release_data = bool(raw_version) and not _names_another_origin(purl)
+        if raw_version and not release_data:
+            cache_key += "::elsewhere"
+
         # Check cache
         if cache_key in _cache:
             logger.debug(f"Cache hit (PyPI): {purl.name}")
@@ -222,7 +256,7 @@ class PyPISource:
             if response.status_code == 200:
                 # A PURL without a version was answered by the unversioned
                 # endpoint, whose release files are the latest release's.
-                metadata = self._normalize_response(purl.name, response.json(), version_specific=bool(raw_version))
+                metadata = self._normalize_response(purl.name, response.json(), version_specific=release_data)
                 _cache[cache_key] = metadata
             elif response.status_code == 404:
                 # Package genuinely missing — permanent, safe to cache so

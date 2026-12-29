@@ -1125,6 +1125,62 @@ class TestPyPISource:
         _apply_metadata_to_cyclonedx_component(component, metadata)
         assert [h.content for h in component.hashes] == ["a" * 64]
 
+    GIT_CHECKOUT = "vcs_url=git%2Bhttps://github.com/acme/torch%40deadbeef"
+
+    @pytest.mark.parametrize(
+        "qualifier",
+        [
+            GIT_CHECKOUT,
+            "download_url=https://internal.example/torch-2.2.0-py3-none-any.whl",
+            "repository_url=https://download.pytorch.org/whl/cpu",
+            "download_url=https://[not-a-url/torch-2.2.0-py3-none-any.whl",
+        ],
+    )
+    def test_purl_naming_another_origin_gets_no_pypi_release_data(self, mock_session, qualifier):
+        """A PURL that says the artifact is a git checkout, a direct download
+        or a build from another index does not name PyPI's file, even when
+        PyPI has a release with the same name and version."""
+        source = PyPISource()
+        mock_session.get.return_value = self._torch_record("2.2.0")
+
+        metadata = source.fetch(PackageURL.from_string(f"pkg:pypi/torch@2.2.0?{qualifier}"), mock_session)
+
+        self._assert_package_fields_only(metadata)
+        assert metadata.version_fallback is False
+
+    @pytest.mark.parametrize(
+        "qualifier",
+        [
+            "repository_url=https://pypi.org/simple",
+            "download_url=https://files.pythonhosted.org/packages/ab/cd/torch-2.2.0-cp311-none-any.whl",
+        ],
+    )
+    def test_purl_naming_pypi_itself_keeps_release_data(self, mock_session, qualifier):
+        source = PyPISource()
+        mock_session.get.return_value = self._torch_record("2.2.0")
+
+        metadata = source.fetch(PackageURL.from_string(f"pkg:pypi/torch@2.2.0?{qualifier}"), mock_session)
+
+        assert metadata.hashes == {"sha256": "a" * 64}
+
+    def test_same_version_from_pypi_and_from_elsewhere_do_not_share_an_answer(self, mock_session):
+        """Both PURLs name torch 2.2.0, so the per-run cache must tell them
+        apart, whichever is enriched first."""
+        from sbomify_action._enrichment.sources import pypi as pypi_module
+
+        source = PyPISource()
+        mock_session.get.return_value = self._torch_record("2.2.0")
+        from_pypi = PackageURL.from_string("pkg:pypi/torch@2.2.0")
+        from_git = PackageURL.from_string(f"pkg:pypi/torch@2.2.0?{self.GIT_CHECKOUT}")
+
+        for first, second in ((from_pypi, from_git), (from_git, from_pypi)):
+            pypi_module._cache.clear()
+            source.fetch(first, mock_session)
+            source.fetch(second, mock_session)
+
+            assert source.fetch(from_pypi, mock_session).hashes == {"sha256": "a" * 64}
+            self._assert_package_fields_only(source.fetch(from_git, mock_session))
+
     def test_versioned_404_fallback_does_not_depend_on_component_order(self, mock_session):
         """A 404 for a version that the unversioned record then names as the
         latest is a race with a release being published. Every version that
