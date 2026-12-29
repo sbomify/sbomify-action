@@ -35,11 +35,13 @@ for a tool whose output is a provenance document.
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import hashlib
 import os
 import platform
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -268,14 +270,42 @@ def current_arch() -> str:
     raise SBOMGenerationError(f"No pinned tool runtimes for architecture {platform.machine()!r}")
 
 
-def cache_root() -> Path:
-    """Return the first writable cache location.
+def _is_writable(directory: Path) -> bool:
+    """Whether a file can be created in directory, creating it first if needed."""
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        probe = directory / ".write-probe"
+        probe.touch()
+        probe.unlink()
+        return True
+    except OSError:
+        return False
 
-    Ordered so that operators can pin the cache somewhere persistent (and so
-    CI can point it at a restored cache), falling back to locations that
-    exist even when the container runs as a uid with no home directory --
-    which is the normal case once the image stops running as root.
+
+def _per_user_temp_cache() -> Path | None:
+    """Return this user's cache directory under the temp directory, if it is safe to use.
+
+    Anything carrying a ready marker is executed without being verified again,
+    and the temp directory is shared with every other user on the machine. So
+    the directory must be a real one that we own and nobody else can access.
     """
+    if not hasattr(os, "getuid"):  # Windows: no owner or mode bits to check
+        return None
+    path = Path(tempfile.gettempdir()) / f"sbomify-runtimes-{os.getuid()}"
+    try:
+        with contextlib.suppress(FileExistsError):
+            path.mkdir(mode=0o700)
+        info = path.lstat()  # not stat(): a symlink must fail the check, not be followed
+    except OSError:
+        return None
+    private = stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077
+    if private and _is_writable(path):
+        return path
+    logger.warning(f"Not using {path} for tool runtimes: it is not a writable directory private to this user")
+    return None
+
+
+def _select_cache_root() -> Path:
     candidates = []
     if explicit := os.environ.get("SBOMIFY_TOOL_CACHE"):
         candidates.append(Path(explicit))
@@ -283,19 +313,44 @@ def cache_root() -> Path:
         candidates.append(Path(xdg) / "sbomify" / "runtimes")
     if home := os.environ.get("HOME"):
         candidates.append(Path(home) / ".cache" / "sbomify" / "runtimes")
-    candidates.append(Path(tempfile.gettempdir()) / "sbomify-runtimes")
 
     for candidate in candidates:
-        try:
-            candidate.mkdir(parents=True, exist_ok=True)
-            probe = candidate / ".write-probe"
-            probe.touch()
-            probe.unlink()
+        if _is_writable(candidate):
             return candidate
-        except OSError:
-            continue
+    if per_user := _per_user_temp_cache():
+        return per_user
+    try:
+        path = Path(tempfile.mkdtemp(prefix="sbomify-runtimes-"))
+    except OSError as exc:
+        raise SBOMGenerationError(
+            "No writable directory for tool runtimes. Set SBOMIFY_TOOL_CACHE to a writable path."
+        ) from exc
+    atexit.register(shutil.rmtree, path, ignore_errors=True)
+    return path
 
-    raise SBOMGenerationError("No writable directory for tool runtimes. Set SBOMIFY_TOOL_CACHE to a writable path.")
+
+_cache_root: Path | None = None
+_cache_root_lock = threading.Lock()
+
+
+def cache_root() -> Path:
+    """Return the first writable cache location, chosen once per run.
+
+    Ordered so that operators can pin the cache somewhere persistent (and so
+    CI can point it at a restored cache), falling back to locations that
+    exist even when the container runs as a uid with no home directory --
+    which is the normal case once the image stops running as root. Those are
+    under the shared temp directory, so they have to be private to this user;
+    the others are the operator's choice and are used as given.
+
+    The choice is kept because _bundle_file_lock() and the code it protects
+    each ask for it, and have to be given the same directory.
+    """
+    global _cache_root
+    with _cache_root_lock:
+        if _cache_root is None:
+            _cache_root = _select_cache_root()
+        return _cache_root
 
 
 def _human(size: float) -> str:
@@ -762,9 +817,8 @@ def _bundle_file_lock(name: str) -> Iterator[None]:
     try:
         root.mkdir(parents=True, exist_ok=True)
         # O_NOFOLLOW and no truncation, because the cache is not always a
-        # directory we own: cache_root() falls back to a world-writable
-        # tempdir when there is no HOME to write to, which is the normal case
-        # for a container running as an unprivileged uid. Opening with "w"
+        # directory we own: SBOMIFY_TOOL_CACHE can point at one other users
+        # can write to, and cache_root() uses it as given. Opening with "w"
         # there would let anyone who can create .bundle-<name>.lock as a
         # symlink have us truncate whatever it points at. The file's contents
         # are never read -- flock only needs a descriptor -- so there is
@@ -1186,4 +1240,6 @@ def _prepend_path(directory: Path) -> None:
 
 def reset_runtime_cache() -> None:
     """Forget memoised lookups. For tests."""
+    global _cache_root
     _resolved.clear()
+    _cache_root = None
