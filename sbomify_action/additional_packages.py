@@ -29,6 +29,8 @@ from spdx_tools.spdx.model import (  # type: ignore[attr-defined]
     ExternalPackageRef,
     ExternalPackageRefCategory,
     Package,
+    Relationship,
+    RelationshipType,
     SpdxNoAssertion,
 )
 from spdx_tools.spdx.parser.parse_anything import parse_file as spdx_parse_file
@@ -379,7 +381,9 @@ def inject_packages_into_spdx(document: Document, purls: List[str]) -> int:
     return injected
 
 
-def create_empty_sbom(output_file: str, sbom_format: str, spec_version: str | None = None) -> str:
+def create_empty_sbom(
+    output_file: str, sbom_format: str, spec_version: str | None = None, root_name: str | None = None
+) -> str:
     """
     Create a minimal valid empty SBOM file.
 
@@ -390,6 +394,9 @@ def create_empty_sbom(output_file: str, sbom_format: str, spec_version: str | No
         output_file: Path to write the empty SBOM
         sbom_format: Either "cyclonedx" or "spdx"
         spec_version: Optional spec version override (e.g. "3.0.1" for SPDX 3)
+        root_name: Name of the package an SPDX document should describe; without
+            it the document describes nothing. CycloneDX needs none: the
+            overrides create its component.
 
     Returns:
         The format string ("cyclonedx" or "spdx")
@@ -413,7 +420,7 @@ def create_empty_sbom(output_file: str, sbom_format: str, spec_version: str | No
     elif sbom_format == "spdx":
         # Check if SPDX 3 is requested
         if spec_version and spec_version.startswith("3"):
-            return _create_empty_spdx3(output_file)
+            return _create_empty_spdx3(output_file, root_name)
 
         creation_info = CreationInfo(
             spdx_version="SPDX-2.3",
@@ -424,6 +431,18 @@ def create_empty_sbom(output_file: str, sbom_format: str, spec_version: str | No
             created=datetime.now(timezone.utc),
         )
         document = Document(creation_info=creation_info)
+        if root_name:
+            document.packages.append(
+                Package(
+                    spdx_id="SPDXRef-DocumentRoot",
+                    name=root_name,
+                    download_location=SpdxNoAssertion(),
+                    files_analyzed=False,
+                )
+            )
+            document.relationships.append(
+                Relationship("SPDXRef-DOCUMENT", RelationshipType.DESCRIBES, "SPDXRef-DocumentRoot")
+            )
         spdx_write_file(document, output_file, validate=False)
         sanitize_spdx_json_file(output_file)
         logger.info(f"Created empty SPDX SBOM: {output_file}")
@@ -433,11 +452,12 @@ def create_empty_sbom(output_file: str, sbom_format: str, spec_version: str | No
         raise ValueError(f"Unsupported SBOM format: {sbom_format}. Must be 'cyclonedx' or 'spdx'.")
 
 
-def _create_empty_spdx3(output_file: str) -> str:
+def _create_empty_spdx3(output_file: str, root_name: str | None = None) -> str:
     """Create a minimal valid empty SPDX 3 document."""
 
     from spdx_tools.spdx3.model import SpdxDocument
     from spdx_tools.spdx3.model import Tool as Spdx3Tool
+    from spdx_tools.spdx3.model.software.package import Package as Spdx3Package
     from spdx_tools.spdx3.payload import Payload
 
     from .spdx3 import make_spdx3_creation_info, make_spdx3_spdx_id, write_spdx3_file
@@ -459,6 +479,11 @@ def _create_empty_spdx3(output_file: str) -> str:
     payload = Payload()
     payload.add_element(doc)
     payload.add_element(tool)
+    if root_name:
+        root_id = make_spdx3_spdx_id()
+        payload.add_element(Spdx3Package(spdx_id=root_id, name=root_name, creation_info=creation_info))
+        doc.element.append(root_id)
+        doc.root_element.append(root_id)
     write_spdx3_file(payload, output_file)
     logger.info(f"Created empty SPDX 3 SBOM: {output_file}")
     return "spdx"

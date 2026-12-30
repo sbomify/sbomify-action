@@ -538,6 +538,17 @@ class Config:
                 self.augment = False
                 self.enrich = False
 
+        if self.component_purl:
+            from packageurl import PackageURL
+
+            try:
+                PackageURL.from_string(self.component_purl)
+            except ValueError as e:
+                raise ConfigurationError(
+                    f"Invalid COMPONENT_PURL '{self.component_purl}': {e}. "
+                    "Expected format: pkg:type/namespace/name@version"
+                ) from e
+
         # Validate spec_version against sbom_format.
         #
         # Only lock files and Docker images run through the generator plugins whose
@@ -1913,18 +1924,16 @@ def load_sbom_from_file(file_path: str) -> tuple[str, dict[str, Any], object]:
         SBOMValidationError: If SBOM cannot be parsed
     """
     try:
-        with Path(file_path).open("r", encoding="utf-8") as f:
+        with Path(file_path).open("r", encoding="utf-8-sig") as f:
             sbom_json = json.load(f)
 
         # Detect format silently (format should already be known at this point)
         if sbom_json.get("bomFormat") == "CycloneDX":
             sbom_format = "cyclonedx"
             # The shared door for the metadata overrides, which run on a
-            # user-supplied SBOM before augmentation gets near it and
-            # log-and-continue on failure — so without the repair inside
-            # load_cyclonedx_bom a bare license.text drops
-            # COMPONENT_VERSION/NAME/PURL on the floor with only a warning,
-            # rather than failing loudly.
+            # user-supplied SBOM before augmentation gets near it. Without the
+            # repair inside load_cyclonedx_bom a bare license.text would fail
+            # every run that sets COMPONENT_VERSION/NAME/PURL.
             parsed_object = load_cyclonedx_bom(sbom_json)
             logger.debug(f"Successfully loaded CycloneDX SBOM from {file_path}")
         elif sbom_json.get("spdxVersion") is not None or is_spdx3(sbom_json):
@@ -2428,7 +2437,12 @@ def run_pipeline(config: Config) -> None:
 
         logger.info("Additional packages only mode: creating empty SBOM")
         try:
-            FORMAT = create_empty_sbom(step_1_file, config.sbom_format, config.spec_version)
+            # The overrides below are written to the package an SPDX document
+            # describes, so give it one when there is something to write.
+            root_name = (
+                (config.component_name or "unknown") if config.component_version or config.component_purl else None
+            )
+            FORMAT = create_empty_sbom(step_1_file, config.sbom_format, config.spec_version, root_name)
         except Exception as e:
             logger.error(f"Failed to create empty SBOM: {e}")
             _log_step_end(1, success=False)
@@ -2636,35 +2650,41 @@ def run_pipeline(config: Config) -> None:
 
     _log_step_end(1)
 
-    # Apply component version override if specified (regardless of augmentation settings)
-    if config.component_version:
-        logger.info(f"Applying component version override: {config.component_version}")
-        _apply_sbom_version_override(step_1_file, config)
+    # The values the user asked for. One that cannot be written stops the run:
+    # an SBOM published under another name or version is the wrong SBOM.
+    try:
+        # Apply component version override if specified (regardless of augmentation settings)
+        if config.component_version:
+            logger.info(f"Applying component version override: {config.component_version}")
+            _apply_sbom_version_override(step_1_file, config)
 
-    # Apply component name override if specified (regardless of augmentation settings)
-    if config.component_name:
-        logger.info(f"Applying component name override: {config.component_name}")
-        _apply_sbom_name_override(step_1_file, config)
+        # Apply component name override if specified (regardless of augmentation settings)
+        if config.component_name:
+            logger.info(f"Applying component name override: {config.component_name}")
+            _apply_sbom_name_override(step_1_file, config)
 
-    # Everything below here edits the document itself, and none of it applies
-    # to a non-SBOM artifact: a VEX, CBOM or HBOM is uploaded verbatim, which
-    # is the same reason the injection step further down skips them.
-    is_sbom = not config.bom_type or config.bom_type == "sbom"
+        # Everything below here edits the document itself, and none of it applies
+        # to a non-SBOM artifact: a VEX, CBOM or HBOM is uploaded verbatim, which
+        # is the same reason the injection step further down skips them.
+        is_sbom = not config.bom_type or config.bom_type == "sbom"
 
-    if is_sbom:
-        # First, because it changes how the rest of the document should be
-        # read: are these versions a record of what the project committed to,
-        # or a resolution performed just now.
-        _disclose_inferred_resolution(step_1_file, config)
+        if is_sbom:
+            # First, because it changes how the rest of the document should be
+            # read: are these versions a record of what the project committed to,
+            # or a resolution performed just now.
+            _disclose_inferred_resolution(step_1_file, config)
 
-    # Apply component PURL override if specified (regardless of augmentation settings)
-    if config.component_purl:
-        logger.info(f"Applying component PURL override: {config.component_purl}")
-        _apply_sbom_purl_override(step_1_file, config)
-    elif is_sbom:
-        # No explicit PURL, so check the generator did not name the root
-        # component after the directory it was pointed at.
-        _repair_directory_derived_purl(step_1_file, config)
+        # Apply component PURL override if specified (regardless of augmentation settings)
+        if config.component_purl:
+            logger.info(f"Applying component PURL override: {config.component_purl}")
+            _apply_sbom_purl_override(step_1_file, config)
+        elif is_sbom:
+            # No explicit PURL, so check the generator did not name the root
+            # component after the directory it was pointed at.
+            _repair_directory_derived_purl(step_1_file, config)
+    except SBOMValidationError as e:
+        logger.error(f"Step 1 failed: {e}", extra=USER_ERROR)
+        sys.exit(1)
 
     # Inject additional packages if specified (file or environment variables).
     # Non-SBOM artifacts upload verbatim, so injection is skipped for them.
@@ -3089,8 +3109,7 @@ def _apply_sbom_version_override(sbom_file: str, config: "Config") -> None:
         config: Configuration with version override settings
 
     Raises:
-        SBOMValidationError: If SBOM cannot be processed
-        FileProcessingError: If file operations fail
+        SBOMValidationError: If the override could not be applied
     """
     if not config.component_version:
         return  # No version override specified
@@ -3170,7 +3189,7 @@ def _apply_sbom_version_override(sbom_file: str, config: "Config") -> None:
                     audit_trail.record_component_version_override(config.component_version, old_version)
                     write_spdx3_file(payload, sbom_file)
                 else:
-                    logger.warning("SPDX 3 SBOM has no root package - cannot set version override")
+                    raise SBOMValidationError("the SPDX 3 SBOM has no root package")
             else:
                 # SPDX 2.x - the package the document describes, not packages[0]
                 main_package = get_spdx_json_root_package(original_json)
@@ -3183,14 +3202,13 @@ def _apply_sbom_version_override(sbom_file: str, config: "Config") -> None:
                     # Record to audit trail
                     audit_trail.record_component_version_override(config.component_version, old_version)
                 else:
-                    logger.warning("SPDX SBOM describes no package - cannot set version override")
+                    raise SBOMValidationError("the SPDX SBOM describes no package")
 
                 with Path(sbom_file).open("w", encoding="utf-8") as f:
                     json.dump(original_json, f, indent=2)
 
     except Exception as e:
-        logger.warning(f"Failed to apply component version override: {e}")
-        # Don't fail the entire process for version override issues
+        raise SBOMValidationError(f"Could not apply COMPONENT_VERSION '{config.component_version}': {e}") from e
 
 
 def _apply_sbom_name_override(sbom_file: str, config: "Config") -> None:
@@ -3203,8 +3221,7 @@ def _apply_sbom_name_override(sbom_file: str, config: "Config") -> None:
         config: Configuration with name override settings
 
     Raises:
-        SBOMValidationError: If SBOM cannot be processed
-        FileProcessingError: If file operations fail
+        SBOMValidationError: If the override could not be applied
     """
     if not config.component_name:
         return  # No name override specified
@@ -3257,7 +3274,7 @@ def _apply_sbom_name_override(sbom_file: str, config: "Config") -> None:
                 doc = get_spdx3_document(payload)
                 root_pkg = get_spdx3_root_package(payload)
                 if not doc and not root_pkg:
-                    logger.warning("SPDX 3 SBOM has no document or root package - cannot set name override")
+                    raise SBOMValidationError("the SPDX 3 SBOM has no document or root package")
                 else:
                     old_name = (doc.name if doc else None) or "unknown"
                     if old_name != config.component_name:
@@ -3280,8 +3297,7 @@ def _apply_sbom_name_override(sbom_file: str, config: "Config") -> None:
                         json.dump(original_json, f, indent=2)
 
     except Exception as e:
-        logger.warning(f"Failed to apply component name override: {e}")
-        # Don't fail the entire process for name override issues
+        raise SBOMValidationError(f"Could not apply COMPONENT_NAME '{config.component_name}': {e}") from e
 
 
 #: Directory names that identify a mount point rather than a project.
@@ -3702,26 +3718,18 @@ def _apply_sbom_purl_override(sbom_file: str, config: "Config") -> None:
         config: Configuration with PURL override settings
 
     Raises:
-        SBOMValidationError: If SBOM cannot be processed
-        FileProcessingError: If file operations fail
+        SBOMValidationError: If the override could not be applied
     """
     if not config.component_purl:
         return  # No PURL override specified
 
-    # Validate PURL format before applying
+    audit_trail = get_audit_trail()
+
     try:
         from packageurl import PackageURL
 
         purl_obj = PackageURL.from_string(config.component_purl)
-    except ValueError as e:
-        logger.warning(
-            f"Invalid COMPONENT_PURL '{config.component_purl}': {e}. Expected format: pkg:type/namespace/name@version"
-        )
-        return  # Skip invalid PURLs
 
-    audit_trail = get_audit_trail()
-
-    try:
         # Load SBOM from file
         sbom_format, original_json, parsed_object = load_sbom_from_file(sbom_file)
 
@@ -3776,7 +3784,7 @@ def _apply_sbom_purl_override(sbom_file: str, config: "Config") -> None:
                         audit_trail.record_component_purl_override(config.component_purl, old_purl)
                         write_spdx3_file(payload, sbom_file)
                 else:
-                    logger.warning("SPDX 3 SBOM has no root package - cannot set PURL override")
+                    raise SBOMValidationError("the SPDX 3 SBOM has no root package")
             else:
                 # SPDX 2.x - apply PURL override to external references
                 main_package = get_spdx_json_root_package(original_json)
@@ -3818,11 +3826,10 @@ def _apply_sbom_purl_override(sbom_file: str, config: "Config") -> None:
                     with Path(sbom_file).open("w", encoding="utf-8") as f:
                         json.dump(original_json, f, indent=2)
                 else:
-                    logger.warning("SPDX SBOM describes no package - cannot set PURL override")
+                    raise SBOMValidationError("the SPDX SBOM describes no package")
 
     except Exception as e:
-        logger.warning(f"Failed to apply component PURL override: {e}")
-        # Don't fail the entire process for PURL override issues
+        raise SBOMValidationError(f"Could not apply COMPONENT_PURL '{config.component_purl}': {e}") from e
 
 
 # =============================================================================
