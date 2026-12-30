@@ -47,7 +47,7 @@ from ..result import GenerationResult
 from ..utils import convert_to_spdx, run_command
 
 #: All three plugins emit these. Their own defaults differ, and sbt-sbom's moved
-#: to 1.7, so the version is always passed on.
+#: to 1.7, so Gradle and sbt are always told the version.
 JVM_CYCLONEDX_VERSIONS = ("1.4", "1.5", "1.6")
 JVM_CYCLONEDX_DEFAULT = "1.6"
 
@@ -382,7 +382,9 @@ class CycloneDXMavenGenerator(_JvmGenerator):
             f"{maven_plugin_coordinate()}:makeAggregateBom",
             "-DoutputFormat=json",
             "-DoutputName=bom",
-            f"-DschemaVersion={spec_version}",
+            # Not schemaVersion. A -D value outranks <properties>, and a pom.xml
+            # that keeps the version of a dependency in a property of that name
+            # would be resolved with ours. The registry converts the document.
         ]
         logger.info(f"Running the CycloneDX Maven plugin in {project_dir.name}")
         produced = project_dir / "target" / "bom.json"

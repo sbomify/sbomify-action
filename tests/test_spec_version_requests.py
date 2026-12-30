@@ -85,7 +85,9 @@ def _fake_build_tool(cmd, name, cwd=None, **_kwargs):
         told, default = re.search(r"-output-version (\S+)", line), "1.6"
         written = Path(cmd[cmd.index("-output") + 1])
     elif name == "cyclonedx-maven":
-        told, default = re.search(r"-DschemaVersion=(\S+)", line), "1.6"
+        # -DschemaVersion would also replace a <properties> entry of that name.
+        assert "schemaVersion" not in line
+        told, default = None, "1.6"
         written = project / "target" / "bom.json"
     elif name == "cyclonedx-gradle":
         script = Path(cmd[cmd.index("-I") + 1])
