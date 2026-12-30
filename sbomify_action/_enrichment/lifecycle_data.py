@@ -436,6 +436,8 @@ DISTRO_LIFECYCLE: Dict[str, Dict[str, LifecycleDates]] = {
 # Schema per package:
 #   name_patterns: List of package name patterns to match (case-insensitive)
 #                  Supports glob patterns: "python3.*" matches "python3.12"
+#                  Outside a distribution a namespace has to be spelled out:
+#                  "vue" does not match "@heroicons/vue"
 #   purl_types: Optional list of PURL types to match (e.g., ["pypi", "deb"])
 #               None means match all PURL types
 #   cycles: Dict mapping version cycle to lifecycle dates
@@ -495,6 +497,7 @@ PACKAGE_LIFECYCLE: Dict[str, PackageLifecycleEntry] = {
             "nodejs-doc",
             "nodejs-docs",
             "libnode*",  # Debian/Ubuntu shared library (libnode109, libnode115, ...)
+            "nodejs/node",  # GitHub
         ],
         "purl_types": None,  # Match all types (deb, rpm, apk, npm, docker, ...)
         "version_extract": "major",
@@ -587,6 +590,7 @@ PACKAGE_LIFECYCLE: Dict[str, PackageLifecycleEntry] = {
             "python3.*",
             "cpython",
             "libpython*",  # Debian stdlib packages
+            "python/cpython",  # GitHub
         ],
         "purl_types": None,  # Match all types (pypi, deb, rpm, apk, etc.)
         "version_extract": "major.minor",
@@ -995,6 +999,7 @@ PACKAGE_LIFECYCLE: Dict[str, PackageLifecycleEntry] = {
             "rust-doc",
             "rust-gdb",
             "rust-lldb",
+            "rust-lang/rust",  # GitHub
             "libstd-rust*",  # Debian stdlib packages
         ],
         "purl_types": None,  # Match all types (cargo, deb, rpm, apk, etc.)
@@ -1264,6 +1269,7 @@ PACKAGE_LIFECYCLE: Dict[str, PackageLifecycleEntry] = {
         "name_patterns": [
             "flutter",
             "flutter-sdk",
+            "flutter/flutter",
         ],
         "purl_types": None,
         "version_extract": "major.minor",
@@ -1317,6 +1323,13 @@ PACKAGE_LIFECYCLE: Dict[str, PackageLifecycleEntry] = {
             "scala-reflect",
             "scala3-library*",
             "scala3-compiler*",
+            "org.scala-lang/scala-library",
+            "org.scala-lang/scala-compiler",
+            "org.scala-lang/scala-reflect",
+            "org.scala-lang/scala3-library*",
+            "org.scala-lang/scala3-compiler*",
+            "scala/scala",  # GitHub
+            "scala/scala3",
         ],
         "purl_types": None,
         "version_extract": "major.minor",

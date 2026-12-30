@@ -676,6 +676,64 @@ class TestLifecycleSource:
         purl = PackageURL.from_string("pkg:pypi/requests@2.31.0")
         assert source.supports(purl) is False
 
+    @pytest.mark.parametrize(
+        "purl",
+        [
+            # Another package under the name of a framework or runtime
+            "pkg:npm/%40heroicons/vue@2.1.5",
+            "pkg:npm/%40types/node@18.19.39",
+            "pkg:npm/%40types/react@18.3.3",
+            "pkg:npm/%40sentry/react@8.0.0",
+            "pkg:composer/acme/php@8.1.0",
+            "pkg:golang/github.com/acme/go@1.23.0",
+            "pkg:maven/com.acme/scala-library@3.3.0",
+            "pkg:docker/acme/node@18.0.0",
+            "pkg:github/acme/python@3.9.0",
+            # Another package from the vendor of a framework
+            "pkg:composer/laravel/scout@10.11.4",
+            "pkg:composer/laravel/passport@12.3.0",
+            # A namespace that looks like one of our patterns
+            "pkg:composer/php83-tools/lint@8.3.0",
+            "pkg:npm/vue/thing@2.0.0",
+        ],
+    )
+    def test_does_not_support_a_package_that_shares_a_part_of_its_name(self, purl, mock_session):
+        source = LifecycleSource()
+
+        assert source.supports(PackageURL.from_string(purl)) is False
+        assert source.fetch(PackageURL.from_string(purl), mock_session) is None
+
+    @pytest.mark.parametrize(
+        "purl",
+        [
+            "pkg:npm/vue@2.7.16",
+            "pkg:npm/%40vue/compiler-sfc@2.7.16",
+            "pkg:npm/node@18.19.0",
+            "pkg:composer/laravel/framework@10.48.0",
+            "pkg:composer/php@8.1.0",
+            "pkg:golang/go@1.23.0",
+            "pkg:maven/org.scala-lang/scala-library@3.3.0",
+            "pkg:maven/org.scala-lang/scala3-library_3@3.3.8",
+            "pkg:docker/library/node@22.11.0",
+            "pkg:docker/node@22.11.0",
+            "pkg:generic/python@3.12.1",
+            "pkg:github/nodejs/node@v22.11.0",
+            "pkg:github/python/cpython@v3.12.1",
+            "pkg:github/rust-lang/rust@1.91.0",
+            "pkg:github/scala/scala3@3.3.0",
+            "pkg:github/flutter/flutter@3.10.0",
+            "pkg:apk/alpine/nodejs@22.11.0",
+            "pkg:alpm/arch/python@3.12.1",
+            "pkg:deb/debian/libpython3.12-stdlib@3.12.1",
+            "pkg:rpm/fedora/php-fpm@8.3.6",
+        ],
+    )
+    def test_supports_the_runtimes_and_frameworks_wherever_they_come_from(self, purl, mock_session):
+        source = LifecycleSource()
+
+        assert source.supports(PackageURL.from_string(purl)) is True
+        assert source.fetch(PackageURL.from_string(purl), mock_session) is not None
+
     def test_fetch_python_312(self, mock_session):
         """Test fetching Python 3.12 lifecycle."""
         source = LifecycleSource()
