@@ -5,7 +5,7 @@ ARG UV_VERSION=0.13.13
 FROM ghcr.io/astral-sh/uv:${UV_VERSION}@sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af AS uv-fetcher
 
 # Python builder stage
-FROM python:3.14-slim-trixie AS builder
+FROM python:3.15-slim-trixie AS builder
 
 ARG VERSION=0.0.0
 
@@ -42,7 +42,7 @@ RUN rm -rf dist/ && uv build
 RUN uv pip install dist/sbomify_action-*.whl
 
 # Final stage
-FROM python:3.14-slim-trixie
+FROM python:3.15-slim-trixie
 
 # Build arguments for dynamic labels (passed at build time)
 ARG VERSION=0.0.0
