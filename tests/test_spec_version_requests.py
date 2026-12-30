@@ -19,6 +19,7 @@ from sbomify_action._generation import GeneratorRegistry, create_default_registr
 from sbomify_action._generation.generators import cyclonedx_cargo, cyclonedx_gomod, cyclonedx_jvm
 from sbomify_action._generation.protocol import CYCLONEDX_VERSIONS, SPDX_VERSIONS, FormatVersion, GenerationInput
 from sbomify_action._generation.result import GenerationResult
+from sbomify_action.exceptions import SBOMGenerationError
 
 PROJECTS = Path(__file__).parent / "test-data" / "projects"
 
@@ -117,12 +118,18 @@ BUILD_TOOLS = [
 
 @pytest.mark.parametrize("asked_for", [None, "1.4", "1.5", "1.6"])
 @pytest.mark.parametrize(("generator", "build_file"), BUILD_TOOLS)
-def test_the_tool_is_told_the_version(fake_tools, tmp_path, generator, build_file, asked_for):
+def test_the_document_has_the_version_that_was_asked_for(
+    in_the_image, fake_tools, tmp_path, generator, build_file, asked_for
+):
+    (tmp_path / "main.go").touch()  # the Go generator reads sources
     output = tmp_path / "out.json"
-    result = generator().generate(
+    registry = GeneratorRegistry()
+    registry.register(generator())
+    result = registry.generate(
         GenerationInput(lock_file=str(tmp_path / build_file), output_file=str(output), spec_version=asked_for)
     )
     assert result.success, result.error_message
+    assert result.validation_error is None
     assert json.loads(output.read_text())["specVersion"] == result.spec_version == (asked_for or "1.6")
 
 
@@ -179,26 +186,48 @@ def _generate(tmp_path: Path, monkeypatch, asked_for: str | None, *generators: _
     )
 
 
-def test_another_version_than_asked_for_goes_to_the_next_generator(tmp_path, monkeypatch):
-    result = _generate(tmp_path, monkeypatch, "1.5", _Writes("stubborn", 10, "1.6"), _Writes("obedient", 20, "1.5"))
-    assert (result.success, result.generator_name, result.spec_version) == (True, "obedient", "1.5")
-    assert json.loads((tmp_path / "out.json").read_text())["specVersion"] == "1.5"
+@pytest.mark.parametrize(("written", "asked_for"), [("1.6", "1.5"), ("1.5", "1.6"), ("1.7", "1.4")])
+def test_another_version_than_asked_for_is_converted(tmp_path, monkeypatch, written, asked_for):
+    """A pom.xml can set the version. The better generator must not lose its turn over that."""
+    result = _generate(
+        tmp_path, monkeypatch, asked_for, _Writes("native", 10, written), _Writes("scanner", 20, asked_for)
+    )
+    assert (result.success, result.generator_name, result.spec_version) == (True, "native", asked_for)
+    assert result.validation_error is None
+    document = json.loads((tmp_path / "out.json").read_text())
+    assert document["specVersion"] == asked_for
+    assert [component["name"] for component in document["components"]] == ["left-pad"]
 
 
-def test_another_version_than_asked_for_fails_when_nobody_can(tmp_path, monkeypatch):
+def test_a_converted_document_without_components_still_counts_as_empty(tmp_path, monkeypatch):
+    result = _generate(
+        tmp_path, monkeypatch, "1.5", _Writes("empty", 10, "1.6", empty=True), _Writes("scanner", 20, "1.5")
+    )
+    assert (result.success, result.generator_name) == (True, "scanner")
+
+
+def test_a_version_that_cannot_be_converted_to_is_a_failure(tmp_path, monkeypatch):
     # The second one writes nothing: the first one's document must not pass for its own.
-    result = _generate(tmp_path, monkeypatch, "1.5", _Writes("stubborn", 10, "1.6"), _Writes("broken", 20, None))
+    monkeypatch.setenv("SBOMIFY_ALLOW_GENERATOR_FALLBACK", "1")
+    generators = _Writes("stubborn", 10, "1.6"), _Writes("broken", 20, None)
+    result = _generate(tmp_path, monkeypatch, "1.2", *generators)
     assert not result.success
-    assert "wrote CycloneDX 1.6 where 1.5 was asked for" in result.error_message
+    assert "wrote CycloneDX 1.6 where 1.2 was asked for" in result.error_message
+
+    # Without that switch a weaker generator does not step in, as for every other failure.
+    monkeypatch.delenv("SBOMIFY_ALLOW_GENERATOR_FALLBACK")
+    with pytest.raises(SBOMGenerationError, match="Generator 'stubborn' claimed this input and then failed"):
+        _generate(tmp_path, monkeypatch, "1.2", *generators)
 
 
 def test_a_refused_version_does_not_take_an_empty_document_along(tmp_path, monkeypatch):
     """A project without dependencies is entitled to the empty document it got."""
+    monkeypatch.setenv("SBOMIFY_ALLOW_GENERATOR_FALLBACK", "1")
     result = _generate(
-        tmp_path, monkeypatch, "1.5", _Writes("empty", 10, "1.5", empty=True), _Writes("stubborn", 20, "1.6")
+        tmp_path, monkeypatch, "1.2", _Writes("empty", 10, "1.2", empty=True), _Writes("stubborn", 20, "1.6")
     )
     assert (result.success, result.generator_name) == (True, "empty")
-    assert json.loads((tmp_path / "out.json").read_text())["specVersion"] == "1.5"
+    assert json.loads((tmp_path / "out.json").read_text())["specVersion"] == "1.2"
 
 
 def test_a_version_nobody_asked_for_is_reported_as_it_is(tmp_path, monkeypatch):
