@@ -194,9 +194,10 @@ class TestExchangeForSbomifyToken(unittest.TestCase):
             exchange_for_sbomify_token("jwt", "missing-comp", "https://app.sbomify.com")
         self.assertIn("missing-comp", str(ctx.exception))
 
+    @patch("sbomify_action.sbomify_api.time.sleep")
     @patch("sbomify_action.oidc.requests.post")
-    def test_429_raises_exchange_error(self, mock_post):
-        mock_response = Mock()
+    def test_429_retries_then_raises(self, mock_post, _mock_sleep):
+        mock_response = Mock(headers={})
         mock_response.status_code = 429
         mock_response.json.return_value = {"detail": "Rate limited"}
         mock_post.return_value = mock_response
@@ -204,25 +205,37 @@ class TestExchangeForSbomifyToken(unittest.TestCase):
         with self.assertRaises(OIDCExchangeError) as ctx:
             exchange_for_sbomify_token("jwt", "comp-1", "https://app.sbomify.com")
         self.assertIn("rate-limited", str(ctx.exception))
+        self.assertEqual(mock_post.call_count, 5)
 
-    @patch("sbomify_action.oidc.time.sleep")
+    @patch("sbomify_action.sbomify_api.time.sleep")
+    @patch("sbomify_action.oidc.requests.post")
+    def test_429_then_success_recovers(self, mock_post, mock_sleep):
+        limited = Mock(status_code=429, headers={"Retry-After": "30"})
+        ok = Mock(status_code=200, json=Mock(return_value={"access_token": "t", "expires_in": 900}))
+        mock_post.side_effect = [limited, ok]
+
+        token, _ = exchange_for_sbomify_token("jwt", "comp-1", "https://app.sbomify.com")
+        self.assertEqual(token, "t")
+        self.assertGreaterEqual(mock_sleep.call_args.args[0], 30)
+
+    @patch("sbomify_action.sbomify_api.time.sleep")
     @patch("sbomify_action.oidc.requests.post")
     def test_503_retries_then_raises(self, mock_post, _mock_sleep):
-        """Two consecutive 503s — give up after one retry."""
-        five_oh_three = Mock()
+        """A backend that keeps answering 503 is given up on."""
+        five_oh_three = Mock(headers={})
         five_oh_three.status_code = 503
         five_oh_three.json.return_value = {"detail": "JWKS unreachable"}
         mock_post.return_value = five_oh_three
 
         with self.assertRaises(OIDCExchangeError):
             exchange_for_sbomify_token("jwt", "comp-1", "https://app.sbomify.com")
-        self.assertEqual(mock_post.call_count, 2)
+        self.assertEqual(mock_post.call_count, 5)
 
-    @patch("sbomify_action.oidc.time.sleep")
+    @patch("sbomify_action.sbomify_api.time.sleep")
     @patch("sbomify_action.oidc.requests.post")
     def test_503_then_success_recovers(self, mock_post, _mock_sleep):
         """503 followed by 200 on retry — should succeed."""
-        five_oh_three = Mock(status_code=503, json=Mock(return_value={"detail": "JWKS unreachable"}))
+        five_oh_three = Mock(status_code=503, headers={}, json=Mock(return_value={"detail": "JWKS unreachable"}))
         ok = Mock(status_code=200, json=Mock(return_value={"access_token": "t", "expires_in": 900}))
         mock_post.side_effect = [five_oh_three, ok]
 
@@ -231,16 +244,17 @@ class TestExchangeForSbomifyToken(unittest.TestCase):
         self.assertEqual(ttl, 900)
         self.assertEqual(mock_post.call_count, 2)
 
-    @patch("sbomify_action.oidc.time.sleep")
+    @patch("sbomify_action.sbomify_api.time.sleep")
     @patch("sbomify_action.oidc.requests.post")
     def test_503_then_request_exception_on_retry_raises(self, mock_post, _mock_sleep):
         """503 then a transport-level failure on retry should be reported."""
-        five_oh_three = Mock(status_code=503, json=Mock(return_value={}))
+        five_oh_three = Mock(status_code=503, headers={}, json=Mock(return_value={}))
         mock_post.side_effect = [five_oh_three, requests.ConnectionError("dns")]
 
         with self.assertRaises(OIDCExchangeError) as ctx:
             exchange_for_sbomify_token("jwt", "comp-1", "https://app.sbomify.com")
-        self.assertIn("retry", str(ctx.exception).lower())
+        self.assertIn("Failed to reach", str(ctx.exception))
+        self.assertEqual(mock_post.call_count, 2)
 
     @patch("sbomify_action.oidc.requests.post")
     def test_connection_error_raises_exchange_error(self, mock_post):
