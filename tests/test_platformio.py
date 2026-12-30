@@ -797,10 +797,10 @@ def test_spdx_conversion_hands_syft_absolute_paths(tmp_path, monkeypatch):
     monkeypatch.setattr(utils, "ensure_runtime", lambda *a, **k: None)
     monkeypatch.setattr(utils, "run_command", lambda cmd, *a, **k: calls.append(cmd))
     monkeypatch.chdir(tmp_path)
-    utils.convert_to_spdx(Path("staged.cdx.json"), Path("out.json"), tmp_path / "project")
+    utils.convert_to_spdx(Path("staged.cdx.json"), Path("out.json"), tmp_path / "project", "2.2")
     command = calls[0]
     assert command[2] == str(tmp_path / "staged.cdx.json")
-    assert command[-1] == f"spdx-json={tmp_path / 'out.json'}"
+    assert command[-1] == f"spdx-json@2.2={tmp_path / 'out.json'}"
 
 
 def _generate(tmp_path: Path, ini_path: Path, output_format: str = "cyclonedx") -> dict:

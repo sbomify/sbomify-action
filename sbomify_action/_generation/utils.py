@@ -249,8 +249,8 @@ DEFAULT_TIMEOUT = 1800  # 30 minutes (large Maven projects can take a while)
 PROGRESS_INTERVAL = 60  # Log progress every minute
 
 
-def convert_to_spdx(cyclonedx: Path, output: Path, cwd: Path) -> None:
-    """Turn a native CycloneDX document into SPDX.
+def convert_to_spdx(cyclonedx: Path, output: Path, cwd: Path, spec_version: str) -> None:
+    """Turn a native CycloneDX document into SPDX 2.2 or 2.3.
 
     Measured on spring-petclinic: 106 components in, 108 packages out at 99%
     purl coverage. syft rather than cyclonedx-cli, which is marginally cleaner
@@ -267,7 +267,7 @@ def convert_to_spdx(cyclonedx: Path, output: Path, cwd: Path) -> None:
     # LOCK_FILE in a subdirectory and a relative OUTPUT_FILE, syft looked
     # for the staged document inside the project and failed.
     run_command(
-        ["syft", "convert", str(cyclonedx.resolve()), "-o", f"spdx-json={output.resolve()}"],
+        ["syft", "convert", str(cyclonedx.resolve()), "-o", f"spdx-json@{spec_version}={output.resolve()}"],
         "syft",
         timeout=600,
         cwd=str(cwd),

@@ -610,12 +610,12 @@ class TestSpdxConversionPaths:
         project.mkdir()
         monkeypatch.chdir(tmp_path)
 
-        utils.convert_to_spdx(Path(".step_1.json.cdx.json"), Path("step_1.json"), project)
+        utils.convert_to_spdx(Path(".step_1.json.cdx.json"), Path("step_1.json"), project, "2.3")
 
         (cmd, cwd) = calls[0]
         assert cwd == str(project)
         assert cmd[2] == str(tmp_path / ".step_1.json.cdx.json")
-        assert cmd[-1] == f"spdx-json={tmp_path / 'step_1.json'}"
+        assert cmd[-1] == f"spdx-json@2.3={tmp_path / 'step_1.json'}"
 
 
 class TestUserErrorsLoggedRatherThanRaised:

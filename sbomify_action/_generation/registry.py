@@ -381,9 +381,7 @@ def _no_generator_message(input: GenerationInput) -> str:
     """Why nothing here can generate that, in terms the caller can act on.
 
     The versions come from the two canonical tuples rather than from what the
-    registered generators declare. Those declarations carry an internal marker
-    spelling, ``SPDX-2.3``, which selects nothing when a user sets it, and the
-    old message listed it beside ``2.3`` as though they were two versions.
+    registered generators declare.
     """
     generatable = SPDX_VERSIONS if input.output_format == "spdx" else CYCLONEDX_VERSIONS
     display = format_display_name(input.output_format)

@@ -41,7 +41,7 @@ from sbomify_action.runtimes import (
     host_runs_runtimes,
 )
 
-from ..protocol import FormatVersion, GenerationInput
+from ..protocol import SPDX_VERSIONS, FormatVersion, GenerationInput
 from ..result import GenerationResult
 from ..utils import convert_to_spdx, run_command
 
@@ -55,8 +55,8 @@ JVM_CYCLONEDX_DEFAULT = "1.6"
 #: in Keycloak against 340, because an unbuilt source tree has no jars to
 #: catalog. Conversion keeps every component and every purl -- measured, 106
 #: in and 106 out at 100% purl coverage.
-JVM_SPDX_VERSIONS = ("SPDX-2.3",)
-JVM_SPDX_DEFAULT = "SPDX-2.3"
+JVM_SPDX_VERSIONS = SPDX_VERSIONS
+JVM_SPDX_DEFAULT = "2.3"
 
 
 #: Read from the JVM bundle, which is where these are pinned.
@@ -303,7 +303,7 @@ class _JvmGenerator:
             if wants_spdx:
                 if not produced.exists():
                     raise SBOMGenerationError(f"{self.name} produced no CycloneDX document to convert")
-                convert_to_spdx(produced, output, project_dir)
+                convert_to_spdx(produced, output, project_dir, spec_version)
                 produced.unlink(missing_ok=True)
         except SBOMGenerationError as exc:
             return GenerationResult.failure_result(
