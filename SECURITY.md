@@ -52,6 +52,15 @@ These environment variables are the action's own, and are not passed to any prog
 - `ACTIONS_RUNTIME_TOKEN`, which can write to the build cache
 - `SENTRY_DSN`
 
+This keeps them out of ordinary build scripts, plugins and build logs. It does not stop a build that looks for them on
+purpose. For example, on GitLab CI, Bitbucket Pipelines and any other runner that starts this image as the job itself,
+the job's shell holds the same variables, and every process of the same user can read them there. The action cannot
+prevent that. Where you do not trust the code:
+
+- Generate the SBOM in a job that has none of these secrets, and upload the file from a second job with `SBOM_FILE`.
+- On GitHub Actions, prefer trusted publishing (OIDC) to a stored `TOKEN`. The token it creates is short-lived. The
+  permission `id-token: write` belongs to the whole job, so it does not replace the separate job.
+
 Container registry credentials are passed on only to scan an image: `DOCKER_AUTH_CONFIG`, `DOCKER_USER`,
 `DOCKER_PASSWORD`, `SYFT_REGISTRY_AUTH_*` (username, password, token), `TRIVY_USERNAME`, `TRIVY_PASSWORD` and
 `TRIVY_REGISTRY_TOKEN`.

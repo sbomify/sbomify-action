@@ -4,6 +4,9 @@ Generating an SBOM often runs the project's own build: a Gradle, sbt or Mix
 project is code, and so are the plugins and dependencies it loads. That code
 has no use for the credentials this action was given for its own work.
 
+This stops accidents and ordinary build plugins, not a build that searches the
+machine for a credential; see :func:`close_own_environment`.
+
 Only the names below are withheld. A build may need any other variable (a
 private package registry, a proxy, a language setting), and we cannot tell
 which, so everything else is passed on. SECURITY.md documents the list.
@@ -58,13 +61,17 @@ def child_environment(*, for_image: bool = False) -> dict[str, str]:
 
 
 def close_own_environment() -> None:
-    """Stop our children from reading our environment through ``/proc``.
+    """Stop our children from reading this process's environment through ``/proc``.
 
     On Linux a process can read ``/proc/<pid>/environ`` of any other process of
     the same user, which would undo :func:`child_environment`. A process that
     is not "dumpable" is exempt, unless the reader has CAP_SYS_PTRACE, which a
     container does not have by default. The setting ends at ``exec``, so the
     programs we start are not affected.
+
+    It covers this process alone. Whoever started us was given the same
+    variables, and a CI job's shell stays readable. That cannot be closed from
+    here, so SECURITY.md tells users to keep untrusted code in another job.
     """
     if sys.platform != "linux":
         return
