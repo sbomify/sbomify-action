@@ -679,7 +679,7 @@ def _read_metadata(library_dir: Path) -> InstalledLibrary | None:
     spec = data.get("spec")
     if not isinstance(spec, dict):
         spec = {}
-    uri = spec.get("uri") or None
+    uri = _without_login(spec.get("uri")) or None
     manifest, requires = _read_manifest(library_dir)
     return InstalledLibrary(
         name=name,
@@ -715,9 +715,18 @@ def _parse_spec(entry: str) -> Requirement:
     return Requirement(name=name.strip(), owner=owner.strip() or None, spec=version.strip() or None)
 
 
+def _without_login(uri: str | None) -> str | None:
+    """`https://user:token@host/x` -> `https://host/x`.
+
+    PlatformIO records the URL it cloned from with the login in it, and the
+    URL becomes part of the SBOM. The `git@` of an SSH URL is not a secret.
+    """
+    return re.sub(r"^((?:git\+)?https?://)[^/]*@", r"\1", uri) if uri else None
+
+
 def _normalise_source(uri: str) -> tuple[str, str]:
     """(repository URL, ref) with the spelling differences PlatformIO ignores removed."""
-    url, _, ref = uri.partition("#")
+    url, _, ref = (_without_login(uri) or "").partition("#")
     url = url[4:] if url.startswith("git+") else url
     return url.rstrip("/").removesuffix(".git").lower(), ref.strip()
 
@@ -925,7 +934,7 @@ def _framework_package(
             version=version,
             kind=kind,
             owner=spec.get("owner") or None,
-            uri=spec.get("uri") or None,
+            uri=_without_login(spec.get("uri")) or None,
             manifest=_json_manifest(manifest),
             cpe_product=cpe_product,
             bundles=tuple(package.purl for package in found),

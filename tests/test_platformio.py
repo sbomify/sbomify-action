@@ -433,6 +433,19 @@ class TestAnUntrustedConfiguration:
         assert "contains a variable" in caplog.text
         assert "canary" not in caplog.text
 
+    @pytest.mark.parametrize("host", ["git.example/team", "github.com/team"])
+    def test_a_login_in_a_library_url_does_not_reach_the_sbom(self, tmp_path, host):
+        path = _project(tmp_path, f"[env:cyd]\nlib_deps = https://oauth2:canary@{host}/found.git#v1\n")
+        cyd = tmp_path / ".pio" / "libdeps" / "cyd"
+        _git_library(cyd, "Renamed", "1.0.0", f"git+https://oauth2:canary@{host}/found.git#v1")
+
+        output = tmp_path / "sbom.json"
+        result = PlatformIOGenerator().generate(GenerationInput(lock_file=str(path), output_file=str(output)))
+
+        assert result.success
+        assert "found" in output.read_text()
+        assert "canary" not in output.read_text()
+
     def test_our_own_token_is_not_available_to_it(self, tmp_path, monkeypatch):
         monkeypatch.setenv("SBOMIFY_TOKEN", "canary")
         path = tmp_path / "platformio.ini"
