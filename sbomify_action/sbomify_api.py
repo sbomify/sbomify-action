@@ -203,6 +203,10 @@ def send_with_busy_retry(send: Callable[[], requests.Response], *, upload: bool 
         asked = _retry_after_seconds(response)
         delay = min(backoff if asked is None else asked, BUSY_MAX_RETRY_AFTER) + random.uniform(0, backoff)
         if waited[kind] + delay > BUSY_MAX_TOTAL_WAIT:
+            logger.warning(
+                f"sbomify is still busy (HTTP {response.status_code}). Not retrying: {waited[kind]:.0f}s of waiting "
+                f"are used up, and {delay:.0f}s more would pass the limit of {BUSY_MAX_TOTAL_WAIT:.0f}s."
+            )
             break
         logger.warning(
             f"sbomify is busy (HTTP {response.status_code}). "

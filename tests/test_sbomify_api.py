@@ -163,10 +163,19 @@ def test_a_server_that_stays_busy_is_reported_after_four_retries(waits: list[flo
     assert waits == [5, 5, 5, 5]
 
 
-def test_a_long_retry_after_is_capped_and_so_is_the_total(waits: list[float]) -> None:
+def test_a_long_retry_after_is_capped_and_so_is_the_total(
+    waits: list[float], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """With any jitter at all, a third minute no longer fits. The log says why there is no third retry."""
+    monkeypatch.setattr(random, "uniform", lambda low, high: high / 5)
     client, _ = _client_with([_busy(429, "86400")] * 10)
-    assert client.upload_sbom("c1", b"{}").status_code == 429
-    assert waits == [60, 60, 60]
+    with caplog.at_level(logging.WARNING, logger="sbomify_action"):
+        assert client.upload_sbom("c1", b"{}").status_code == 429
+    assert waits == [60 + 1, 60 + 2]
+    assert caplog.messages[-1] == (
+        "sbomify is still busy (HTTP 429). Not retrying: 123s of waiting are used up, "
+        "and 64s more would pass the limit of 180s."
+    )
 
 
 def test_requests_in_one_outage_share_the_total_wait(waits: list[float]) -> None:
