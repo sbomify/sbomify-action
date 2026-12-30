@@ -98,27 +98,6 @@ ATTESTATION_MANIFEST = json.dumps(
     }
 )
 
-PROVENANCE_WITH_CHAINGUARD = json.dumps(
-    {
-        "_type": "https://in-toto.io/Statement/v0.1",
-        "predicateType": "https://slsa.dev/provenance/v1",
-        "predicate": {
-            "buildDefinition": {
-                "resolvedDependencies": [
-                    {
-                        "uri": "pkg:docker/cgr.dev/chainguard/python?digest=sha256:chainguarddigest000000000000000000000000000000000000000000000000&platform=linux%2Famd64",
-                        "digest": {"sha256": "chainguarddigest000000000000000000000000000000000000000000000000"},
-                    },
-                    {
-                        "uri": "pkg:docker/alpine@3.21?platform=linux%2Famd64",
-                        "digest": {"sha256": "alpinedigest0000000000000000000000000000000000000000000000000000"},
-                    },
-                ]
-            }
-        },
-    }
-)
-
 PROVENANCE_WITHOUT_CHAINGUARD = json.dumps(
     {
         "_type": "https://in-toto.io/Statement/v0.1",
@@ -342,76 +321,90 @@ class TestDetectDirectChainguard:
         assert _resolve_platform_digest("cgr.dev/chainguard/python:latest") is None
 
 
+class FakeRegistry:
+    """Answers crane for one built image and the images its build pulled."""
+
+    def __init__(self, layers: list[str], pulled: dict[str, list[str]]) -> None:
+        self.commands: list[list[str]] = []
+        self.configs = {"sha256:image": layers}
+        self.image_index = self._index(
+            {"digest": "sha256:image", "platform": {"os": "linux", "architecture": "amd64"}},
+            {"digest": "sha256:att", "annotations": {"vnd.docker.reference.type": "attestation-manifest"}},
+        )
+        provenance_layer = {
+            "digest": "sha256:prov",
+            "annotations": {"in-toto.io/predicate-type": "https://slsa.dev/provenance/v1"},
+        }
+        self.answers = {"sha256:att": json.dumps({"layers": [provenance_layer]})}
+        dependencies = []
+        for reference, base_layers in pulled.items():
+            name = reference.rpartition("/")[2]
+            dependencies.append({"uri": f"pkg:docker/{reference}@latest?digest=sha256:{name}-index&platform=linux"})
+            self.answers[f"sha256:{name}-index"] = self._index(
+                {"digest": f"sha256:{name}-amd64", "platform": {"os": "linux", "architecture": "amd64"}}
+            )
+            self.configs[f"sha256:{name}-amd64"] = base_layers
+        self.answers["sha256:prov"] = json.dumps(
+            {"predicate": {"buildDefinition": {"resolvedDependencies": dependencies}}}
+        )
+
+    @staticmethod
+    def _index(*manifests: dict[str, object]) -> str:
+        return json.dumps({"mediaType": "application/vnd.oci.image.index.v1+json", "manifests": manifests})
+
+    def crane(self, args: list[str]) -> str:
+        self.commands.append(args)
+        command, reference = args
+        digest = reference.partition("@")[2]
+        if command == "config":
+            return json.dumps({"rootfs": {"type": "layers", "diff_ids": self.configs[digest]}})
+        return self.answers[digest] if digest else self.image_index
+
+    def detect(self, image: str = "registry.example:5000/team/app:v1") -> ChainguardBaseImage | None:
+        with (
+            patch("sbomify_action._generation.chainguard.ensure_runtime"),
+            patch("sbomify_action._generation.chainguard._get_current_platform", return_value="linux/amd64"),
+            patch("sbomify_action._generation.chainguard._run_crane", side_effect=self.crane),
+        ):
+            return detect_chainguard_image(image)
+
+
 class TestDetectFromProvenance:
-    @patch("sbomify_action._generation.chainguard.ensure_runtime")
-    @patch("sbomify_action._generation.chainguard._run_crane")
-    def test_detects_chainguard_base_in_provenance(self, mock_crane, mock_which):
-        # Resolve platform digest for the found Chainguard image
-        chainguard_manifest_list = json.dumps(
-            {
-                "schemaVersion": 2,
-                "mediaType": "application/vnd.oci.image.index.v1+json",
-                "manifests": [
-                    {
-                        "mediaType": "application/vnd.oci.image.manifest.v1+json",
-                        "digest": "sha256:platformdigest0000000000000000000000000000000000000000000000000",
-                        "platform": {"architecture": "amd64", "os": "linux"},
-                    },
-                ],
-            }
-        )
+    PYTHON = ["sha256:p1", "sha256:p2", "sha256:p3"]
+    PYTHON_DEV = [*PYTHON, "sha256:dev"]
+    STATIC = ["sha256:s1"]
 
-        mock_crane.side_effect = [
-            # detect_chainguard_image -> _detect_chainguard_from_provenance:
-            # 1. crane manifest (image index with attestation)
-            MANIFEST_WITH_ATTESTATION,
-            # 2. crane manifest (attestation manifest)
-            ATTESTATION_MANIFEST,
-            # 3. crane blob (provenance)
-            PROVENANCE_WITH_CHAINGUARD,
-            # 4. _resolve_platform_digest: crane manifest for the Chainguard image
-            chainguard_manifest_list,
-        ]
+    def test_detects_the_base_the_image_was_built_on(self):
+        registry = FakeRegistry([*self.PYTHON, "sha256:app"], {"cgr.dev/chainguard/python": self.PYTHON})
+        assert registry.detect() == ChainguardBaseImage("cgr.dev/chainguard/python", "sha256:python-amd64")
+        # The registry's port survives, the tag does not.
+        assert ["manifest", "registry.example:5000/team/app@sha256:att"] in registry.commands
 
-        result = detect_chainguard_image("sbomifyhub/sbomify:latest")
-        assert result is not None
-        assert result.image_ref == "cgr.dev/chainguard/python"
-        assert result.digest.startswith("sha256:")
+    def test_a_builder_stage_is_not_the_base(self):
+        """The usual multi-stage build: compile on one Chainguard image, ship on another."""
+        pulled = {"cgr.dev/chainguard/go": ["sha256:g1", "sha256:g2"], "cgr.dev/chainguard/static": self.STATIC}
+        base = FakeRegistry([*self.STATIC, "sha256:app"], pulled).detect()
+        assert base == ChainguardBaseImage("cgr.dev/chainguard/static", "sha256:static-amd64")
 
-    @patch("sbomify_action._generation.chainguard.ensure_runtime")
-    @patch("sbomify_action._generation.chainguard._run_crane")
-    def test_detects_chainguard_with_registry_port(self, mock_crane, mock_which):
-        """Ensure provenance detection works with registry:port image refs."""
-        chainguard_manifest_list = json.dumps(
-            {
-                "schemaVersion": 2,
-                "mediaType": "application/vnd.oci.image.index.v1+json",
-                "manifests": [
-                    {
-                        "mediaType": "application/vnd.oci.image.manifest.v1+json",
-                        "digest": "sha256:platformdigest0000000000000000000000000000000000000000000000000",
-                        "platform": {"architecture": "amd64", "os": "linux"},
-                    },
-                ],
-            }
-        )
+    def test_a_chainguard_builder_under_another_base_is_not_reported(self):
+        registry = FakeRegistry(["sha256:debian", "sha256:app"], {"cgr.dev/chainguard/go": ["sha256:g1"]})
+        assert registry.detect() is None
 
-        mock_crane.side_effect = [
-            MANIFEST_WITH_ATTESTATION,
-            ATTESTATION_MANIFEST,
-            PROVENANCE_WITH_CHAINGUARD,
-            chainguard_manifest_list,
-        ]
+    def test_the_deepest_base_wins(self):
+        pulled = {"cgr.dev/chainguard/python": self.PYTHON, "cgr.dev/chainguard/python-dev": self.PYTHON_DEV}
+        base = FakeRegistry([*self.PYTHON_DEV, "sha256:app"], pulled).detect()
+        assert base is not None and base.image_ref == "cgr.dev/chainguard/python-dev"
 
-        result = detect_chainguard_image("localhost:5000/myorg/myapp:v1.0")
-        assert result is not None
-        assert result.image_ref == "cgr.dev/chainguard/python"
+    @pytest.mark.parametrize("reference", ["evil.example/cgr.dev/chainguard/python", "cgr.dev/other/python"])
+    def test_another_registry_or_organisation_is_not_chainguard(self, reference):
+        assert FakeRegistry([*self.PYTHON, "sha256:app"], {reference: self.PYTHON}).detect() is None
 
-        # Verify crane was called with correct repo (port preserved, tag stripped)
-        calls = mock_crane.call_args_list
-        # Second call: crane manifest for attestation should use "localhost:5000/myorg/myapp@<digest>"
-        att_call_args = calls[1][0][0]  # first positional arg is the args list
-        assert att_call_args[1].startswith("localhost:5000/myorg/myapp@")
+    @pytest.mark.parametrize("layers", [[], ["sha256:squashed"]])
+    def test_an_image_that_does_not_show_its_base_is_scanned(self, layers):
+        assert FakeRegistry(layers, {"cgr.dev/chainguard/python": self.PYTHON}).detect() is None
+
+    def test_a_base_without_readable_layers_is_not_a_match(self):
+        assert FakeRegistry(self.PYTHON, {"cgr.dev/chainguard/python": []}).detect() is None
 
     @patch("sbomify_action._generation.chainguard.ensure_runtime")
     @patch("sbomify_action._generation.chainguard._run_crane")
