@@ -378,6 +378,24 @@ def _safe_xs_uris(urls: Any) -> list[XsUri]:
     return result
 
 
+def _organization(data: dict[str, Any] | None) -> OrganizationalEntity | None:
+    """The organization *data* describes, or None if it does not describe one.
+
+    Every source calls the list of people ``contacts``. ``contact``, which is what
+    CycloneDX calls it, is read as well.
+    """
+    data = data or {}
+    contacts = [
+        OrganizationalContact(name=c.get("name"), email=c.get("email"), phone=c.get("phone"))
+        for c in data.get("contacts") or data.get("contact") or []
+        if c.get("name") or c.get("email") or c.get("phone")
+    ]
+    urls = _safe_xs_uris(_normalize_urls_to_list(data.get("url")))
+    if not (data.get("name") or urls or contacts):
+        return None
+    return OrganizationalEntity(name=data.get("name"), urls=urls, contacts=contacts)
+
+
 def _is_cdx_version_at_least(spec_version: Optional[str], min_major: int, min_minor: int) -> bool:
     """Check if CycloneDX spec version meets minimum requirement.
 
@@ -603,26 +621,10 @@ def augment_cyclonedx_sbom(
     # Add supplier information
     audit_trail = get_audit_trail()
 
-    if "supplier" in augmentation_data:
-        supplier_data = augmentation_data["supplier"]
-        supplier_name = supplier_data.get("name", "Unknown")
-
-        # Create backend supplier entity
-        backend_supplier = OrganizationalEntity(
-            name=supplier_data.get("name"),
-            urls=supplier_data.get("url", [])
-            if isinstance(supplier_data.get("url"), list)
-            else ([supplier_data.get("url")] if supplier_data.get("url") else []),
-            contacts=[],
-        )
-
-        # Add contacts if present
-        if "contact" in supplier_data:
-            for contact_data in supplier_data["contact"]:
-                contact = OrganizationalContact(
-                    name=contact_data.get("name"), email=contact_data.get("email"), phone=contact_data.get("phone")
-                )
-                backend_supplier.contacts.add(contact)
+    # The backend sends a supplier whether or not one is configured. An empty one
+    # says nothing, so it neither adds a supplier nor replaces the one there is.
+    if backend_supplier := _organization(augmentation_data.get("supplier")):
+        supplier_name = backend_supplier.name or "Unknown"
 
         # Merge with existing supplier or replace
         if bom.metadata.supplier and not override_sbom_metadata:
@@ -689,22 +691,7 @@ def augment_cyclonedx_sbom(
         manufacturer_name = manufacturer_data.get("name")
 
         # Skip if no manufacturer name provided
-        if manufacturer_name:
-            # Create backend manufacturer entity
-            backend_manufacturer = OrganizationalEntity(
-                name=manufacturer_name,
-                urls=_safe_xs_uris(_normalize_urls_to_list(manufacturer_data.get("url"))),
-                contacts=[],
-            )
-
-            # Add contacts if present
-            if "contacts" in manufacturer_data:
-                for contact_data in manufacturer_data["contacts"]:
-                    contact = OrganizationalContact(
-                        name=contact_data.get("name"), email=contact_data.get("email"), phone=contact_data.get("phone")
-                    )
-                    backend_manufacturer.contacts.add(contact)
-
+        if manufacturer_name and (backend_manufacturer := _organization(manufacturer_data)):
             # Determine version for field assignment
             is_v16_or_later = _is_cdx_version_at_least(spec_version, 1, 6)
             manufacturer_added = False

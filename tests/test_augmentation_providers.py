@@ -754,6 +754,28 @@ class TestSbomifyApiProvider:
         assert result.supplier["name"] == "Contact Profile Supplier"
         assert result.supplier["url"] == ["https://supplier.com"]
 
+    @pytest.mark.parametrize("empty", [{}, {"contacts": []}, {"name": None, "url": None, "contacts": []}])
+    def test_an_empty_supplier_hides_nobody(self, empty):
+        """The API answers with a supplier even when none is configured."""
+        profile = {"entities": [{"name": "Acme", "is_supplier": True}]}
+
+        with patch.object(
+            SbomifyApiProvider, "_fetch_backend_metadata", return_value={"supplier": empty, "contact_profile": profile}
+        ):
+            result = SbomifyApiProvider().fetch(component_id="c", api_base_url="https://api.test", token="t")
+
+        assert result.supplier == {"name": "Acme"}
+
+    def test_an_empty_supplier_does_not_hide_that_of_another_provider(self):
+        with patch.object(
+            SbomifyApiProvider,
+            "_fetch_backend_metadata",
+            return_value={"supplier": {"contacts": []}, "licenses": ["MIT"]},
+        ):
+            result = SbomifyApiProvider().fetch(component_id="c", api_base_url="https://api.test", token="t")
+
+        assert result.merge(AugmentationMetadata(supplier={"name": "Acme"})).supplier == {"name": "Acme"}
+
     @patch("sbomify_action._augmentation.providers.sbomify_api.SbomifyApiProvider._fetch_backend_metadata")
     def test_fetch_preserves_explicit_supplier(self, mock_get):
         """Test that explicit supplier takes precedence over contact_profile."""
