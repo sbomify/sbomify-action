@@ -281,17 +281,23 @@ class DependencyTrackDestination:
                 error_message=err_msg,
             )
 
-        # Extract token from response
-        token = None
-        response_metadata: Dict[str, Any] = {}
+        # Dependency Track answers every BOM it takes with the token of the task
+        # that processes it. A 2xx without one came from something else.
         try:
             response_data = response.json()
-            token = response_data.get("token")
-            response_metadata = response_data
-            if token:
-                logger.info(f"Dependency Track upload token: {token}")
-        except (ValueError, Exception):
-            logger.debug("Could not extract token from Dependency Track response")
+        except ValueError:
+            response_data = None
+        token = response_data.get("token") if isinstance(response_data, dict) else None
+        if not token:
+            return UploadResult.failure_result(
+                destination_name=self.name,
+                error_message=(
+                    f"The server answered [{response.status_code}] without an upload token, so the upload does not "
+                    "count. Check that DTRACK_API_URL is the address of the Dependency Track API server, and that no "
+                    "login page or proxy answers in its place."
+                ),
+            )
+        logger.info(f"Dependency Track upload token: {token}")
 
         logger.info("SBOM uploaded successfully to Dependency Track")
 
@@ -299,5 +305,5 @@ class DependencyTrackDestination:
             destination_name=self.name,
             sbom_id=token,  # Use token as sbom_id for consistency
             validated=False,
-            metadata=response_metadata,
+            metadata=response_data,
         )

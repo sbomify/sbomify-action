@@ -119,6 +119,31 @@ def clean_validation_error(detail: Any) -> str | None:
     return str(detail)
 
 
+def created_id(response: requests.Response, *keys: str) -> str | None:
+    """The id of what an upload created, or None if the answer does not say.
+
+    A 2xx is not enough. A login page or a proxy in front of the API answers
+    200 too, and ``requests`` follows a redirect by turning the POST into a
+    GET, which stores nothing.
+    """
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    if not isinstance(body, dict):
+        return None
+    return next((body[key] for key in keys if isinstance(body.get(key), str) and body[key]), None)
+
+
+def no_id_message(what: str, response: requests.Response) -> str:
+    """What to tell the user when :func:`created_id` found nothing."""
+    return (
+        f"The server answered [{response.status_code}] but did not say which {what} it created, so the upload "
+        "does not count. Check that API_BASE_URL is the address of sbomify itself (https, if http redirects "
+        "there), and that no login page or proxy answers in its place."
+    )
+
+
 class SbomifyApiClient:
     """Thin wrapper around the sbomify REST API.
 

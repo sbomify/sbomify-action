@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from sbomify_action._processors.result import AggregateResult
 from sbomify_action._upload import DocumentUploadInput, DocumentUploadResult
 from sbomify_action._upload.documents import MAX_DOCUMENT_SIZE
 from sbomify_action._upload.documents import upload_document as upload_document_input
@@ -464,7 +465,7 @@ def test_pipeline_tags_document_into_release(pdf, monkeypatch, tmp_path):
         patch("sbomify_action._processors.orchestrator.ProcessorRegistry.process_all") as process_all,
     ):
         upload.return_value = DocumentUploadResult(success=True, document_id="doc-9")
-        process_all.return_value = []
+        process_all.return_value = AggregateResult()
         run_pipeline(config)
 
     processor_input = process_all.call_args.args[0]
@@ -486,7 +487,7 @@ def test_pipeline_numbers_document_steps_consecutively(pdf, monkeypatch, tmp_pat
         patch("sbomify_action._processors.orchestrator.ProcessorRegistry.process_all") as process_all,
     ):
         upload.return_value = DocumentUploadResult(success=True, document_id="doc-9")
-        process_all.return_value = []
+        process_all.return_value = AggregateResult()
         run_pipeline(config)
 
     assert [call.args[0] for call in step_header.call_args_list] == [1, 2]

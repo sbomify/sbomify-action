@@ -435,6 +435,12 @@ class Config:
                 reason = " or ".join(operations)
                 raise ConfigurationError(f"Component ID is not defined (required when {reason})")
 
+        if self.product_releases and self.upload and not self.uploads_to_sbomify:
+            raise ConfigurationError(
+                "PRODUCT_RELEASE needs the 'sbomify' upload destination: a release is made of artifacts stored "
+                "there. Add 'sbomify' to UPLOAD_DESTINATIONS or remove PRODUCT_RELEASE."
+            )
+
         inputs = [self.sbom_file, self.lock_file, self.source_dir, self.docker_image, self.document_file]
         if sum(bool(x) for x in inputs) > 1:
             raise ConfigurationError(
@@ -2208,9 +2214,11 @@ def _run_post_upload_processing(
     except Exception as e:
         # Crash in orchestrator setup. A processor's own failure already
         # comes back as a failure_result (handled above), so this only
-        # catches setup/import errors; keep it non-fatal as before.
+        # catches setup/import errors. Fatal only if there was work to do.
         logger.error(f"Step {step_number} (post-upload processing) failed: {e}")
         _log_step_end(step_number, success=False)
+        if config.product_releases:
+            sys.exit(1)
 
 
 def _finalize_run(config: "Config") -> None:
@@ -2283,8 +2291,9 @@ def _run_document_pipeline(config: "Config") -> None:
         _run_post_upload_processing(config, result.document_id, artifact_kind="document", step_number=2)
     elif config.product_releases:
         _log_step_header(2, "Post-upload Processing - SKIPPED")
-        logger.warning("Product releases specified but the upload returned no document ID")
+        logger.error("PRODUCT_RELEASE is set, but the upload returned no document ID to add to the release.")
         _log_step_end(2, success=False)
+        sys.exit(1)
 
     # The audit trail records modifications to an SBOM; a document has none by
     # construction, so print the summary without writing a trail file next to
@@ -3017,9 +3026,13 @@ def run_pipeline(config: Config) -> None:
     # Step 6: Post-upload Processing (releases, signing, etc.)
     if sbom_id:
         _run_post_upload_processing(config, sbom_id)
-    elif config.product_releases and not sbom_id:
+    elif config.product_releases:
         _log_step_header(6, "Post-upload Processing - SKIPPED")
-        logger.warning("Product releases specified but no SBOM ID available (upload may have been disabled or failed)")
+        if config.upload:
+            logger.error("PRODUCT_RELEASE is set, but there is no uploaded SBOM to add to the release.")
+            _log_step_end(6, success=False)
+            sys.exit(1)
+        logger.warning("Nothing was added to the product releases, because UPLOAD is false.")
         _log_step_end(6, success=False)
 
     _finalize_run(config)

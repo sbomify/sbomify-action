@@ -1085,7 +1085,7 @@ class TestUploadOrchestrator(unittest.TestCase):
             self.assertIn("sbomify", configured)
 
     @patch("sbomify_action._upload.destinations.sbomify.SbomifyApiClient")
-    def test_upload_to_specific_destination(self, mock_post):
+    def test_upload_to_specific_destination(self, mock_client_cls):
         """Test uploading to a specific destination."""
         with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
             json.dump({"bomFormat": "CycloneDX", "specVersion": "1.6"}, f)
@@ -1095,7 +1095,7 @@ class TestUploadOrchestrator(unittest.TestCase):
             mock_response = Mock()
             mock_response.ok = True
             mock_response.json.return_value = {"sbom_id": "sbom-123"}
-            mock_post.return_value = mock_response
+            mock_client_cls.return_value.upload_sbom.return_value = mock_response
 
             orchestrator = UploadOrchestrator(
                 sbomify_token="test-token",
