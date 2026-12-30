@@ -4272,6 +4272,15 @@ def cli(
             )
             ctx.exit(1)
         print_banner()
+        if get_platform().is_ci:
+            # Exit 0 here is a green step that made nothing: the usual cause is
+            # an input fed from a variable that turned out to be empty.
+            logger.error(
+                "Nothing to do: provide one of SBOM_FILE, LOCK_FILE, SOURCE_DIR, DOCKER_IMAGE or DOCUMENT_FILE. "
+                "An empty value counts as not set, so check where the value comes from.",
+                extra=USER_ERROR,
+            )
+            ctx.exit(1)
         click.echo(ctx.get_help())
         ctx.exit(0)
 
