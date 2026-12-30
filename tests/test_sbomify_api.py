@@ -9,6 +9,7 @@ import random
 import threading
 import time
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -200,6 +201,15 @@ def test_an_upload_can_wait_although_another_call_gave_up(waits: list[float]) ->
     with pytest.raises(APIError):
         client.get_augmentation_meta("c1")
     assert client.upload_sbom("c1", b"{}").ok
+    assert waits == [60, 60, 60, 60]
+
+
+def test_waits_in_another_thread_do_not_count(waits: list[float]) -> None:
+    """The wizard registers its components side by side, so the waits overlap and do not add up."""
+    client, _ = _client_with([_busy(429, "60")] * 5 + [_FakeResponse(200, {})])
+    assert client._request("GET", "/x").status_code == 429
+    with ThreadPoolExecutor(1) as pool:
+        assert pool.submit(client._request, "GET", "/x").result().ok
     assert waits == [60, 60, 60, 60]
 
 

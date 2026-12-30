@@ -32,10 +32,10 @@ def offline_action_pin(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def fresh_busy_budget(monkeypatch):
-    """Start each test with the whole wait for a busy server, which is kept per process."""
+    """Start each test with the whole wait for a busy server, which outlives a request."""
     from sbomify_action import sbomify_api
 
-    monkeypatch.setattr(sbomify_api, "_busy_waited", {"upload": 0.0, "other": 0.0})
+    monkeypatch.setattr(sbomify_api, "_busy_waited", sbomify_api._BusyWaited())
 
 
 class NoNetworkTransport(Transport):
