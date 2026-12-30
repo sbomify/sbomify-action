@@ -386,8 +386,11 @@ class TestAnUntrustedConfiguration:
         assert "outside the checkout" in caplog.text
         assert "canary" not in caplog.text
 
-    def test_the_checkout_token_is_not_read(self, tmp_path):
-        path = self._checkout(tmp_path, "../.git/config")
+    @pytest.mark.parametrize("directory", [".git", ".GIT"])
+    def test_the_checkout_token_is_not_read(self, tmp_path, directory):
+        path = self._checkout(tmp_path, f"../{directory}/config")
+        # A disk that ignores case, as on macOS, opens .git under either name.
+        (tmp_path / "checkout" / directory).mkdir(exist_ok=True)
         (tmp_path / "checkout" / ".git" / "config").write_text("[private]\npassword = canary\n")
         assert declared_lib_deps(path) == ["${private.password}"]
 
@@ -417,11 +420,13 @@ class TestAnUntrustedConfiguration:
             monkeypatch.setenv("GITHUB_WORKSPACE", str(checkout))
         assert declared_lib_deps(path) == ["a/b@1.0.0"]
 
-    def test_a_home_directory_is_not_a_checkout(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize("is_a_repository", [True, False])
+    def test_a_home_directory_is_not_a_checkout(self, tmp_path, monkeypatch, is_a_repository):
         monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
         path = self._checkout(tmp_path, "../common.ini")
         checkout = tmp_path / "checkout"
-        (checkout / ".git").rmdir()
+        if not is_a_repository:
+            (checkout / ".git").rmdir()
         (checkout / "common.ini").write_text("[private]\npassword = canary\n")
         monkeypatch.setenv("HOME", str(checkout))
         monkeypatch.chdir(checkout)

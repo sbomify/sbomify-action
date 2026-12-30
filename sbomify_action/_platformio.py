@@ -152,14 +152,16 @@ class ProjectConfig:
         """
         above = (self.project_dir, *self.project_dir.parents)
         roots = [self.project_dir]
+        # A home directory, even one that is kept in git, holds more than the project.
+        home = Path(os.path.expanduser("~")).resolve()
         for directory in above:
+            if home.is_relative_to(directory):
+                break
             git = directory / ".git"
             if git.exists():
                 roots.append(directory)
                 if not git.is_file() or "/modules/" not in git.read_text(encoding="utf-8", errors="replace"):
                     break
-        # Someone who starts this in their home directory does not mean all of it.
-        home = Path(os.path.expanduser("~")).resolve()
         workspaces = (workspace.resolve() for workspace in workspace_candidates())
         roots += [root for root in workspaces if root in above and not home.is_relative_to(root)]
         return min(roots, key=lambda root: len(root.parts))
@@ -167,8 +169,11 @@ class ProjectConfig:
     def _in_checkout(self, path: Path) -> bool:
         """Whether `path`, with symlinks followed, is a file of the checkout itself."""
         resolved = path.resolve()
-        # .git/config is an INI file as well, and a CI checkout can keep its token there.
-        return resolved.is_relative_to(self._checkout) and ".git" not in resolved.relative_to(self._checkout).parts
+        if not resolved.is_relative_to(self._checkout):
+            return False
+        # .git/config is an INI file as well, and a CI checkout can keep its token
+        # there. A disk that ignores case opens it as .GIT too.
+        return all(part.casefold() != ".git" for part in resolved.relative_to(self._checkout).parts)
 
     @staticmethod
     def parse_multi_values(value: str) -> list[str]:
