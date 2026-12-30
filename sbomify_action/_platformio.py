@@ -75,6 +75,10 @@ _VARIABLE = re.compile(r"\$\{(?:([^\.\}\()]+)\.)?([^\}]+)\}")
 _INLINE_COMMENT = re.compile(r"\s+;.*$")
 
 
+#: What a log line has instead of an entry that cannot be printed.
+_UNSHOWN = "(an entry that may hold a secret)"
+
+
 class _Unresolvable(Exception):
     """An interpolation PlatformIO would resolve from something we cannot see."""
 
@@ -274,11 +278,11 @@ class ProjectConfig:
         for name in self._parser.sections():
             raw = self._parser.get(name, option, fallback="")
             if value == raw or value in self.parse_multi_values(raw):
-                return _without_login(value)
+                return _without_login(value) or _UNSHOWN
         for item in self.parse_multi_values(self._raw(section, option) or ""):
             if value in self.parse_multi_values(self._expand(section, item)):
-                return _without_login(item)
-        return "(an entry that contains a variable)"
+                return _without_login(item) or _UNSHOWN
+        return _UNSHOWN
 
     def get_dir(self, option: str) -> Path | None:
         """A `[platformio]` directory option, or None if it cannot be resolved."""
@@ -334,6 +338,8 @@ class InstalledLibrary:
     #: Descriptive fields from the author's manifest. Never the version:
     #: that comes from what was installed.
     manifest: Manifest = field(default_factory=Manifest, compare=False)
+    #: Where it was fetched from, to match a requirement. May hold a token.
+    source: tuple[str, str] | None = field(default=None, compare=False, repr=False)
 
     @property
     def from_registry(self) -> bool:
@@ -722,17 +728,19 @@ def _read_metadata(library_dir: Path) -> InstalledLibrary | None:
     spec = data.get("spec")
     if not isinstance(spec, dict):
         spec = {}
-    uri = _without_login(spec.get("uri") or "") or None
+    source = spec.get("uri") or ""
+    owner, uri = _origin(spec)
     manifest, requires = _read_manifest(library_dir)
     return InstalledLibrary(
         name=name,
         version=version,
-        owner=spec.get("owner") or None,
+        owner=owner,
         uri=uri,
         commit=_git_commit(library_dir / ".git") if uri and _is_git_uri(uri) else None,
         spec_name=spec.get("name") or None,
         requires=requires,
         manifest=manifest,
+        source=_normalise_source(source) if source else None,
     )
 
 
@@ -758,31 +766,48 @@ def _parse_spec(entry: str) -> Requirement:
     return Requirement(name=name.strip(), owner=owner.strip() or None, spec=version.strip() or None)
 
 
-#: scheme, authority, path, query, fragment. The authority ends where a client
-#: ends it: a backslash counts as a slash, and an "@" further on is no login.
-_URL = re.compile(r"([^:/?#]+://)([^/?#\\]*)([^?#]*)(?:\?[^#]*)?(#.*)?", re.DOTALL)
-
-
 def _without_login(uri: str) -> str:
-    """`https://user:token@host/x?private_token=y#v1` -> `https://host/x#v1`.
+    """`https://user:token@host/x?private_token=y#v1` -> `https://host/x#v1`, to print or publish.
 
     PlatformIO records the URL it fetched from with the login in it, and the
     URL becomes part of the SBOM. The query goes as a whole, because every
     host has its own name for a token in it. The `git@` of an SSH URL is not
     a secret.
+
+    Empty if clients disagree on where the login ends and the host begins:
+    showing either reading could print a password, or name a host the library
+    never came from.
     """
-    match = _URL.fullmatch(uri)
-    if not match:
+    start, separator, rest = uri.partition("://")
+    if not separator:
         return uri
-    scheme, authority, path, fragment = match.groups(default="")
-    login, _, host = authority.rpartition("@")
-    return f"{scheme}{'git@' if login == 'git' else ''}{host}{path}{fragment}"
+    authority, slash, path = rest.partition("/")
+    login, at, host = authority.rpartition("@")
+    if at and re.search(r"[\\?#]", authority):
+        return ""
+    url, hash_sign, ref = f"{host}{slash}{path}".partition("#")
+    return f"{start}://{'git@' if login == 'git' else ''}{url.partition('?')[0]}{hash_sign}{ref}"
+
+
+def _origin(spec: dict[str, Any]) -> tuple[str | None, str | None]:
+    """(registry account, URL) an installed package came from, as far as it can be published.
+
+    Neither if its URL cannot be: the account alone would claim the registry.
+    """
+    source = spec.get("uri") or ""
+    uri = _without_login(source)
+    return (spec.get("owner") or None, uri or None) if uri or not source else (None, None)
 
 
 def _normalise_source(uri: str) -> tuple[str, str]:
-    """(repository URL, ref) with the spelling differences PlatformIO ignores removed."""
-    url, _, ref = _without_login(uri).partition("#")
-    url = url[4:] if url.startswith("git+") else url
+    """(repository URL, ref) with the spelling differences PlatformIO ignores removed.
+
+    Only to compare, never to show: it keeps the query, which can be all that
+    tells two downloads apart. A login is left out, since a token changes
+    between the install and the scan.
+    """
+    url, _, ref = uri.partition("#")
+    url = re.sub(r"(://)[^/?\\]*@", r"\1", url.removeprefix("git+"), count=1)
     return url.rstrip("/").removesuffix(".git").lower(), ref.strip()
 
 
@@ -839,8 +864,8 @@ def _find(installed: list[InstalledLibrary], requirement: Requirement) -> Instal
     spec = requirement.spec or ""
     if "://" in spec or spec.startswith("git@"):
         wanted_url, wanted_ref = _normalise_source(spec)
-        same = [library for library in installed if library.uri and _normalise_source(library.uri)[0] == wanted_url]
-        exact = [library for library in same if not wanted_ref or _normalise_source(str(library.uri))[1] == wanted_ref]
+        same = [library for library in installed if library.source and library.source[0] == wanted_url]
+        exact = [library for library in same if not wanted_ref or library.source == (wanted_url, wanted_ref)]
         if exact or same:
             return (exact or same)[0]
         spec = ""
@@ -955,7 +980,7 @@ def _bundled_idf(directory: Path) -> tuple[str, str | None, str | None] | None:
 def _framework_package(
     directory: Path, metadata: dict[str, Any], manifest: dict[str, Any], kind: str
 ) -> list[FrameworkPackage]:
-    spec = _mapping(metadata.get("spec"))
+    owner, uri = _origin(_mapping(metadata.get("spec")))
     name = str(metadata.get("name") or manifest.get("name") or directory.name.split("@", 1)[0])
     version = str(metadata["version"])
     found: list[FrameworkPackage] = []
@@ -988,8 +1013,8 @@ def _framework_package(
             name=name,
             version=version,
             kind=kind,
-            owner=spec.get("owner") or None,
-            uri=_without_login(spec.get("uri") or "") or None,
+            owner=owner,
+            uri=uri,
             manifest=_json_manifest(manifest),
             cpe_product=cpe_product,
             bundles=tuple(package.purl for package in found),

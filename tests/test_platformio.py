@@ -466,11 +466,19 @@ class TestAnUntrustedConfiguration:
         assert "https://git.example/team/missing.git" in caplog.text
         assert "canary" not in caplog.text
 
-    def test_a_login_written_in_the_configuration_is_not_logged(self, tmp_path, caplog):
-        ini = "[env:cyd]\nplatform = native\nlib_deps = Found=https://canary@git.example/team/missing.git\n"
-        path = _project(tmp_path, ini)
-        resolve(path)
-        assert "Found=https://git.example/team/missing.git" in caplog.text
+    @pytest.mark.parametrize(
+        ("entry", "shown"),
+        [
+            ("Found=https://canary@host/missing.git", "Found=https://host/missing.git"),
+            ("team/Found=https://canary@host/missing.git", "team/Found=https://host/missing.git"),
+            ("team/Found @ https://canary@host/missing.git", "team/Found @ https://host/missing.git"),
+            ("https://host/missing.zip?private_token=canary", "https://host/missing.zip"),
+            ("https://user:can\\canary@host/missing.git", "(an entry that may hold a secret)"),
+        ],
+    )
+    def test_a_login_written_in_the_configuration_is_not_logged(self, tmp_path, caplog, entry, shown):
+        resolve(_project(tmp_path, f"[env:cyd]\nplatform = native\nlib_deps = {entry}\n"))
+        assert f"lib_deps {shown} could not be matched" in caplog.text
         assert "canary" not in caplog.text
 
     def test_a_value_from_another_file_is_not_logged(self, tmp_path, caplog):
@@ -509,10 +517,12 @@ class TestAnUntrustedConfiguration:
             ("HTTPS://canary@host/o/r.git", "HTTPS://host/o/r.git"),
             ("ssh://user:canary@host/o/r.git", "ssh://host/o/r.git"),
             ("https://host/o/r.zip?private_token=canary&sha=1#v1", "https://host/o/r.zip#v1"),
-            # Not logins: what a client connects to ends before the "@".
-            ("https://evil.example?x@github.com/o/r.git", "https://evil.example"),
-            ("https://evil.example#x@github.com/o/r.git", "https://evil.example#x@github.com/o/r.git"),
-            ("https://evil.example\\@github.com/o/r.git", "https://evil.example\\@github.com/o/r.git"),
+            ("https://host?private_token=canary", "https://host"),
+            # Clients disagree on where the host is in these, so nothing is claimed.
+            ("https://evil.example?x@github.com/o/r.git", ""),
+            ("https://evil.example#x@github.com/o/r.git", ""),
+            ("https://evil.example\\@github.com/o/r.git", ""),
+            ("https://user:can\\ary@host/o/r.git", ""),
             ("https://host/o/r@2.git", "https://host/o/r@2.git"),
             ("git+ssh://git@host/o/r.git", "git+ssh://git@host/o/r.git"),
             ("git@host:o/r.git", "git@host:o/r.git"),
@@ -523,12 +533,22 @@ class TestAnUntrustedConfiguration:
     def test_only_the_login_and_the_query_leave_a_url(self, uri, expected):
         assert _without_login(uri) == expected
 
-    def test_a_url_does_not_pass_for_another_host(self, tmp_path):
+    @pytest.mark.parametrize("owner", [None, "bblanchon"])
+    def test_a_url_does_not_pass_for_another_host_or_the_registry(self, tmp_path, owner):
         uri = "git+https://evil.example?x@github.com/team/found.git"
         path = _project(tmp_path, f"[env:cyd]\nlib_deps = {uri}\n")
-        _git_library(tmp_path / ".pio" / "libdeps" / "cyd", "Found", "1.0.0", uri)
-        purl = next(library.purl for library in installed_libraries(path) if library.name == "Found")
-        assert "evil.example" in purl and "github" not in purl
+        cyd = tmp_path / ".pio" / "libdeps" / "cyd"
+        _git_library(cyd, "Found", "1.0.0", uri)
+        recorded = cyd / "Found" / ".git" / ".piopm"
+        recorded.write_text(recorded.read_text().replace('"owner": null', f'"owner": {json.dumps(owner)}'))
+        assert "pkg:generic/Found@1.0.0" in [library.purl for library in installed_libraries(path)]
+
+    def test_libraries_that_differ_only_in_the_query_are_both_kept(self, tmp_path):
+        urls = [f"https://host/download?id={number}" for number in (1, 2)]
+        path = _project(tmp_path, "[env:cyd]\nlib_deps =\n" + "".join(f"    {url}\n" for url in urls))
+        for number, url in enumerate(urls, 1):
+            _git_library(tmp_path / ".pio" / "libdeps" / "cyd", f"Library{number}", "1.0.0", url)
+        assert {library.name for library in installed_libraries(path)} == {"Library1", "Library2"}
 
     def test_our_own_token_is_not_available_to_it(self, tmp_path, monkeypatch):
         monkeypatch.setenv("SBOMIFY_TOKEN", "canary")
