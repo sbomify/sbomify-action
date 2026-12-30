@@ -976,7 +976,8 @@ class TestSourceDirIsRecognisedAsInput(unittest.TestCase):
 
     def test_no_input_at_all_still_shows_help(self):
         """The guard must still fire when nothing is supplied."""
-        result = self.runner.invoke(cli, [], env={"UPLOAD": "false"})
+        with patch.object(cli_main_module, "get_platform", return_value=LocalPlatform()):
+            result = self.runner.invoke(cli, [], env={"UPLOAD": "false"})
         self.assertEqual(result.exit_code, 0)
         self.assertIn("Usage:", result.output)
 
