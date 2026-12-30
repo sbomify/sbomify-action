@@ -1251,7 +1251,7 @@ def sanitize_cyclonedx_licenses(data: dict[str, Any]) -> int:
     """
     sanitized_count = 0
     tracker = get_transformation_tracker()
-    defined: LicenseRefs = {}
+    defined = _license_refs_of(data)
 
     def _separate_mixed_license_types(license_choices: list[Any], component: str | None = None) -> int:
         """List every expression by name where it stands next to a listed licence.
@@ -1432,6 +1432,9 @@ _MAX_LICENSE_REF_LENGTH = 76
 #: What each LicenseRef of a document stands for.
 LicenseRefs = dict[str, ExtractedLicensingInfo]
 
+#: What stands for something the SPDX lists do not have, here or in another document.
+_REFERENCE = re.compile(r"(?:DocumentRef-[a-zA-Z0-9.-]+:)?(?:LicenseRef|AdditionRef)-")
+
 
 def _to_license_ref(name: str, defined: LicenseRefs) -> str:
     """The LicenseRef for a licence that has no SPDX id, and what it stands for.
@@ -1451,14 +1454,27 @@ def _to_license_ref(name: str, defined: LicenseRefs) -> str:
     return ref
 
 
+def _license_refs_of(data: dict[str, Any]) -> LicenseRefs:
+    """Every LicenseRef *data* uses, so that none of them is given another meaning.
+
+    One the document does not explain has no text here either.
+    """
+    refs = {ref: ExtractedLicensingInfo(ref) for ref in re.findall(r"LicenseRef-[a-zA-Z0-9.-]+", json.dumps(data))}
+    for info in data.get("hasExtractedLicensingInfos") or []:
+        if isinstance(info, dict) and info.get("licenseId") in refs:
+            refs[info["licenseId"]].extracted_text = info.get("extractedText")
+    return refs
+
+
 def license_refs(infos: Iterable[ExtractedLicensingInfo]) -> LicenseRefs:
     """*infos* by the reference each of them explains."""
     return {info.license_id: info for info in infos if info.license_id}
 
 
 def license_refs_in(expression: str, defined: LicenseRefs) -> LicenseRefs:
-    """The references *expression* makes, as far as they are among *defined*."""
-    return {ref: defined[ref] for ref in re.findall(r"LicenseRef-[a-zA-Z0-9.-]+", expression) if ref in defined}
+    """The references *expression* makes, as far as *defined* says what they stand for."""
+    refs = re.findall(r"LicenseRef-[a-zA-Z0-9.-]+", expression)
+    return {ref: defined[ref] for ref in refs if ref in defined and defined[ref].extracted_text is not None}
 
 
 def license_ref_properties(refs: LicenseRefs) -> dict[str, str]:
@@ -1500,7 +1516,7 @@ def sanitize_license_expression(expression: str, defined: LicenseRefs) -> str:
 
     try:
         parsed = spdx_licensing.parse(expression, validate=False)
-        unknown = {str(k) for k in spdx_licensing.unknown_license_keys(parsed) if not str(k).startswith("LicenseRef-")}
+        unknown = {str(k) for k in spdx_licensing.unknown_license_keys(parsed) if not _REFERENCE.match(str(k))}
         if not unknown:
             return expression
 
@@ -1549,11 +1565,7 @@ def sanitize_spdx_licenses(data: dict[str, Any]) -> int:
     """
     sanitized_count = 0
     tracker = get_transformation_tracker()
-    theirs: LicenseRefs = {
-        info["licenseId"]: ExtractedLicensingInfo(info["licenseId"], info.get("extractedText"))
-        for info in data.get("hasExtractedLicensingInfos", [])
-        if isinstance(info, dict) and "licenseId" in info
-    }
+    theirs = _license_refs_of(data)
     defined = dict(theirs)
 
     def _sanitize_license_field(obj: dict[str, Any], field: str, component: str | None = None) -> int:
@@ -1600,6 +1612,7 @@ def sanitize_spdx_licenses(data: dict[str, Any]) -> int:
     graph = data.get("@graph", [])
     if isinstance(graph, dict):
         graph = [graph]
+    repaired: list[dict[str, Any]] = []
     for element in graph:
         if not isinstance(element, dict):
             continue
@@ -1609,13 +1622,15 @@ def sanitize_spdx_licenses(data: dict[str, Any]) -> int:
         # type here skips a conforming document and reports nothing to fix.
         if (element.get("type") or element.get("@type")) != "simplelicensing_LicenseExpression":
             continue
-        sanitized_count += _sanitize_license_field(
+        changed = _sanitize_license_field(
             element,
             "simplelicensing_licenseExpression",
             component=element.get("spdxId") or element.get("@id"),
         )
-    if isinstance(data.get("@graph"), list):
-        define_spdx3_license_refs(graph, defined)
+        if changed and isinstance(data["@graph"], list):
+            repaired.append(element)
+        sanitized_count += changed
+    define_spdx3_license_refs(graph, repaired, {ref: info for ref, info in defined.items() if ref not in theirs})
 
     # Process packages
     for package in data.get("packages", []):
@@ -1637,10 +1652,13 @@ def sanitize_spdx_licenses(data: dict[str, Any]) -> int:
         sanitized_count += _sanitize_license_list(snippet, "licenseInfoInSnippets", component=snippet_name)
 
     if "@graph" not in data and (ours := [info for ref, info in defined.items() if ref not in theirs]):
-        data.setdefault("hasExtractedLicensingInfos", []).extend(
-            {"licenseId": info.license_id, "extractedText": info.extracted_text, "name": info.license_name}
-            for info in ours
-        )
+        data["hasExtractedLicensingInfos"] = [
+            *(data.get("hasExtractedLicensingInfos") or []),
+            *(
+                {"licenseId": info.license_id, "extractedText": info.extracted_text, "name": info.license_name}
+                for info in ours
+            ),
+        ]
 
     if sanitized_count > 0:
         logger.info(f"Sanitized {sanitized_count} invalid SPDX license(s) to LicenseRef format")

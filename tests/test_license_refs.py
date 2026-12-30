@@ -148,6 +148,45 @@ def test_a_reference_of_the_document_is_not_taken_over():
     assert texts == {first: theirs["extractedText"], second: "Acme"}
 
 
+@SPDX
+def test_a_reference_nobody_explains_is_not_explained_by_a_licence_of_that_name(make, stated_in, version):
+    document = make("LicenseRef-Acme", "Acme", "LicenseRef-Acme AND Acme")
+
+    sanitize_spdx_licenses(document)
+
+    (theirs, ours, both), texts = stated_in(document)
+    assert theirs == "LicenseRef-Acme"
+    assert texts == {ours: "Acme"}
+    assert both == f"LicenseRef-Acme AND {ours}"
+
+
+@SPDX
+@pytest.mark.parametrize(
+    "expression",
+    ["DocumentRef-other:LicenseRef-Acme", "MIT AND DocumentRef-a.b:LicenseRef-1", "MIT WITH AdditionRef-x"],
+)
+def test_a_reference_to_another_document_or_an_addition_stays(expression, make, stated_in, version):
+    document = make(expression)
+
+    assert sanitize_spdx_licenses(document) == 0
+    assert stated_in(document) == ([expression], {})
+
+
+def test_a_configured_licence_does_not_explain_a_reference_of_the_document_in_spdx3(tmp_path):
+    document = json.loads((TEST_DATA / "spdx3_minimal.json").read_text(encoding="utf-8"))
+    theirs = {
+        "type": "simplelicensing_LicenseExpression",
+        "spdxId": "urn:test:0",
+        "creationInfo": document["@graph"][0].get("creationInfo", "_:creationinfo"),
+        "simplelicensing_licenseExpression": "LicenseRef-Acme-License-1.0",
+    }
+    document["@graph"].append(theirs)
+
+    result = _augment(tmp_path / "sbom.json", document, [ACME], override=True)
+
+    assert theirs in result["@graph"]
+
+
 def test_the_text_survives_the_steps_that_follow(tmp_path):
     document = _spdx3("GPLv2+")
     [spdx_document] = [e for e in document["@graph"] if e["type"] == "SpdxDocument"]
@@ -193,6 +232,19 @@ def test_a_cyclonedx_expression_without_an_spdx_licence_is_a_name(name):
     assert component["licenses"] == [{"license": {"name": name, "acknowledgement": "declared", "bom-ref": "lic"}}]
     assert "properties" not in component
     assert validate_sbom_data(document, "cyclonedx", "1.6").valid
+
+
+def test_a_cyclonedx_expression_keeps_a_reference_apart_from_a_licence_of_that_name():
+    document = _cyclonedx({"expression": "LicenseRef-Acme AND Acme"})
+
+    sanitize_cyclonedx_licenses(document)
+
+    [component] = document["components"]
+    [stated] = component["properties"]
+    ours = stated["name"].removeprefix("sbomify:license:").removesuffix(":text")
+    assert stated["value"] == "Acme"
+    assert ours != "LicenseRef-Acme"
+    assert component["licenses"] == [{"expression": f"LicenseRef-Acme AND {ours}"}]
 
 
 def test_a_reference_already_in_a_cyclonedx_expression_stays():

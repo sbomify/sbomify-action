@@ -1141,7 +1141,9 @@ def _minted_license_id(kind: str, subject: str, relationship_type: str, expressi
     return f"urn:spdx.dev:{uuid.uuid5(uuid.NAMESPACE_URL, seed)}"
 
 
-def _licenses_as_relationships(element_list: list[dict[str, Any]]) -> None:
+def _licenses_as_relationships(
+    element_list: list[dict[str, Any]], defined: dict[str, ExtractedLicensingInfo] | None = None
+) -> None:
     """Express the licence fields the way 3.0.1 does, as relationships.
 
     3.0.1 has no ``declaredLicense`` or ``concludedLicense`` property: it
@@ -1154,6 +1156,8 @@ def _licenses_as_relationships(element_list: list[dict[str, Any]]) -> None:
     unreadable: a reader that follows the spec, sbomify's own included, looks
     for the relationship and finds nothing, so the licence the action just
     worked out is one nobody downstream can see.
+
+    *defined* says what the LicenseRefs in those fields stand for.
     """
     document = next((e for e in element_list if e.get("type") == "SpdxDocument"), None)
     added: list[dict[str, Any]] = []
@@ -1197,23 +1201,30 @@ def _licenses_as_relationships(element_list: list[dict[str, Any]]) -> None:
     # assert a completeness nobody wrote.
     if document and isinstance(document.get("element"), list):
         document["element"].extend(e["spdxId"] for e in added)
+    define_spdx3_license_refs(element_list, [e for e in added if e["type"] != "Relationship"], defined or {})
 
 
-def define_spdx3_license_refs(element_list: list[Any], defined: dict[str, ExtractedLicensingInfo]) -> None:
-    """Give every LicenseRef in *defined* that an expression uses an element with its text.
+def define_spdx3_license_refs(
+    element_list: list[Any], expressions: list[dict[str, Any]], defined: dict[str, ExtractedLicensingInfo]
+) -> None:
+    """Add what the LicenseRefs in *expressions* stand for to *element_list*.
 
     3.0.1 has no table of them. The expression maps each reference it makes to
     a SimpleLicensingText.
+
+    Args:
+        element_list: the graph
+        expressions: the LicenseExpression elements in it that the action wrote.
+            What the others refer to is for their author to say.
+        defined: what each reference stands for
     """
-    if not defined:
+    if not (expressions and defined):
         return
     document = next((e for e in element_list if isinstance(e, dict) and e.get("type") == "SpdxDocument"), None)
     ids = {e.get("spdxId") for e in element_list if isinstance(e, dict)}
-    for elem in list(element_list):
-        if not isinstance(elem, dict) or (elem.get("type") or elem.get("@type")) != "simplelicensing_LicenseExpression":
-            continue
+    for elem in expressions:
         mapped = {entry.get("key") for entry in elem.get("simplelicensing_customIdToUri", [])}
-        for ref in re.findall(r"LicenseRef-[a-zA-Z0-9.-]+", elem.get("simplelicensing_licenseExpression", "")):
+        for ref in re.findall(r"LicenseRef-[a-zA-Z0-9.-]+", elem["simplelicensing_licenseExpression"]):
             if ref not in defined or ref in mapped:
                 continue
             mapped.add(ref)
@@ -1461,9 +1472,7 @@ def write_spdx3_file(
         for elem in element_list:
             if elem.get("type") == "SpdxDocument" and elem.get("spdxId") not in listing:
                 elem.pop("element", None)
-    _licenses_as_relationships(element_list)
-    if isinstance(payload, Spdx3Payload):
-        define_spdx3_license_refs(element_list, payload.license_refs)
+    _licenses_as_relationships(element_list, payload.license_refs if isinstance(payload, Spdx3Payload) else None)
     _add_the_action_agent(element_list)
     # After the agent, so the one it mints for itself is aligned too.
     declared = _align_minted_spec_versions(element_list, context_url)
