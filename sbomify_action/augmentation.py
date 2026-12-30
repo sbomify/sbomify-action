@@ -201,15 +201,20 @@ sanitize_name_for_purl = _sanitize_name_for_purl
 
 def _update_component_purl_version(component: Component, new_version: str) -> bool:
     """
-    Update the version in a CycloneDX component's PURL and bom-ref if present.
+    Update the version in a CycloneDX component's PURL if present.
 
     When COMPONENT_VERSION is set to override the component version, this function
-    ensures the PURL and bom-ref are also updated to maintain consistency between
-    the component's version field, PURL, and bom-ref.
+    ensures the PURL is also updated to maintain consistency between the
+    component's version field and PURL.
+
+    The bom-ref stays as it is, also when it is spelled like a PURL. It is an
+    opaque identifier: the dependency graph, compositions, annotations and any VEX
+    document about this SBOM name the component by it, and changing it here cut
+    every one of them loose.
 
     Args:
         component: The CycloneDX Component object with optional purl attribute
-        new_version: The new version to set in the PURL and bom-ref
+        new_version: The new version to set in the PURL
 
     Returns:
         True if PURL was updated, False if component has no PURL or update failed
@@ -225,8 +230,6 @@ def _update_component_purl_version(component: Component, new_version: str) -> bo
             logger.debug(f"Skipping PURL version update - no existing version: {old_purl}")
             return False
 
-        old_version = old_purl.version
-
         # Create new PURL with updated version, preserving all other fields
         new_purl = PackageURL(
             type=old_purl.type,
@@ -238,27 +241,6 @@ def _update_component_purl_version(component: Component, new_version: str) -> bo
         )
         component.purl = new_purl
         logger.debug(f"Updated component PURL version: {old_purl} -> {new_purl}")
-
-        # Also update bom-ref if it is a PURL-based bom-ref with a matching version
-        if component.bom_ref and component.bom_ref.value:
-            old_bom_ref = component.bom_ref.value
-            try:
-                bom_ref_purl = PackageURL.from_string(old_bom_ref)
-            except ValueError:
-                bom_ref_purl = None
-
-            if bom_ref_purl and bom_ref_purl.version == old_version:
-                new_bom_ref_purl = PackageURL(
-                    type=bom_ref_purl.type,
-                    namespace=bom_ref_purl.namespace,
-                    name=bom_ref_purl.name,
-                    version=new_version,
-                    qualifiers=bom_ref_purl.qualifiers,
-                    subpath=bom_ref_purl.subpath,
-                )
-                new_bom_ref = str(new_bom_ref_purl)
-                component.bom_ref.value = new_bom_ref
-                logger.debug(f"Updated component bom-ref: {old_bom_ref} -> {new_bom_ref}")
 
         return True
     except Exception as e:
