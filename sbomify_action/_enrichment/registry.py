@@ -25,6 +25,8 @@ def _still_missing(result: Optional[NormalizedMetadata]) -> set[str]:
     for field_name in (*_CORE_FIELDS, "homepage", "repository_url", "license_texts"):
         if not getattr(result, field_name, None):
             missing.add(field_name)
+    if not result.names_a_license:
+        missing.add("licenses")
     return missing
 
 
@@ -120,7 +122,7 @@ class SourceRegistry:
 
         for source in sources:
             # Stop early if we already have all core NTIA fields
-            if result and result.description and result.licenses and result.supplier:
+            if not _still_missing(result).intersection(_CORE_FIELDS):
                 logger.debug(f"Skipping {source.name} - already have sufficient data for {purl.name}")
                 break
 

@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import pytest
 
+from sbomify_action._enrichment.license_utils import normalize_license_list
 from sbomify_action._enrichment.metadata import NormalizedMetadata
 from sbomify_action.enrichment import enrich_sbom
 from sbomify_action.validation import validate_sbom_data
@@ -136,3 +137,34 @@ def test_cyclonedx_says_what_a_reference_in_an_expression_is(tmp_path):
 )
 def test_spdx_states_every_licence_and_explains_every_reference(spdx, licenses, expression, texts, tmp_path):
     assert spdx(NormalizedMetadata(licenses=licenses, source="test"), tmp_path) == (expression, texts)
+
+
+# --- a package that states its licence as the full text --------------------
+
+TEXT = "Copyright (c) Acme, and others.\n\nPermission is granted to any person who asks for it nicely.\n\n" + "x " * 400
+[REF] = normalize_license_list([TEXT])[0]
+
+
+def _text_only(*others: str) -> NormalizedMetadata:
+    licenses, texts = normalize_license_list([TEXT, *others])
+    return NormalizedMetadata(licenses=licenses, license_texts=texts, source="pypi.org")
+
+
+@pytest.mark.parametrize("version", ["1.3", "1.4", "1.5", "1.6", "1.7"])
+def test_cyclonedx_has_the_full_text(version, tmp_path):
+    [licence] = _cyclonedx(_text_only(), tmp_path, version)["licenses"]
+
+    assert licence["license"]["name"] == REF
+    assert licence["license"]["text"]["content"] == TEXT.strip()
+
+
+def test_cyclonedx_has_the_full_text_next_to_an_expression(tmp_path):
+    component = _cyclonedx(_text_only("MIT OR ISC"), tmp_path)
+
+    assert component["licenses"] == [{"expression": f"{REF} AND (MIT OR ISC)", "acknowledgement": "declared"}]
+    assert {p["name"]: p["value"] for p in component["properties"]}[f"sbomify:license:{REF}:text"] == TEXT.strip()
+
+
+@SPDX
+def test_spdx_has_the_full_text(spdx, tmp_path):
+    assert spdx(_text_only(), tmp_path) == (REF, {REF: TEXT.strip()})

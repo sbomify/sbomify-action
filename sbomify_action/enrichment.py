@@ -56,7 +56,15 @@ import re as _re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from cyclonedx.model import ExternalReference, ExternalReferenceType, HashAlgorithm, HashType, Property, XsUri
+from cyclonedx.model import (
+    AttachedText,
+    ExternalReference,
+    ExternalReferenceType,
+    HashAlgorithm,
+    HashType,
+    Property,
+    XsUri,
+)
 from cyclonedx.model.bom import Bom
 from cyclonedx.model.component import Component, ComponentType
 from cyclonedx.model.contact import OrganizationalContact, OrganizationalEntity
@@ -85,6 +93,7 @@ from ._enrichment.sanitization import (
     sanitize_description,
     sanitize_email,
     sanitize_license,
+    sanitize_license_text,
     sanitize_supplier,
     sanitize_url,
 )
@@ -741,6 +750,9 @@ def _stated_licenses(metadata: NormalizedMetadata, defined: LicenseRefs) -> list
         value = sanitize_license(lic)
         if is_unset(value) or not value:
             continue
+        if lic in metadata.license_texts and defined[lic].extracted_text is None:
+            defined[lic].extracted_text = sanitize_license_text(metadata.license_texts[lic])
+            defined[lic].license_name = lic
         if sanitize_license_expression(value, {}) != value:
             # The name of a license. Reading "or later" in it as an operator would
             # make it say something else, so the whole of it is what we refer to.
@@ -763,8 +775,11 @@ def _all_of(expressions: list[str]) -> str:
 def _listed_license(expression: str, refs: LicenseRefs) -> DisjunctiveLicense | None:
     """*expression* as an entry in a CycloneDX list of licenses, or None if it is more than one license."""
     declared = LicenseAcknowledgement.DECLARED
-    if expression in refs and refs[expression].extracted_text is not None:
-        return DisjunctiveLicense(name=str(refs[expression].license_name), acknowledgement=declared)
+    if expression in refs and (text := refs[expression].extracted_text) is not None:
+        name = str(refs[expression].license_name)
+        return DisjunctiveLicense(
+            name=name, text=AttachedText(content=text) if text != name else None, acknowledgement=declared
+        )
     if spdx_id := _canonical_spdx_license_id(expression):
         return DisjunctiveLicense(id=spdx_id, acknowledgement=declared)
     return None

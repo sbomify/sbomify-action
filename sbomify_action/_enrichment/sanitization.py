@@ -31,6 +31,7 @@ MAX_DESCRIPTION_LENGTH = 4096
 MAX_SUPPLIER_LENGTH = 256
 MAX_URL_LENGTH = 2048
 MAX_LICENSE_LENGTH = 512
+MAX_LICENSE_TEXT_LENGTH = 200_000  # A bundle of the licenses of everything vendored can be long
 MAX_EMAIL_LENGTH = 254
 
 # Allowed URL schemes
@@ -241,6 +242,11 @@ def sanitize_supplier(value: Optional[str]) -> Optional[str]:
 def sanitize_license(value: Optional[str]) -> Optional[str]:
     """Sanitize a license string."""
     return sanitize_string(value, MAX_LICENSE_LENGTH, allow_newlines=False, field_name="license")
+
+
+def sanitize_license_text(value: Optional[str]) -> Optional[str]:
+    """Sanitize the full text of a license."""
+    return sanitize_string(value, MAX_LICENSE_TEXT_LENGTH, field_name="license text")
 
 
 def normalize_vcs_url(url: str) -> str:

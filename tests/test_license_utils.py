@@ -107,7 +107,7 @@ class TestNormalizeLicenseListSplitting:
         )
         licenses, texts = normalize_license_list([long_text])
         assert len(licenses) == 1
-        assert licenses[0] == "LicenseRef-Custom"
+        assert licenses[0].startswith("LicenseRef-Custom-")
         assert long_text.strip() in texts.values()
 
     def test_multiple_full_license_texts_unique_keys(self):
@@ -219,8 +219,7 @@ class TestNormalizeLicenseListTexts:
     def test_a_full_text_is_not_split_on_its_commas(self):
         body = "Copyright notice, with commas, and the word and inside it. " + ("x" * 120)
         normalized, texts = normalize_license_list([body])
-        assert normalized == ["LicenseRef-Custom"]
-        assert texts["LicenseRef-Custom"] == body.strip()
+        assert texts == {normalized[0]: body.strip()}
 
     def test_two_distinct_bodies_get_distinct_keys(self):
         first = "First licence body. " + ("a" * 120)
@@ -230,11 +229,17 @@ class TestNormalizeLicenseListTexts:
         assert len(texts) == 2
         assert sorted(texts) == sorted(normalized)
 
-    def test_three_bodies_keep_incrementing_the_suffix(self):
+    def test_a_body_has_the_same_key_wherever_it_is_found(self):
+        """Packages of one document share its references, so another body may not have it."""
         bodies = [f"Body number {n}. " + ("z" * 120) for n in range(3)]
-        normalized, texts = normalize_license_list(bodies)
-        assert len(set(normalized)) == 3
-        assert len(texts) == 3
+        together, _ = normalize_license_list([*bodies, bodies[0]])
+        apart = [normalize_license_list([body])[0][0] for body in bodies]
+        assert together == apart
+        assert len(set(apart)) == 3
+
+    def test_a_long_expression_is_not_a_text(self):
+        expression = " AND ".join(["GPL-2.0-or-later", "LGPL-2.1-or-later", "BSD-3-Clause"] * 4)
+        assert normalize_license_list([expression]) == ([expression], {})
 
 
 class TestGetSpdxLicenseInfo:

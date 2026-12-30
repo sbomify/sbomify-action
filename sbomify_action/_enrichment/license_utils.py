@@ -11,6 +11,7 @@ schema requirements across all versions.
 """
 
 import functools
+import hashlib
 import logging
 import re
 from typing import Any, Optional, Tuple
@@ -237,8 +238,9 @@ def normalize_license(license_str: str) -> Tuple[str, Optional[str]]:
     # Check if it's full license text
     if is_license_text(stripped):
         # DO NOT try to identify - store as LicenseRef with full text
-        # Let humans review the actual license
-        return ("LicenseRef-Custom", stripped)
+        # Let humans review the actual license. The same text gets the same
+        # reference in every package, and another text never does.
+        return (f"LicenseRef-Custom-{hashlib.sha256(stripped.encode()).hexdigest()[:16]}", stripped)
 
     # Strip parenthesized descriptions like "LGPL2.1+ (the library)" or "Expat (MIT/X11)"
     # These are informational annotations, not part of the license identifier
@@ -371,17 +373,9 @@ def normalize_license_list(licenses: list[str]) -> Tuple[list[str], dict[str, st
         spdx_id, text = normalize_license(lic)
         normalized.append(spdx_id)
         if text:
-            # Use a unique key if we have multiple custom licenses
-            key = spdx_id
-            if key in texts:
-                counter = 2
-                while f"{key}-{counter}" in texts:
-                    counter += 1
-                key = f"{key}-{counter}"
-                normalized[-1] = key
-            texts[key] = text
+            texts[spdx_id] = text
 
-    return (normalized, texts)
+    return (list(dict.fromkeys(normalized)), texts)
 
 
 @functools.lru_cache(maxsize=1)
