@@ -24,12 +24,18 @@ if TYPE_CHECKING:
 from packageurl import PackageURL
 from spdx_tools.spdx.document_utils import create_document_without_duplicates
 from spdx_tools.spdx.jsonschema.document_converter import DocumentConverter
-from spdx_tools.spdx.model import Document, Package, RelationshipType  # type: ignore[attr-defined]
+from spdx_tools.spdx.model import (  # type: ignore[attr-defined]
+    Document,
+    ExtractedLicensingInfo,
+    Package,
+    RelationshipType,
+)
 from spdx_tools.spdx.parser.parse_anything import parse_file as spdx_parse_file
 
 from .carry_over import carry_over
 from .console import get_transformation_tracker
 from .logging_config import logger
+from .spdx3 import define_spdx3_license_refs
 
 
 @functools.lru_cache(maxsize=1)
@@ -1211,6 +1217,14 @@ def _is_valid_spdx_license_id(license_id: str) -> bool:
     return _canonical_spdx_license_id(license_id) is not None
 
 
+def _name_instead_of_expression(choice: dict[str, Any]) -> None:
+    """Turn a CycloneDX licence expression into a listed licence of that name."""
+    choice["license"] = {
+        "name": choice.pop("expression"),
+        **{key: choice.pop(key) for key in ("bom-ref", "acknowledgement") if key in choice},
+    }
+
+
 def sanitize_cyclonedx_licenses(data: dict[str, Any]) -> int:
     """
     Sanitize CycloneDX license data by fixing invalid license IDs and expressions.
@@ -1218,7 +1232,8 @@ def sanitize_cyclonedx_licenses(data: dict[str, Any]) -> int:
     This handles four cases:
     1. Compound expressions in license.id (OR/AND): moved to expression field
     2. Invalid license.id values: moved to license.name field
-    3. Invalid expression values: invalid IDs replaced with LicenseRef-* format
+    3. Invalid expression values: invalid IDs replaced with LicenseRef-* format, or the
+       whole of it moved to license.name if there is no SPDX license in it
     4. license.text given as a bare string: wrapped in an attachedText object
 
     Some SBOM generators incorrectly put compound SPDX expressions or
@@ -1236,6 +1251,7 @@ def sanitize_cyclonedx_licenses(data: dict[str, Any]) -> int:
     """
     sanitized_count = 0
     tracker = get_transformation_tracker()
+    defined: LicenseRefs = {}
 
     def _consolidate_mixed_license_types(license_choices: list[Any], component: str | None = None) -> int:
         """Consolidate mixed license/expression entries into a single expression.
@@ -1286,7 +1302,9 @@ def sanitize_cyclonedx_licenses(data: dict[str, Any]) -> int:
         tracker.record_license_sanitized(original, f"expression:{combined}", component=component)
         return 1
 
-    def _sanitize_license_choices(license_choices: list[Any], component: str | None = None) -> int:
+    def _sanitize_license_choices(
+        license_choices: list[Any], owner: dict[str, Any], component: str | None = None
+    ) -> int:
         """Process a list of licenseChoice objects."""
         count = 0
         for choice in license_choices:
@@ -1351,10 +1369,20 @@ def sanitize_cyclonedx_licenses(data: dict[str, Any]) -> int:
             # Handle expression field
             expression = choice.get("expression")
             if expression and isinstance(expression, str):
-                sanitized_expr, was_modified = _sanitize_spdx_license_expression(expression)
-                if was_modified:
+                sanitized_expr = sanitize_license_expression(expression, defined)
+                if sanitized_expr != expression:
+                    if sanitized_expr in defined:
+                        # Nothing in it is an SPDX licence, so it is the name of one
+                        # licence, and a listed licence has room for a name.
+                        _name_instead_of_expression(choice)
+                        sanitized_expr = f"name:{expression}"
+                    else:
+                        choice["expression"] = sanitized_expr
+                        refs = license_refs_in(sanitized_expr, defined)
+                        owner.setdefault("properties", []).extend(
+                            {"name": name, "value": value} for name, value in license_ref_properties(refs).items()
+                        )
                     logger.debug(f"Sanitizing invalid license expression: {expression} -> {sanitized_expr}")
-                    choice["expression"] = sanitized_expr
                     tracker.record_license_sanitized(expression, sanitized_expr, component=component)
                     count += 1
 
@@ -1389,7 +1417,7 @@ def sanitize_cyclonedx_licenses(data: dict[str, Any]) -> int:
             licenses = holder.get("licenses")
             if not isinstance(licenses, list):
                 continue
-            count += _sanitize_license_choices(licenses, component=name)
+            count += _sanitize_license_choices(licenses, entry, component=name)
             count += _consolidate_mixed_license_types(licenses, component=name)
         return count
 
@@ -1420,46 +1448,76 @@ def sanitize_cyclonedx_licenses(data: dict[str, Any]) -> int:
 # "LicenseRef-" prefix (11 chars) + max 65 chars for the identifier
 _MAX_LICENSE_REF_LENGTH = 76
 
-
-def _to_license_ref(key: str) -> str:
-    """Convert an arbitrary string to a valid LicenseRef-* identifier."""
-    sanitized_id = re.sub(r"[^a-zA-Z0-9.\-]", "-", key)
-    sanitized_id = re.sub(r"-+", "-", sanitized_id).strip("-")
-    if sanitized_id:
-        return f"LicenseRef-{sanitized_id}"
-    return "LicenseRef-unknown"
+#: What each LicenseRef of a document stands for.
+LicenseRefs = dict[str, ExtractedLicensingInfo]
 
 
-def _sanitize_spdx_license_expression(expression: str) -> tuple[str, bool]:
+def _to_license_ref(name: str, defined: LicenseRefs) -> str:
+    """The LicenseRef for a licence that has no SPDX id, and what it stands for.
+
+    Args:
+        name: what the document calls the licence. It is all there is to know
+            about it, so it is the text of the reference as well.
+        defined: the references of the document so far. Gets this one, which
+            is never one that already stands for another licence.
     """
-    Sanitize an SPDX license expression by converting invalid IDs to LicenseRef format.
+    readable = re.sub(r"[^a-zA-Z0-9.]+", "-", name.replace("+", "-plus")).strip("-")
+    ref = f"LicenseRef-{readable or 'unknown'}"
+    if len(ref) > _MAX_LICENSE_REF_LENGTH or (ref in defined and defined[ref].extracted_text != name):
+        digest = hashlib.sha256(name.encode()).hexdigest()[:16]
+        ref = f"{ref[: _MAX_LICENSE_REF_LENGTH - 17].rstrip('-.')}-{digest}"
+    defined.setdefault(ref, ExtractedLicensingInfo(license_id=ref, extracted_text=name, license_name=name))
+    return ref
+
+
+def license_refs_in(expression: str, defined: LicenseRefs) -> LicenseRefs:
+    """The references *expression* makes, as far as they are among *defined*."""
+    return {ref: defined[ref] for ref in re.findall(r"LicenseRef-[a-zA-Z0-9.-]+", expression) if ref in defined}
+
+
+def license_ref_properties(refs: LicenseRefs) -> dict[str, str]:
+    """What *refs* stand for, as the names and values of CycloneDX properties.
+
+    SPDX has a table for this. CycloneDX has a place for the text of a licence
+    it lists, and none for one that an expression refers to.
+    """
+    # ponytail: 1.7 has expressionDetails for it. Use that once it is the oldest version written.
+    properties = {}
+    for ref, info in refs.items():
+        properties[f"sbomify:license:{ref}:text"] = info.extracted_text or ""
+        if isinstance(info.license_name, str) and info.license_name != info.extracted_text:
+            properties[f"sbomify:license:{ref}:name"] = info.license_name
+        if info.cross_references:
+            properties[f"sbomify:license:{ref}:url"] = info.cross_references[0]
+    return properties
+
+
+def sanitize_license_expression(expression: str, defined: LicenseRefs) -> str:
+    """*expression* with a LicenseRef for every licence that is not an SPDX one.
 
     Uses the license-expression library to parse the expression tree, identify
     unknown license symbols, and substitute them with LicenseRef-* equivalents
-    using the library's own subs() method (no regex needed).
+    using the library's own subs() method (no regex needed), so the operators
+    between them stay what they are.
 
     Args:
         expression: The license expression to sanitize
-
-    Returns:
-        Tuple of (sanitized expression, was_modified)
+        defined: The references of the document so far. Gets the new ones, and
+            whoever writes the expression writes what they stand for.
     """
     from license_expression import ExpressionError, LicenseWithExceptionSymbol
 
     if not expression or expression in ("NOASSERTION", "NONE"):
-        return expression, False
+        return expression
 
     spdx_licensing = _spdx_licensing_singleton()
 
     try:
         parsed = spdx_licensing.parse(expression, validate=False)
-        unknown_keys = spdx_licensing.unknown_license_keys(parsed)
+        unknown = {str(k) for k in spdx_licensing.unknown_license_keys(parsed) if not str(k).startswith("LicenseRef-")}
+        if not unknown:
+            return expression
 
-        if not unknown_keys:
-            return expression, False
-
-        # Build symbol substitution map: old_symbol -> new_expression
-        unknown_set = {str(k) for k in unknown_keys}
         subs_map = {}
         for sym in parsed.symbols:
             # LicenseWithExceptionSymbol (e.g. "MIT WITH Exception") has no .key;
@@ -1467,45 +1525,26 @@ def _sanitize_spdx_license_expression(expression: str) -> tuple[str, bool]:
             if isinstance(sym, LicenseWithExceptionSymbol):
                 lic_key = sym.license_symbol.key
                 exc_key = sym.exception_symbol.key
-                lic_ref = (
-                    _to_license_ref(lic_key)
-                    if lic_key in unknown_set and not lic_key.startswith("LicenseRef-")
-                    else lic_key
-                )
-                exc_ref = (
-                    _to_license_ref(exc_key)
-                    if exc_key in unknown_set and not exc_key.startswith("LicenseRef-")
-                    else exc_key
-                )
-                if lic_ref != lic_key or exc_ref != exc_key:
-                    logger.debug(
-                        f"Converting invalid SPDX license WITH expression: '{lic_key} WITH {exc_key}' to '{lic_ref} WITH {exc_ref}'"
-                    )
-                    subs_map[sym] = spdx_licensing.parse(f"{lic_ref} WITH {exc_ref}", validate=False)
+                if exc_key in unknown:
+                    # There is no reference for an exception, only for a licence.
+                    replacement = _to_license_ref(f"{lic_key} WITH {exc_key}", defined)
+                elif lic_key in unknown:
+                    replacement = f"{_to_license_ref(lic_key, defined)} WITH {exc_key}"
+                else:
+                    continue
+            elif sym.key in unknown:
+                replacement = _to_license_ref(sym.key, defined)
+            else:
                 continue
+            logger.debug(f"Converting invalid SPDX license '{sym}' to '{replacement}'")
+            subs_map[sym] = spdx_licensing.parse(replacement, validate=False)
 
-            key_str = sym.key
-            if key_str not in unknown_set or key_str.startswith("LicenseRef-"):
-                continue
-            license_ref = _to_license_ref(key_str)
-            logger.debug(f"Converting invalid SPDX license '{key_str}' to '{license_ref}'")
-            subs_map[sym] = spdx_licensing.parse(license_ref, validate=False)
-
-        if not subs_map:
-            return expression, False
-
-        result = parsed.subs(subs_map)
-        return result.render(), True
+        return str(parsed.subs(subs_map).render())
 
     except ExpressionError as e:
         # Expression couldn't be parsed at all - convert entire thing to LicenseRef
         logger.debug(f"Could not parse license expression '{expression}': {e}")
-        sanitized = _to_license_ref(expression)
-        if len(sanitized) <= _MAX_LICENSE_REF_LENGTH:
-            return sanitized, True
-        else:
-            hash_val = hashlib.md5(expression.encode(), usedforsecurity=False).hexdigest()[:16]
-            return f"LicenseRef-{hash_val}", True
+        return _to_license_ref(expression, defined)
 
 
 def sanitize_spdx_licenses(data: dict[str, Any]) -> int:
@@ -1513,7 +1552,8 @@ def sanitize_spdx_licenses(data: dict[str, Any]) -> int:
     Sanitize SPDX license data by converting invalid license IDs to LicenseRef format.
 
     Some SBOM generators (like Trivy) output non-SPDX license strings in license fields.
-    This function converts invalid licenses to LicenseRef-* format which is valid in SPDX.
+    This function converts invalid licenses to LicenseRef-* format which is valid in SPDX,
+    and writes down what every one of those stands for.
 
     Args:
         data: SPDX SBOM data as a dict (modified in place)
@@ -1523,6 +1563,12 @@ def sanitize_spdx_licenses(data: dict[str, Any]) -> int:
     """
     sanitized_count = 0
     tracker = get_transformation_tracker()
+    theirs: LicenseRefs = {
+        info["licenseId"]: ExtractedLicensingInfo(info["licenseId"], info.get("extractedText"))
+        for info in data.get("hasExtractedLicensingInfos", [])
+        if isinstance(info, dict) and "licenseId" in info
+    }
+    defined = dict(theirs)
 
     def _sanitize_license_field(obj: dict[str, Any], field: str, component: str | None = None) -> int:
         """Sanitize a single license field."""
@@ -1530,8 +1576,8 @@ def sanitize_spdx_licenses(data: dict[str, Any]) -> int:
         if not value or not isinstance(value, str):
             return 0
 
-        sanitized, was_modified = _sanitize_spdx_license_expression(value)
-        if was_modified:
+        sanitized = sanitize_license_expression(value, defined)
+        if sanitized != value:
             logger.debug(f"Sanitizing invalid SPDX license: {value} -> {sanitized}")
             obj[field] = sanitized
             tracker.record_license_sanitized(value, sanitized, component=component)
@@ -1548,8 +1594,8 @@ def sanitize_spdx_licenses(data: dict[str, Any]) -> int:
         for i, value in enumerate(values):
             if not isinstance(value, str):
                 continue
-            sanitized, was_modified = _sanitize_spdx_license_expression(value)
-            if was_modified:
+            sanitized = sanitize_license_expression(value, defined)
+            if sanitized != value:
                 logger.debug(f"Sanitizing invalid SPDX license: {value} -> {sanitized}")
                 values[i] = sanitized
                 tracker.record_license_sanitized(value, sanitized, component=component)
@@ -1582,6 +1628,8 @@ def sanitize_spdx_licenses(data: dict[str, Any]) -> int:
             "simplelicensing_licenseExpression",
             component=element.get("spdxId") or element.get("@id"),
         )
+    if isinstance(data.get("@graph"), list):
+        define_spdx3_license_refs(graph, defined)
 
     # Process packages
     for package in data.get("packages", []):
@@ -1601,6 +1649,12 @@ def sanitize_spdx_licenses(data: dict[str, Any]) -> int:
         snippet_name = snippet.get("name") or snippet.get("SPDXID")
         sanitized_count += _sanitize_license_field(snippet, "licenseConcluded", component=snippet_name)
         sanitized_count += _sanitize_license_list(snippet, "licenseInfoInSnippets", component=snippet_name)
+
+    if "@graph" not in data and (ours := [info for ref, info in defined.items() if ref not in theirs]):
+        data.setdefault("hasExtractedLicensingInfos", []).extend(
+            {"licenseId": info.license_id, "extractedText": info.extracted_text, "name": info.license_name}
+            for info in ours
+        )
 
     if sanitized_count > 0:
         logger.info(f"Sanitized {sanitized_count} invalid SPDX license(s) to LicenseRef format")

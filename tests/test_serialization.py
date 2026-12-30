@@ -2643,7 +2643,11 @@ class TestSanitizeSpdx3Licenses:
 
     @staticmethod
     def _expressions(document: dict) -> list[str]:
-        return [e["simplelicensing_licenseExpression"] for e in document["@graph"]]
+        return [
+            e["simplelicensing_licenseExpression"]
+            for e in document["@graph"]
+            if e["type"] == "simplelicensing_LicenseExpression"
+        ]
 
     @pytest.mark.parametrize("invalid", ["GPLv2+", "ASL 2.0", "Public Domain", "BSD-like"])
     def test_an_invalid_expression_is_repaired(self, invalid):

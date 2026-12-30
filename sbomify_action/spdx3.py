@@ -22,6 +22,7 @@ from typing import Any
 
 from semantic_version import Version
 from spdx_tools.spdx.casing_tools import snake_case_to_camel_case as _s2c
+from spdx_tools.spdx.model import ExtractedLicensingInfo  # type: ignore[attr-defined]
 from spdx_tools.spdx3.model import (
     CreationInfo,
     ExternalIdentifier,
@@ -1195,6 +1196,49 @@ def _licenses_as_relationships(element_list: list[dict[str, Any]]) -> None:
     # assert a completeness nobody wrote.
     if document and isinstance(document.get("element"), list):
         document["element"].extend(e["spdxId"] for e in added)
+
+
+def define_spdx3_license_refs(element_list: list[Any], defined: dict[str, ExtractedLicensingInfo]) -> None:
+    """Give every LicenseRef in *defined* that an expression uses an element with its text.
+
+    3.0.1 has no table of them. The expression maps each reference it makes to
+    a SimpleLicensingText.
+    """
+    if not defined:
+        return
+    document = next((e for e in element_list if isinstance(e, dict) and e.get("type") == "SpdxDocument"), None)
+    ids = {e.get("spdxId") for e in element_list if isinstance(e, dict)}
+    for elem in list(element_list):
+        if not isinstance(elem, dict) or (elem.get("type") or elem.get("@type")) != "simplelicensing_LicenseExpression":
+            continue
+        mapped = {entry.get("key") for entry in elem.get("simplelicensing_customIdToUri", [])}
+        for ref in re.findall(r"LicenseRef-[a-zA-Z0-9.-]+", elem.get("simplelicensing_licenseExpression", "")):
+            if ref not in defined or ref in mapped:
+                continue
+            mapped.add(ref)
+            info = defined[ref]
+            text_id = _minted_license_id("text", ref, "", info.extracted_text or "")
+            elem.setdefault("simplelicensing_customIdToUri", []).append(
+                {"type": "DictionaryEntry", "key": ref, "value": text_id}
+            )
+            if text_id in ids:
+                continue
+            ids.add(text_id)
+            text = {
+                "type": "simplelicensing_SimpleLicensingText",
+                "spdxId": text_id,
+                "name": info.license_name or ref,
+                "simplelicensing_licenseText": info.extracted_text,
+            }
+            if elem.get("creationInfo"):
+                text["creationInfo"] = copy.deepcopy(elem["creationInfo"])
+            if info.cross_references:
+                text["externalRef"] = [
+                    {"type": "ExternalRef", "externalRefType": "license", "locator": info.cross_references}
+                ]
+            element_list.append(text)
+            if document and isinstance(document.get("element"), list):
+                document["element"].append(text_id)
 
 
 def _creation_infos_in(node: Any) -> list[dict[str, Any]]:
