@@ -1710,27 +1710,6 @@ def _enrich_cyclonedx_sbom(data: Dict[str, Any], input_path: Path, output_path: 
     if spec_version is None:
         raise SBOMValidationError("CycloneDX SBOM is missing required 'specVersion' field")
 
-    # Handle tools format conversion for 1.5+
-    if "metadata" in data and "tools" in data["metadata"]:
-        tools_data = data["metadata"]["tools"]
-        if isinstance(tools_data, list):
-            spec_parts = spec_version.split(".")
-            major = int(spec_parts[0]) if len(spec_parts) > 0 else 1
-            minor = int(spec_parts[1]) if len(spec_parts) > 1 else 0
-            is_v15_or_later = (major > 1) or (major == 1 and minor >= 5)
-
-            if is_v15_or_later:
-                logger.debug("Converting tools from legacy array to components format")
-                components = []
-                for tool_data in tools_data:
-                    component_data = tool_data.copy()
-                    if "vendor" in component_data:
-                        component_data["group"] = component_data.pop("vendor")
-                    if "type" not in component_data:
-                        component_data["type"] = "application"
-                    components.append(component_data)
-                data["metadata"]["tools"] = {"components": components, "services": []}
-
     # Parse BOM, repairing the licence shapes the deserializer refuses
     # (Trivy puts non-SPDX ids in license.id, cdxgen puts a bare string in
     # license.text).

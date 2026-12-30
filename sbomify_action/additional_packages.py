@@ -36,6 +36,8 @@ from spdx_tools.spdx.writer.write_anything import write_file as spdx_write_file
 
 from .logging_config import logger
 from .serialization import (
+    bom_refs,
+    give_bom_ref,
     load_cyclonedx_bom,
     restore_spdx_document_describes,
     sanitize_spdx_json_file,
@@ -270,6 +272,7 @@ def inject_packages_into_cyclonedx(bom: Bom, purls: List[str]) -> int:
         Number of packages successfully injected
     """
     injected = 0
+    taken_refs = bom_refs(bom)
 
     for purl_str in purls:
         purl = parse_purl(purl_str)
@@ -295,6 +298,7 @@ def inject_packages_into_cyclonedx(bom: Bom, purls: List[str]) -> int:
         component.properties.add(Property(name=SBOMIFY_SOURCE_PROPERTY, value=SBOMIFY_SOURCE_VALUE))
 
         # Add to BOM
+        give_bom_ref(component, taken_refs)
         bom.components.add(component)
         injected += 1
         logger.debug(f"Injected component: {purl.name}@{purl.version or 'unknown'}")

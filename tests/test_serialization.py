@@ -645,8 +645,12 @@ class TestLinkRootDependencies:
 
         assert linked == 0
 
-    def test_root_without_bomref_does_nothing(self):
-        """Test that root component without bom-ref is not modified."""
+    def test_root_without_bomref_gets_one_to_be_linked_by(self):
+        """The graph names components by bom-ref, so linking the root gives it one.
+
+        Linking used to skip it and leave it to the serializer, which writes a
+        random one, so that the next step linked it by that.
+        """
         bom = Bom()
 
         # Add root component without bom-ref
@@ -668,7 +672,8 @@ class TestLinkRootDependencies:
 
         linked = link_root_dependencies(bom)
 
-        assert linked == 0
+        assert linked == 1
+        assert root.bom_ref.value == "my-app@1.0.0"
 
     def test_creates_root_dep_entry_if_missing(self):
         """Test that root dependency entry is created if it doesn't exist."""

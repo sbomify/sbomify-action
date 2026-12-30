@@ -7,13 +7,16 @@ formats, supporting multiple versions and making it easy to add new versions in 
 
 import functools
 import hashlib
+import itertools
 import json
 import re
 import warnings
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from typing import TYPE_CHECKING, Any, Optional
 
+from cyclonedx.exception import CycloneDxException
 from cyclonedx.model.bom import Bom
+from cyclonedx.schema.schema import SCHEMA_VERSIONS
 from license_expression import ExpressionError, Licensing, get_spdx_licensing
 
 if TYPE_CHECKING:
@@ -21,6 +24,7 @@ if TYPE_CHECKING:
 from packageurl import PackageURL
 from spdx_tools.spdx.model import Document, Package, RelationshipType  # type: ignore[attr-defined]
 
+from .carry_over import carry_over
 from .console import get_transformation_tracker
 from .logging_config import logger
 
@@ -644,6 +648,38 @@ def sanitize_dependency_graph(bom: Bom) -> int:
     return stubs_added
 
 
+def bom_refs(bom: Bom) -> set[str]:
+    """Every bom-ref a dependency graph can name: components and services, nested ones too."""
+
+    def refs(items: Iterable[Any], nested: str) -> Iterator[str]:
+        for item in items:
+            if item.bom_ref.value:
+                yield item.bom_ref.value
+            yield from refs(getattr(item, nested), nested)
+
+    tools = bom.metadata.tools
+    root = [bom.metadata.component] if bom.metadata.component else []
+    return {
+        *refs([*root, *bom.components, *tools.components], "components"),
+        *refs([*bom.services, *tools.services], "services"),
+    }
+
+
+def give_bom_ref(component: "Component", taken: set[str]) -> str:
+    """The component's bom-ref, after naming it if it had none.
+
+    Named after what it is, so that two runs over one input name it alike. The
+    library's own answer is a random number.
+    """
+    if not component.bom_ref.value:
+        name = str(component.purl or "@".join(filter(None, (component.name, component.version))))
+        candidates = itertools.chain([name], (f"{name}#{n}" for n in itertools.count(2)))
+        component.bom_ref.value = next(ref for ref in candidates if ref not in taken)
+    ref = str(component.bom_ref.value)
+    taken.add(ref)
+    return ref
+
+
 def link_root_dependencies(bom: Bom) -> int:
     """
     Link top-level components as dependencies of the root component.
@@ -669,26 +705,10 @@ def link_root_dependencies(bom: Bom) -> int:
         return 0
 
     root_component = bom.metadata.component
-    if not root_component.bom_ref or not root_component.bom_ref.value:
-        logger.debug("Root component has no bom-ref, skipping dependency linking")
-        return 0
-
-    root_ref_value = root_component.bom_ref.value
-
-    # Find or create the root's dependency entry
-    root_dep: Dependency | None = None
-    for dep in bom.dependencies:
-        if dep.ref and dep.ref.value == root_ref_value:
-            root_dep = dep
-            break
-
-    # If root dependency entry doesn't exist, create it
-    if root_dep is None:
-        root_dep = Dependency(ref=BomRef(root_ref_value))
-        bom.dependencies.add(root_dep)
+    root_dep = next((dep for dep in bom.dependencies if dep.ref == root_component.bom_ref), None)
 
     # Check if root already has dependencies defined
-    if root_dep.dependencies and len(root_dep.dependencies) > 0:
+    if root_dep is not None and root_dep.dependencies:
         logger.debug(
             f"Root component '{root_component.name}' already has {len(root_dep.dependencies)} dependencies, skipping"
         )
@@ -702,18 +722,20 @@ def link_root_dependencies(bom: Bom) -> int:
             if nested_dep.ref and nested_dep.ref.value:
                 nested_refs.add(nested_dep.ref.value)
 
-    # Collect all component bom-refs
-    all_component_refs: set[str] = set()
-    for comp in bom.components:
-        if comp.bom_ref and comp.bom_ref.value:
-            all_component_refs.add(comp.bom_ref.value)
+    # Collect all component bom-refs. The graph can only name what has one.
+    taken = bom_refs(bom)
+    all_component_refs = {give_bom_ref(comp, taken) for comp in list(bom.components)}
 
     # Top-level = all component refs - nested refs - root ref
-    top_level_refs = all_component_refs - nested_refs - {root_ref_value}
+    top_level_refs = all_component_refs - nested_refs - {root_component.bom_ref.value}
 
     if not top_level_refs:
         logger.debug("No top-level components to link to root")
         return 0
+
+    if root_dep is None:
+        root_dep = Dependency(ref=BomRef(give_bom_ref(root_component, taken)))
+        bom.dependencies.add(root_dep)
 
     # Link top-level components as direct dependencies of root
     for ref_value in top_level_refs:
@@ -746,14 +768,65 @@ def load_cyclonedx_bom(data: dict[str, Any]) -> Bom:
     were still dying on it. Pairing the repair with the parse here is what
     keeps a seventh call site from becoming the next one.
 
-    ``data`` is repaired in place, as ``sanitize_cyclonedx_licenses`` does.
+    The document stays with the BOM, for :func:`serialize_cyclonedx_bom` to write
+    back what the model has no place for.
+
+    ``data`` is repaired in place, as ``sanitize_cyclonedx_licenses`` does, and
+    must not be changed afterwards.
     """
+    arrived = json.loads(json.dumps(data))
     sanitize_cyclonedx_licenses(data)
     # from_json comes from py_serializable's protocol and is untyped, so it
     # returns Any. Naming the type here rather than widening the ignore is
     # what lets callers be type-checked at all.
     bom: Bom = Bom.from_json(data)  # type: ignore[attr-defined]
+    try:
+        # The repair is an edit too, one that a signature does not survive.
+        original = carry_over(arrived, arrived, data)
+        bom._carried = (original, _as_modelled(bom, data["specVersion"]))  # type: ignore[attr-defined]
+    except (KeyError, ValueError, CycloneDxException) as e:
+        # A version or a component type this cannot be written as. Serializing
+        # reports it; reading does not depend on it.
+        logger.debug(f"CycloneDX document cannot be written back as it is: {e}")
     return bom
+
+
+def _as_modelled(bom: Bom, spec_version: str) -> dict[str, Any]:
+    """What the model holds of a BOM, as JSON.
+
+    Not through the library's outputter, which edits the BOM first: it adds an
+    empty dependency entry for every component that has none, and CycloneDX reads
+    an empty entry as the statement that the component depends on nothing. The
+    search it does for each of them is also most of what writing a large SBOM
+    used to cost.
+    """
+    outputter = _get_cyclonedx_outputter(spec_version)(bom)
+    modelled: dict[str, Any] = json.loads(
+        bom.as_json(view_=SCHEMA_VERSIONS[outputter.schema_version_enum])  # type: ignore[attr-defined]
+    )
+    return modelled
+
+
+def _carry_over_cyclonedx(bom: Bom, spec_version: str) -> str | None:
+    """A loaded BOM as the document it came from plus the edits made since.
+
+    None if the BOM was not loaded from a document, or not of this version.
+    """
+    carried: tuple[dict[str, Any], dict[str, Any]] | None = getattr(bom, "_carried", None)
+    if carried is None or carried[0]["specVersion"] != spec_version:
+        return None
+    original, before = carried
+    after = _as_modelled(bom, spec_version)
+    document = carry_over(original, before, after)
+    if document is not original:
+        # The document changed, so this is a new one. What identifies it is
+        # required by some versions and by NTIA, and an author who left it out
+        # has not said anything that contradicts it.
+        for name in ("serialNumber", "version"):
+            document.setdefault(name, after[name])
+        if "timestamp" not in document.get("metadata", {}):
+            document["metadata"] = {"timestamp": after["metadata"]["timestamp"], **document.get("metadata", {})}
+    return json.dumps(document)
 
 
 def serialize_cyclonedx_bom(bom: Bom, spec_version: Optional[str] = None) -> str:
@@ -798,6 +871,12 @@ def serialize_cyclonedx_bom(bom: Bom, spec_version: Optional[str] = None) -> str
 
     logger.debug(f"Serializing CycloneDX BOM using version {spec_version}")
 
+    if (carried := _carry_over_cyclonedx(bom, spec_version)) is not None:
+        root = bom.metadata.component
+        if root and bom.components and not any(d.ref == root.bom_ref and d.dependencies for d in bom.dependencies):
+            _warn_incomplete_dependency_graph(root.name)
+        return _fix_purl_encoding_bugs_in_json(carried)
+
     # Capture CycloneDX library warnings and re-emit with cleaner formatting
     # The library emits UserWarnings for incomplete dependency graphs which can be confusing
     with warnings.catch_warnings(record=True) as caught_warnings:
@@ -810,11 +889,7 @@ def serialize_cyclonedx_bom(bom: Bom, spec_version: Optional[str] = None) -> str
         warning_msg = str(w.message)
         if "has no defined dependencies" in warning_msg:
             # Re-emit the CycloneDX dependency graph warning with cleaner message
-            root_name = bom.metadata.component.name if bom.metadata.component else "unknown"
-            logger.warning(
-                f"SBOM dependency graph is incomplete: root component '{root_name}' has no dependencies defined. "
-                f"This is common when the SBOM generator doesn't track dependency relationships."
-            )
+            _warn_incomplete_dependency_graph(bom.metadata.component.name if bom.metadata.component else "unknown")
         else:
             # Re-emit other warnings as-is using our logger
             logger.warning(f"CycloneDX serialization warning: {warning_msg}")
@@ -824,6 +899,13 @@ def serialize_cyclonedx_bom(bom: Bom, spec_version: Optional[str] = None) -> str
     result = _fix_purl_encoding_bugs_in_json(result)
 
     return result
+
+
+def _warn_incomplete_dependency_graph(root_name: str) -> None:
+    logger.warning(
+        f"SBOM dependency graph is incomplete: root component '{root_name}' has no dependencies defined. "
+        f"This is common when the SBOM generator doesn't track dependency relationships."
+    )
 
 
 def _fix_purl_encoding_bugs_in_json(json_str: str) -> str:
@@ -876,8 +958,8 @@ def _add_compositions_if_missing(json_str: str) -> str:
     if not isinstance(data, dict):
         return json_str
 
-    if data.get("compositions"):
-        return json_str  # already has compositions
+    if data.get("compositions") or "signature" in data:
+        return json_str  # already has compositions, or is signed the way it is
 
     # Only add for CycloneDX 1.5+ (compositions introduced in 1.3,
     # but widely supported from 1.5+)
