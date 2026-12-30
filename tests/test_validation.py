@@ -1,9 +1,13 @@
 """Tests for SBOM validation module."""
 
 import json
+import random
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+import jsonschema
 
 from sbomify_action.spdx3 import extract_spdx3_version
 from sbomify_action.validation import (
@@ -670,6 +674,85 @@ class TestTheUnversionedContextAlias(unittest.TestCase):
         result = validate_sbom_data(document, "spdx", extract_spdx3_version(document))
 
         self.assertNotIn("is not supported", result.error_message or "")
+
+
+class TestUniqueItems(unittest.TestCase):
+    """Duplicates are found by hashing, and reported exactly as jsonschema reports them."""
+
+    SCHEMA = {"uniqueItems": True}
+
+    def _message(self, items: list) -> str | None:
+        with patch("sbomify_action.validation.get_schema_for_format", return_value=self.SCHEMA):
+            return validate_sbom_data(items, "cyclonedx", "1.6").error_message
+
+    def _stock_message(self, items: list) -> str | None:
+        return next((e.message for e in jsonschema.Draft7Validator(self.SCHEMA).iter_errors(items)), None)
+
+    def test_the_verdict_is_the_one_jsonschema_gives(self):
+        deep: list = []
+        for _ in range(5000):
+            deep = [deep]
+        cases = [
+            ("equal numbers", [1, 1.0], False),
+            ("true is not one", [1, True], True),
+            ("false is not zero", [0, False], True),
+            ("a number is not its text", [1, "1"], True),
+            ("null twice", [None, None], False),
+            ("equal numbers in objects", [{"a": 1}, {"a": 1.0}], False),
+            ("true is not one in objects", [{"a": 1}, {"a": True}], True),
+            ("true is not one in nested arrays", [{"a": [[1]]}, {"a": [[True]]}], True),
+            ("a duplicate behind a lookalike", [{"a": 1}, {"a": True}, {"a": 1.0}], False),
+            ("key order", [{"a": 1, "b": {"c": 2, "d": 3}}, {"b": {"d": 3, "c": 2}, "a": 1}], False),
+            ("array order", [{"a": [1, 2]}, {"a": [2, 1]}], True),
+            ("an object is not its pairs", [{"a": 1}, [["a", 1]]], True),
+            ("empty object and empty array", [{}, []], True),
+            ("a missing key is not null", [{"a": None}, {}], True),
+            ("too deep to copy", [deep, {}], True),
+        ]
+        for name, items, unique in cases:
+            with self.subTest(name):
+                self.assertEqual(self._message(items) is None, unique)
+                self.assertEqual(self._message(items), self._stock_message(items))
+
+    def test_random_arrays_match_jsonschema(self):
+        rng = random.Random(0)
+
+        def value(depth: int):
+            kind = rng.randrange(5) if depth else 0
+            if kind == 1:
+                return [value(depth - 1) for _ in range(rng.randrange(3))]
+            if kind >= 2:
+                return {key: value(depth - 1) for key in rng.sample("abc", rng.randrange(3))}
+            return rng.choice([0, 0.0, 1, 1.0, True, False, None, "", "1", "a"])
+
+        verdicts = set()
+        for _ in range(3000):
+            items = [value(3) for _ in range(rng.randrange(2, 6))]
+            expected = self._stock_message(items)
+            verdicts.add(expected is None)
+            self.assertEqual(self._message(items), expected)
+        self.assertEqual(verdicts, {True, False})
+
+    def test_components_are_not_compared_pair_by_pair(self):
+        compared = 0
+
+        class Name(str):
+            __hash__ = str.__hash__
+
+            def __eq__(self, other):
+                nonlocal compared
+                compared += 1
+                return str.__eq__(self, other)
+
+        document = {
+            "bomFormat": "CycloneDX",
+            "specVersion": "1.6",
+            "version": 1,
+            "components": [{"type": "library", "name": Name(f"package-{i}")} for i in range(100)],
+        }
+
+        self.assertIs(validate_sbom_data(document, "cyclonedx", "1.6").valid, True)
+        self.assertLess(compared, 100, "one comparison per pair would be 4950")
 
 
 if __name__ == "__main__":

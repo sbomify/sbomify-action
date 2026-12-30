@@ -18,6 +18,7 @@ Usage:
 """
 
 import json
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -220,6 +221,37 @@ def get_schema_for_format(sbom_format: SBOMFormat, spec_version: str) -> dict[st
     return _load_schema(schema_path)
 
 
+def _hashable(value: Any) -> Any:
+    """A hashable copy of a JSON value. Values jsonschema calls equal have equal copies."""
+    if isinstance(value, dict):
+        return frozenset((key, _hashable(item)) for key, item in value.items())
+    if isinstance(value, list):
+        return tuple(_hashable(item) for item in value)
+    return value
+
+
+def _unique_items(validator: Any, unique: Any, instance: Any, schema: Any) -> Iterator[jsonschema.ValidationError]:
+    """The "uniqueItems" keyword, without comparing every pair of items.
+
+    jsonschema compares every pair when it cannot sort the items, and it can
+    never sort objects, so the time grew with the square of the component count.
+
+    Distinct copies prove the items unique. Everything else goes to jsonschema,
+    which keeps its verdict and its message: Python calls 1 and True equal, for
+    instance, and jsonschema does not.
+    """
+    if unique and isinstance(instance, list):
+        try:
+            if len({_hashable(item) for item in instance}) == len(instance):
+                return
+        except (TypeError, RecursionError):
+            pass  # not hashable, or nested too deep to copy
+    yield from jsonschema.Draft7Validator.VALIDATORS["uniqueItems"](validator, unique, instance, schema)
+
+
+_Draft7Validator = jsonschema.validators.extend(jsonschema.Draft7Validator, {"uniqueItems": _unique_items})
+
+
 def validate_sbom_data(
     sbom_data: dict[str, Any],
     sbom_format: SBOMFormat,
@@ -268,7 +300,7 @@ def validate_sbom_data(
         if sbom_format == "spdx" and spec_version and spec_version.startswith("3"):
             validator = jsonschema.Draft202012Validator(schema, registry=registry)
         else:
-            validator = jsonschema.Draft7Validator(schema, registry=registry)
+            validator = _Draft7Validator(schema, registry=registry)
 
         # Validate and collect errors
         errors = list(validator.iter_errors(sbom_data))
