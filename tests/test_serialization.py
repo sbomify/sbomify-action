@@ -11,6 +11,7 @@ from cyclonedx.model import BomRef
 from cyclonedx.model.bom import Bom
 from cyclonedx.model.component import Component, ComponentType
 from cyclonedx.model.dependency import Dependency
+from license_expression import get_spdx_licensing
 
 from sbomify_action.serialization import (
     _UNKNOWN_VERSION,
@@ -18,6 +19,7 @@ from sbomify_action.serialization import (
     _extract_component_info_from_purl,
     _fix_purl_encoding_bugs_in_json,
     _is_invalid_purl,
+    _spdx_licensing_singleton,
     link_root_dependencies,
     normalize_purl,
     restore_spdx_document_describes,
@@ -1815,6 +1817,22 @@ class TestSanitizeSpdxLicenses:
         count = sanitize_spdx_licenses(data)
         assert count == 0
         assert data["packages"][0]["licenseConcluded"] == "GPL-2.0-only WITH Classpath-exception-2.0"
+
+    def test_the_license_list_is_loaded_once(self, monkeypatch):
+        """Loading it takes milliseconds, and a document has a license field or two per package."""
+        loads = []
+
+        def load():
+            loads.append(1)
+            return get_spdx_licensing()
+
+        monkeypatch.setattr("license_expression.get_spdx_licensing", load)
+        monkeypatch.setattr("sbomify_action.serialization.get_spdx_licensing", load)
+        _spdx_licensing_singleton.cache_clear()
+        data = {"packages": [{"licenseConcluded": value} for value in ("MIT", "FakeLicense", "FakeLicense")]}
+
+        assert sanitize_spdx_licenses(data) == 2, "an unknown license must stay unknown the second time"
+        assert len(loads) == 1
 
 
 class TestRestoreSpdxDocumentDescribes:
