@@ -269,8 +269,7 @@ class SbomifyApiClient:
             page_params["page_size"] = page_size
 
             response = self._request("GET", path, params=page_params)
-            if not response.ok:
-                raise APIError(self._build_error(f"Failed to {error_context}.", response))
+            self._raise_unless_ok(response, error_context)
 
             try:
                 data = response.json()
@@ -566,7 +565,11 @@ class SbomifyApiClient:
 
     def download_sbom(self, sbom_id: str) -> dict[str, Any]:
         """The SBOM document as it was uploaded."""
-        return self._get_dict(f"/api/v1/sboms/{sbom_id}/download", f"download SBOM {sbom_id}")
+        path = f"/api/v1/sboms/{sbom_id}/download"
+        response = self._request("GET", path)
+        if response.status_code == 403:
+            response = self._get_as_anyone(path)
+        return self._dict_or_raise(response, f"download SBOM {sbom_id}")
 
     def list_component_documents(self, component_id: str) -> list[dict[str, Any]]:
         """List a component's documents, newest first, as ``{"document": {id, name, version, ...}, ...}``."""
@@ -576,12 +579,31 @@ class SbomifyApiClient:
 
     def get_document(self, document_id: str) -> dict[str, Any]:
         """A document's metadata, with the ``sha256_hash`` of its file."""
-        return self._get_dict(f"/api/v1/documents/{document_id}", f"fetch document {document_id}")
+        return self._dict_or_raise(
+            self._request("GET", f"/api/v1/documents/{document_id}"), f"fetch document {document_id}"
+        )
 
-    def _get_dict(self, path: str, error_context: str) -> dict[str, Any]:
-        response = self._request("GET", path)
+    def download_public_document(self, document_id: str) -> bytes:
+        """The file of a document that everybody may read."""
+        response = self._get_as_anyone(f"/api/v1/documents/{document_id}/download")
+        self._raise_unless_ok(response, f"download document {document_id}")
+        return response.content
+
+    def _get_as_anyone(self, path: str) -> requests.Response:
+        """GET without the token.
+
+        The token's scopes are checked before the visibility of the component,
+        so one made only for publishing may not read what everybody may.
+        """
+        return SbomifyApiClient(self.base_url, None, timeout=self.timeout)._request("GET", path)
+
+    def _raise_unless_ok(self, response: requests.Response, error_context: str) -> None:
         if not response.ok:
-            raise APIError(self._build_error(f"Failed to {error_context}.", response))
+            error = ForbiddenError if response.status_code == 403 else APIError
+            raise error(self._build_error(f"Failed to {error_context}.", response))
+
+    def _dict_or_raise(self, response: requests.Response, error_context: str) -> dict[str, Any]:
+        self._raise_unless_ok(response, error_context)
         data = self._safe_json_dict(response)
         if data is None:
             raise APIError(f"Failed to {error_context}: the answer is not a JSON object")

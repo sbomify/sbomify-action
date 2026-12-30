@@ -20,7 +20,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-from sbomify_action.exceptions import APIError
+from sbomify_action.exceptions import APIError, ForbiddenError
 from sbomify_action.logging_config import logger
 from sbomify_action.sbomify_api import SbomifyApiClient
 from sbomify_action.serialization import get_spdx_json_root_package
@@ -43,7 +43,7 @@ def find_published_sbom(
                 return sbom_id
             differences.append(sorted(k for k in content | published if content.get(k) != published.get(k)))
     except APIError as e:
-        logger.warning(f"Could not look up the SBOM that is already published: {e}")
+        _warn_not_compared("SBOM", e)
         return None
     if differences:
         fields: list[str] = min(differences, key=len)
@@ -67,13 +67,30 @@ def find_published_document(
             document = item.get("document") or {}
             if (document.get("name"), document.get("version")) != (name, version):
                 continue
-            if client.get_document(document["id"]).get("sha256_hash") == digest:
+            if _published_sha256(client, document["id"]) == digest:
                 return str(document["id"])
     except APIError as e:
-        logger.warning(f"Could not look up the document that is already published: {e}")
+        _warn_not_compared("document", e)
         return None
     logger.warning(f"The document published as '{name}' {version} is not the file from this run.")
     return None
+
+
+def _published_sha256(client: SbomifyApiClient, document_id: str) -> str | None:
+    try:
+        return client.get_document(document_id).get("sha256_hash")
+    except ForbiddenError:
+        return hashlib.sha256(client.download_public_document(document_id)).hexdigest()
+
+
+def _warn_not_compared(what: str, error: APIError) -> None:
+    message = f"Could not compare this {what} with the one that is already published: {error}."
+    if isinstance(error, ForbiddenError):
+        message += (
+            f" This token may publish but not read what is published, so the run cannot go on with that {what}."
+            " Use a token with full access, or do what is left in sbomify."
+        )
+    logger.warning(message)
 
 
 def _version(document: dict[str, Any], sbom_file: str) -> str:

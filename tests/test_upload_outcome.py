@@ -41,10 +41,14 @@ def answer(status: int, body: object = None, **headers: str) -> Answer:
 
 
 LOGIN_PAGE = answer(200, b"<html>Please sign in</html>")
+WITHOUT_TOKEN = " without a token"
 
 
 class Server:
-    """Answers from ``routes``, keyed by "METHOD /path", and records the calls."""
+    """Answers from ``routes``, keyed by "METHOD /path", and records the calls.
+
+    A key that ends in ``WITHOUT_TOKEN`` answers a request that carries none.
+    """
 
     def __init__(self) -> None:
         self.routes: dict[str, Answer | Callable[[], Answer]] = {}
@@ -56,6 +60,8 @@ class Server:
             def handle_any(self) -> None:
                 sent = self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 call = f"{self.command} {urlsplit(self.path).path}"
+                if "Authorization" not in self.headers and call + WITHOUT_TOKEN in outer.routes:
+                    call += WITHOUT_TOKEN
                 outer.calls.append(call)
                 if self.headers.get("Content-Type") == "application/json":
                     outer.bodies[call] = json.loads(sent)
@@ -268,6 +274,25 @@ def test_a_corrected_sbom_is_not_taken_for_the_one_it_corrects(server, caplog, e
     assert f"is not the one from this run, which was not uploaded. They differ in: {field}." in caplog.text
 
 
+def test_running_again_with_a_token_that_may_only_publish(server, earlier):
+    """Its scopes are checked before the visibility, so it may read less than nobody at all."""
+    download = "GET /api/v1/sboms/sbom-1/download"
+    server.routes = published_sboms(earlier) | release_routes()
+    server.routes |= {download: FORBIDDEN, download + WITHOUT_TOKEN: server.routes[download]}
+
+    assert run(server, product_releases=RELEASE, enrich=False) == 0
+    assert server.bodies[TAG] == {"sbom_id": "sbom-1"}
+
+
+@pytest.mark.parametrize("refused", ["GET /api/v1/components/comp-1/sboms", "GET /api/v1/sboms/sbom-1/download"])
+def test_a_token_that_may_not_read_a_private_component_is_named_as_the_cause(server, caplog, earlier, refused):
+    server.routes = published_sboms(earlier) | release_routes() | {refused: FORBIDDEN}
+
+    assert run(server, product_releases=RELEASE, enrich=False) == 1
+    assert TAG not in server.calls
+    assert "This token may publish but not read what is published" in caplog.text
+
+
 def test_running_again_completes_the_other_destination(server, dtrack, earlier):
     server.routes = published_sboms(earlier) | {DTRACK_UPLOAD: answer(200, {"token": "t"})}
 
@@ -282,10 +307,11 @@ def test_a_repeated_version_with_nothing_left_to_do_still_fails(server, earlier)
     assert run(server, enrich=False) == 1
 
 
+@pytest.mark.parametrize("may_read", [True, False], ids=["token-may-read", "token-may-only-publish"])
 @pytest.mark.parametrize(
     ("stored", "exit_code"), [(b"%PDF-1.7 the report", 0), (b"%PDF-1.7 an older report", 1)], ids=["same", "other"]
 )
-def test_running_again_tags_the_document_that_is_already_published(server, stored, exit_code):
+def test_running_again_tags_the_document_that_is_already_published(server, stored, exit_code, may_read):
     server.routes = release_routes() | {
         DOCUMENT_UPLOAD: DUPLICATE,
         "GET /api/v1/components/comp-1/documents": answer(
@@ -297,7 +323,10 @@ def test_running_again_tags_the_document_that_is_already_published(server, store
                 ]
             },
         ),
-        "GET /api/v1/documents/doc-1": answer(200, {"id": "doc-1", "sha256_hash": sha256(stored).hexdigest()}),
+        "GET /api/v1/documents/doc-1": answer(200, {"id": "doc-1", "sha256_hash": sha256(stored).hexdigest()})
+        if may_read
+        else FORBIDDEN,
+        "GET /api/v1/documents/doc-1/download" + WITHOUT_TOKEN: answer(200, stored),
     }
 
     assert run(server, document_file="report.pdf", product_releases=RELEASE) == exit_code
