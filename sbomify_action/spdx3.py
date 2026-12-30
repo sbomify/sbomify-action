@@ -1240,7 +1240,7 @@ def define_spdx3_license_refs(
                 "type": "simplelicensing_SimpleLicensingText",
                 "spdxId": text_id,
                 "name": info.license_name or ref,
-                "simplelicensing_licenseText": info.extracted_text,
+                "simplelicensing_licenseText": info.extracted_text or "License text not provided",
             }
             if elem.get("creationInfo"):
                 text["creationInfo"] = copy.deepcopy(elem["creationInfo"])

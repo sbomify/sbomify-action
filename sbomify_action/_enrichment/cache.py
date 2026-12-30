@@ -46,6 +46,12 @@ DEFAULT_HIT_TTL_SECONDS = 30 * 24 * 3600  # 30 days
 # run rather than being remembered as absent for a month.
 DEFAULT_MISS_TTL_SECONDS = 24 * 3600  # 1 day
 
+# Raise the number when the same answer from an upstream is normalized
+# differently, or answers normalized the old way live on for a month. An older
+# build that shares the directory keeps to its own file.
+#   2: licenses keep the operator between them, and full texts their own id.
+_FILE_NAME = "metadata-2.sqlite"
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS entries (
     source     TEXT NOT NULL,
@@ -101,14 +107,14 @@ def _connect() -> Optional[sqlite3.Connection]:
         directory.mkdir(parents=True, exist_ok=True)
         # check_same_thread=False: the registry may be driven from a worker
         # thread; access is serialised by _lock regardless.
-        conn = sqlite3.connect(str(directory / "metadata.sqlite"), timeout=5.0, check_same_thread=False)
+        conn = sqlite3.connect(str(directory / _FILE_NAME), timeout=5.0, check_same_thread=False)
         # WAL lets concurrent runs share one cache file without blocking.
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute(_SCHEMA)
         conn.commit()
         _conn = conn
-        logger.debug(f"Enrichment cache at {directory / 'metadata.sqlite'}")
+        logger.debug(f"Enrichment cache at {directory / _FILE_NAME}")
     except Exception as e:  # pragma: no cover - depends on the filesystem
         logger.debug(f"Enrichment cache unavailable, continuing without it: {e}")
         _conn = None

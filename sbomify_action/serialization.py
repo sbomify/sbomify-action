@@ -1251,7 +1251,7 @@ def sanitize_cyclonedx_licenses(data: dict[str, Any]) -> int:
     """
     sanitized_count = 0
     tracker = get_transformation_tracker()
-    defined = _license_refs_of(data)
+    defined = license_refs_used_in(data)
 
     def _separate_mixed_license_types(license_choices: list[Any], component: str | None = None) -> int:
         """List every expression by name where it stands next to a listed licence.
@@ -1432,6 +1432,9 @@ _MAX_LICENSE_REF_LENGTH = 76
 #: What each LicenseRef of a document stands for.
 LicenseRefs = dict[str, ExtractedLicensingInfo]
 
+#: The text of a LicenseRef when all we got is the reference. SPDX requires one.
+NO_LICENSE_TEXT = "License text not provided"
+
 #: What stands for something the SPDX lists do not have, here or in another document.
 _REFERENCE = re.compile(r"(?:DocumentRef-[a-zA-Z0-9.-]+:)?(?:LicenseRef|AdditionRef)-")
 
@@ -1454,10 +1457,10 @@ def _to_license_ref(name: str, defined: LicenseRefs) -> str:
     return ref
 
 
-def _license_refs_of(data: dict[str, Any]) -> LicenseRefs:
-    """Every LicenseRef *data* uses, so that none of them is given another meaning.
+def license_refs_used_in(data: dict[str, Any]) -> LicenseRefs:
+    """Every LicenseRef in *data*, so that none of them is given another meaning.
 
-    One the document does not explain has no text here either.
+    One that *data* does not explain has no text here either.
     """
     refs = {ref: ExtractedLicensingInfo(ref) for ref in re.findall(r"LicenseRef-[a-zA-Z0-9.-]+", json.dumps(data))}
     for info in data.get("hasExtractedLicensingInfos") or []:
@@ -1469,6 +1472,12 @@ def _license_refs_of(data: dict[str, Any]) -> LicenseRefs:
 def license_refs(infos: Iterable[ExtractedLicensingInfo]) -> LicenseRefs:
     """*infos* by the reference each of them explains."""
     return {info.license_id: info for info in infos if info.license_id}
+
+
+def license_refs_of(document: Document) -> LicenseRefs:
+    """Every LicenseRef in an SPDX 2 document, those it does not explain included."""
+    arrived, _ = getattr(document, "_carried", ({}, None))
+    return license_refs_used_in(arrived) | license_refs(document.extracted_licensing_info)
 
 
 def license_refs_in(expression: str, defined: LicenseRefs) -> LicenseRefs:
@@ -1565,7 +1574,7 @@ def sanitize_spdx_licenses(data: dict[str, Any]) -> int:
     """
     sanitized_count = 0
     tracker = get_transformation_tracker()
-    theirs = _license_refs_of(data)
+    theirs = license_refs_used_in(data)
     defined = dict(theirs)
 
     def _sanitize_license_field(obj: dict[str, Any], field: str, component: str | None = None) -> int:

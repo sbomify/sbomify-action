@@ -70,12 +70,14 @@ from .console import get_audit_trail
 from .exceptions import SBOMValidationError
 from .logging_config import logger
 from .serialization import (
+    NO_LICENSE_TEXT,
     LicenseRefs,
     _canonical_spdx_license_id,
     get_spdx_root_package,
     is_unset,
     license_ref_properties,
     license_refs,
+    license_refs_of,
     link_root_dependencies,
     load_cyclonedx_bom,
     load_spdx_document,
@@ -1070,7 +1072,7 @@ def _convert_backend_licenses_to_spdx_expression(
 
             info = ExtractedLicensingInfo(
                 license_id=license_ref,
-                extracted_text=license_item.get("text") or "License text not provided",
+                extracted_text=license_item.get("text") or NO_LICENSE_TEXT,
                 license_name=original_name,
                 cross_references=[license_item["url"]] if license_item.get("url") else [],
                 comment=license_item.get("comment"),
@@ -1256,7 +1258,7 @@ def augment_spdx_sbom(
 
         # Convert backend licenses to SPDX format and get ExtractedLicensingInfo objects
         spdx_license_expression, extracted_licensing_infos = _convert_backend_licenses_to_spdx_expression(
-            licenses_data, license_refs(document.extracted_licensing_info)
+            licenses_data, license_refs_of(document)
         )
 
         # Add extracted licensing info for custom licenses to document
