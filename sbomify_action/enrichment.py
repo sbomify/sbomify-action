@@ -103,6 +103,7 @@ from .generation import (
 from .logging_config import logger
 from .serialization import (
     get_spdx_root_package,
+    is_unset,
     link_root_dependencies,
     load_cyclonedx_bom,
     load_spdx_document,
@@ -880,15 +881,6 @@ def _apply_metadata_to_cyclonedx_component(
     return added_fields
 
 
-def _is_spdx_license_empty(license_value: object) -> bool:
-    """Check if an SPDX license field is empty or NOASSERTION."""
-    if license_value is None:
-        return True
-    if isinstance(license_value, (SpdxNoAssertion, SpdxNone)):
-        return True
-    return False
-
-
 def _apply_metadata_to_spdx_package(
     package: Package, metadata: NormalizedMetadata, source: str = "unknown"
 ) -> List[str]:
@@ -917,14 +909,14 @@ def _apply_metadata_to_spdx_package(
             added_fields.append("description")
 
     # Homepage (sanitized)
-    if not package.homepage and metadata.homepage:
+    if is_unset(package.homepage) and metadata.homepage:
         sanitized_homepage = sanitize_url(metadata.homepage, field_name="homepage")
         if sanitized_homepage:
             package.homepage = sanitized_homepage
             added_fields.append("homepage")
 
     # Download location (sanitized)
-    if not package.download_location or package.download_location == "NOASSERTION":
+    if is_unset(package.download_location):
         download_url = metadata.registry_url or metadata.download_url or metadata.repository_url
         sanitized_download = sanitize_url(download_url, field_name="download_location") if download_url else None
         if sanitized_download:
@@ -937,8 +929,8 @@ def _apply_metadata_to_spdx_package(
         _added_sums = _apply_spdx_checksums(package, metadata.hashes)
         added_fields.extend(_added_sums)
 
-    # Licenses (sanitized) - use helper to avoid boolean evaluation of LicenseExpression
-    if _is_spdx_license_empty(package.license_declared) and metadata.licenses:
+    # Licenses (sanitized)
+    if is_unset(package.license_declared) and metadata.licenses:
         sanitized_licenses: list[str] = [s for lic in metadata.licenses if (s := sanitize_license(lic)) is not None]
         if sanitized_licenses:
             if len(sanitized_licenses) == 1:
@@ -968,7 +960,7 @@ def _apply_metadata_to_spdx_package(
             added_fields.append("sourceInfo")
 
     # Originator (sanitized)
-    if not package.originator and metadata.maintainer_name:
+    if is_unset(package.originator) and metadata.maintainer_name:
         sanitized_name = sanitize_supplier(metadata.maintainer_name)
         if sanitized_name:
             originator_str = sanitized_name
@@ -980,7 +972,7 @@ def _apply_metadata_to_spdx_package(
             added_fields.append(f"originator ({sanitized_name})")
 
     # Supplier (sanitized)
-    if not package.supplier and metadata.supplier:
+    if is_unset(package.supplier) and metadata.supplier:
         sanitized_supplier = sanitize_supplier(metadata.supplier)
         if sanitized_supplier:
             package.supplier = Actor(ActorType.ORGANIZATION, sanitized_supplier)
@@ -1533,7 +1525,7 @@ def _enrich_spdx3_sbom(input_path: Path, output_path: Path, enricher: Enricher) 
                 added_fields.append("homepage")
 
         # Download location
-        if metadata.download_url and not package.download_location:
+        if metadata.download_url and is_unset(package.download_location):
             dl = sanitize_url(metadata.download_url)
             if dl:
                 package.download_location = dl

@@ -71,6 +71,7 @@ from .exceptions import SBOMValidationError
 from .logging_config import logger
 from .serialization import (
     get_spdx_root_package,
+    is_unset,
     link_root_dependencies,
     load_cyclonedx_bom,
     load_spdx_document,
@@ -152,7 +153,7 @@ def _propagate_supplier_to_lockfile_packages(document: Document, supplier: Actor
 
     propagated_count = 0
     for package in document.packages:
-        if _is_lockfile_package(package) and not package.supplier:
+        if _is_lockfile_package(package) and is_unset(package.supplier):
             package.supplier = supplier
             propagated_count += 1
             logger.debug(f"Propagated supplier to lockfile package: {package.name}")
@@ -1153,11 +1154,11 @@ def augment_spdx_sbom(
         # Apply supplier to the described package only
         # Dependencies in the SBOM have their own suppliers, not the backend's supplier
         if main_package is not None:
-            if supplier_name and (not main_package.supplier or override_sbom_metadata):
+            if supplier_name and (is_unset(main_package.supplier) or override_sbom_metadata):
                 main_package.supplier = Actor(ActorType.ORGANIZATION, supplier_name)
 
             # Add homepage from supplier URLs
-            if supplier_data.get("url") and not main_package.homepage:
+            if supplier_data.get("url") and is_unset(main_package.homepage):
                 urls = supplier_data["url"] if isinstance(supplier_data["url"], list) else [supplier_data["url"]]
                 if urls and urls[0]:
                     main_package.homepage = urls[0]
@@ -1202,7 +1203,7 @@ def augment_spdx_sbom(
 
         # Apply manufacturer as originator on main package (manufacturer takes precedence)
         if main_package is not None and manufacturer_name:
-            if not main_package.originator or override_sbom_metadata:
+            if is_unset(main_package.originator) or override_sbom_metadata:
                 main_package.originator = Actor(ActorType.ORGANIZATION, manufacturer_name)
                 manufacturer_set_originator = True
                 logger.info(f"Set manufacturer as originator: {manufacturer_name}")
@@ -1251,7 +1252,7 @@ def augment_spdx_sbom(
                 # Skip if manufacturer already set originator (manufacturer takes precedence)
                 if manufacturer_set_originator:
                     logger.debug("Skipping author as originator: manufacturer takes precedence")
-                elif not main_package.originator or override_sbom_metadata:
+                elif is_unset(main_package.originator) or override_sbom_metadata:
                     originator_name = author_name
                     if author_email:
                         originator_name += f" ({author_email})"
@@ -1277,7 +1278,7 @@ def augment_spdx_sbom(
         if main_package is not None:
             # Set license_declared with the SPDX expression
             # Use license_declared as this represents what the package declares in its metadata
-            if not main_package.license_declared or override_sbom_metadata:
+            if is_unset(main_package.license_declared) or override_sbom_metadata:
                 # Parse the SPDX expression string into a proper Expression object
                 license_parser = LicenseExpressionParser()
                 try:
@@ -1485,8 +1486,8 @@ def _add_vcs_info_to_spdx(document: Document, augmentation_data: Dict[str, Any])
     # Build VCS URL with commit pinning (git+https://...@sha format)
     vcs_url_with_commit = build_vcs_url_with_commit(vcs_url, vcs_commit_sha)
 
-    # Set downloadLocation if not already set or is NOASSERTION
-    if not main_package.download_location or main_package.download_location == "NOASSERTION":
+    # Set downloadLocation if not already set
+    if is_unset(main_package.download_location):
         main_package.download_location = vcs_url_with_commit
         logger.debug(f"Set SPDX downloadLocation to VCS URL: {vcs_url_with_commit}")
 
@@ -1834,7 +1835,7 @@ def augment_spdx3_sbom(
         download_url = vcs_url
         if vcs_commit_sha:
             download_url = f"git+{vcs_url}@{vcs_commit_sha}"
-        if not root_pkg.download_location or override_sbom_metadata:
+        if is_unset(root_pkg.download_location) or override_sbom_metadata:
             root_pkg.download_location = download_url
 
         # Add VCS external reference

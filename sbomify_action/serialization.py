@@ -556,6 +556,16 @@ def _respell_categories(data: dict[str, Any], old: str, new: str) -> None:
             ref["referenceCategory"] = ref["referenceCategory"].replace(old, new)
 
 
+def is_unset(value: object) -> bool:
+    """Whether an SPDX field states nothing.
+
+    NOASSERTION and NONE are what a producer writes when it has no value, and
+    spdx-tools reads them into objects that are true. A compound licence
+    expression cannot be tested for truth at all.
+    """
+    return value is None or str(value) in ("", "NOASSERTION", "NONE")
+
+
 def get_spdx_json_root_package(data: dict[str, Any]) -> dict[str, Any] | None:
     """Return the package an SPDX 2 JSON document describes, or None.
 

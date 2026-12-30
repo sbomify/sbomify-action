@@ -309,6 +309,113 @@ def test_augmentation_of_a_document_describing_nothing_changes_no_package(caplog
 
 
 # ---------------------------------------------------------------------------
+# NOASSERTION and NONE state nothing, so what the action knows goes in their place.
+
+FILLED = {
+    "supplier": {"name": "sbomify", "url": ["https://sbomify.com"]},
+    "manufacturer": {"name": "Acme"},
+    "licenses": ["Apache-2.0"],
+    "vcs_url": "https://github.com/sbomify/action",
+}
+
+
+def root_fields(document) -> list[str]:
+    [root] = [p for p in document.packages if p.spdx_id == ROOT]
+    return [
+        str(f) for f in (root.supplier, root.originator, root.license_declared, root.homepage, root.download_location)
+    ]
+
+
+@pytest.mark.parametrize("nothing", ["NOASSERTION", "NONE", None])
+def test_augmentation_fills_what_the_generator_left_open(nothing):
+    from sbomify_action.augmentation import augment_spdx_sbom
+
+    document = syft_uv_lock()
+    root = document["packages"][-1]
+    for field in ("supplier", "originator", "licenseDeclared", "homepage"):
+        root.pop(field, None)
+        if nothing:
+            # NONE is not among the values of an actor.
+            root[field] = "NOASSERTION" if field in ("supplier", "originator") else nothing
+    root["downloadLocation"] = nothing or "NOASSERTION"
+    untouched = snapshot(parse(document))[:-1]
+
+    augmented = augment_spdx_sbom(parse(document), FILLED)
+
+    supplier, originator, licence, homepage, download_location = root_fields(augmented)
+    assert "sbomify" in supplier
+    assert "Acme" in originator
+    assert licence == "Apache-2.0"
+    assert homepage == "https://sbomify.com"
+    assert download_location == "git+https://github.com/sbomify/action"
+    assert snapshot(augmented)[:-1] == untouched
+
+
+def test_an_author_and_a_lockfile_are_filled_in_too():
+    from sbomify_action.augmentation import augment_spdx_sbom
+
+    document = syft_uv_lock()
+    document["packages"][-1]["originator"] = "NOASSERTION"
+    document["packages"].append({**package("SPDXRef-lock", "requirements.txt", "1"), "supplier": "NOASSERTION"})
+
+    augmented = augment_spdx_sbom(parse(document), {"supplier": {"name": "sbomify"}, "authors": [{"name": "Ann"}]})
+
+    assert "Ann" in root_fields(augmented)[1]
+    assert augmented.packages[-1].supplier.name == "sbomify"
+
+
+@pytest.mark.parametrize("override", [False, True])
+@pytest.mark.parametrize(
+    "licence", ["MIT", "MIT OR Apache-2.0", "MIT AND (Zlib OR GPL-2.0-only WITH Classpath-exception-2.0)"]
+)
+def test_augmentation_leaves_what_the_root_states_unless_told_to_override(licence, override):
+    from sbomify_action.augmentation import augment_spdx_sbom
+
+    document = syft_uv_lock()
+    document["packages"][-1] |= {
+        "supplier": "Organization: Theirs",
+        "originator": "Organization: Theirs",
+        "licenseDeclared": licence,
+        "homepage": "https://theirs.test",
+        "downloadLocation": "https://theirs.test/app.tgz",
+    }
+    before = root_fields(parse(document))
+
+    after = root_fields(augment_spdx_sbom(parse(document), FILLED, override_sbom_metadata=override))
+
+    # An address is only ever filled in, never replaced.
+    assert after[3:] == before[3:]
+    if override:
+        assert after[2] == "Apache-2.0"
+        assert "sbomify" in after[0] and "Acme" in after[1]
+    else:
+        assert after == before
+
+
+def test_enrichment_fills_what_the_generator_left_open():
+    from sbomify_action._enrichment.metadata import NormalizedMetadata
+    from sbomify_action.enrichment import _apply_metadata_to_spdx_package
+
+    document = syft_uv_lock()
+    document["packages"][0] |= {"homepage": "NOASSERTION", "originator": "NOASSERTION", "downloadLocation": "NONE"}
+    arrow = parse(document).packages[0]
+
+    _apply_metadata_to_spdx_package(
+        arrow,
+        NormalizedMetadata(
+            supplier="PyPI",
+            maintainer_name="Chris",
+            homepage="https://arrow.test",
+            registry_url="https://pypi.org/project/arrow/",
+            licenses=["Apache-2.0"],
+        ),
+    )
+
+    assert (arrow.supplier.name, arrow.originator.name) == ("PyPI", "Chris")
+    assert (arrow.homepage, arrow.download_location) == ("https://arrow.test", "https://pypi.org/project/arrow/")
+
+
+# ---------------------------------------------------------------------------
 # SPDX 3, where the root is the document's rootElement.
 
 
