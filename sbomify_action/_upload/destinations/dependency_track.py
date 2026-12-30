@@ -28,6 +28,7 @@ from typing import Any, Dict, Optional
 
 import requests
 
+from sbomify_action.http_client import clean_credential
 from sbomify_action.logging_config import logger
 
 from ..protocol import DestinationConfig, UploadInput
@@ -189,7 +190,7 @@ class DependencyTrackDestination:
 
         # Prepare headers
         headers = {
-            "X-Api-Key": self._config.api_key,
+            "X-Api-Key": clean_credential(self._config.api_key, "DTRACK_API_KEY"),
             "Content-Type": "application/json",
         }
 

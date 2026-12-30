@@ -69,6 +69,7 @@ from ..generation import (
     generate_sbom,
     process_lock_file,
 )
+from ..http_client import clean_credential
 from ..logging_config import logger
 from ..release_version import (
     names_another_package,
@@ -404,6 +405,8 @@ class Config:
         # - Managing releases (uses sbomify API)
         # Augmentation is opportunistic — handled separately at runtime.
         if self.requires_sbomify_api:
+            # Now rather than after the SBOM is built, which can take an hour.
+            self.token = clean_credential(self.token, "The sbomify API token")
             if not self.token:
                 # Allow missing token when GitHub OIDC trusted publishing is available —
                 # the pipeline will exchange the OIDC JWT for a short-lived token at runtime.

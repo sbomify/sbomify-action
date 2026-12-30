@@ -29,6 +29,22 @@ class TestConfig(unittest.TestCase):
 
         self.assertIn("sbomify API token is not defined", str(cm.exception))
 
+    def test_a_token_is_cleaned_or_refused_before_any_work(self):
+        """A trailing line break is common in a CI secret; anything else inside is a paste error."""
+        config = Config(token="test-token\r\n", component_id="test-component", sbom_file="/path/to/sbom.json")
+        config.validate()
+        self.assertEqual(config.token, "test-token")
+
+        for broken in ("canary\ncanary", "canary canary", "canary\u2026"):
+            config = Config(token=broken, component_id="test-component", sbom_file="/path/to/sbom.json")
+            with self.assertRaises(ConfigurationError) as cm:
+                config.validate()
+            self.assertIn("API token", str(cm.exception))
+            self.assertNotIn("canary", str(cm.exception))
+
+        # A run that sends nothing to sbomify does not use the token.
+        Config(token="a b", sbom_file="/path/to/sbom.json", component_id="", upload=False).validate()
+
     def test_config_validation_missing_component_id(self):
         """Test that Config raises ConfigurationError when component_id is missing and UPLOAD=true."""
         config = Config(token="test-token", component_id="", sbom_file="/path/to/sbom.json", upload=True)
