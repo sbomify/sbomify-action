@@ -268,15 +268,16 @@ class ProjectConfig:
         the library, and must not be printed. The same goes for a variable
         that names another option, which can come from any file that
         `extra_configs` read. An entry spelled out under this option's own
-        name, as in a shared `[common] lib_deps`, is still named itself.
+        name, as in a shared `[common] lib_deps`, is still named itself, but
+        without a login that its URL spells out.
         """
         for name in self._parser.sections():
             raw = self._parser.get(name, option, fallback="")
             if value == raw or value in self.parse_multi_values(raw):
-                return value
+                return _without_login(value)
         for item in self.parse_multi_values(self._raw(section, option) or ""):
             if value in self.parse_multi_values(self._expand(section, item)):
-                return item
+                return _without_login(item)
         return "(an entry that contains a variable)"
 
     def get_dir(self, option: str) -> Path | None:
@@ -721,7 +722,7 @@ def _read_metadata(library_dir: Path) -> InstalledLibrary | None:
     spec = data.get("spec")
     if not isinstance(spec, dict):
         spec = {}
-    uri = _without_login(spec.get("uri")) or None
+    uri = _without_login(spec.get("uri") or "") or None
     manifest, requires = _read_manifest(library_dir)
     return InstalledLibrary(
         name=name,
@@ -757,18 +758,30 @@ def _parse_spec(entry: str) -> Requirement:
     return Requirement(name=name.strip(), owner=owner.strip() or None, spec=version.strip() or None)
 
 
-def _without_login(uri: str | None) -> str | None:
-    """`https://user:token@host/x` -> `https://host/x`.
+#: scheme, authority, path, query, fragment. The authority ends where a client
+#: ends it: a backslash counts as a slash, and an "@" further on is no login.
+_URL = re.compile(r"([^:/?#]+://)([^/?#\\]*)([^?#]*)(?:\?[^#]*)?(#.*)?", re.DOTALL)
 
-    PlatformIO records the URL it cloned from with the login in it, and the
-    URL becomes part of the SBOM. The `git@` of an SSH URL is not a secret.
+
+def _without_login(uri: str) -> str:
+    """`https://user:token@host/x?private_token=y#v1` -> `https://host/x#v1`.
+
+    PlatformIO records the URL it fetched from with the login in it, and the
+    URL becomes part of the SBOM. The query goes as a whole, because every
+    host has its own name for a token in it. The `git@` of an SSH URL is not
+    a secret.
     """
-    return re.sub(r"^((?:git\+)?https?://)[^/]*@", r"\1", uri) if uri else None
+    match = _URL.fullmatch(uri)
+    if not match:
+        return uri
+    scheme, authority, path, fragment = match.groups(default="")
+    login, _, host = authority.rpartition("@")
+    return f"{scheme}{'git@' if login == 'git' else ''}{host}{path}{fragment}"
 
 
 def _normalise_source(uri: str) -> tuple[str, str]:
     """(repository URL, ref) with the spelling differences PlatformIO ignores removed."""
-    url, _, ref = (_without_login(uri) or "").partition("#")
+    url, _, ref = _without_login(uri).partition("#")
     url = url[4:] if url.startswith("git+") else url
     return url.rstrip("/").removesuffix(".git").lower(), ref.strip()
 
@@ -976,7 +989,7 @@ def _framework_package(
             version=version,
             kind=kind,
             owner=spec.get("owner") or None,
-            uri=_without_login(spec.get("uri")) or None,
+            uri=_without_login(spec.get("uri") or "") or None,
             manifest=_json_manifest(manifest),
             cpe_product=cpe_product,
             bundles=tuple(package.purl for package in found),

@@ -27,6 +27,7 @@ from sbomify_action._hash_enrichment.parsers.platformio import PlatformIOParser,
 from sbomify_action._platformio import (
     InstalledLibrary,
     _satisfies,
+    _without_login,
     declared_lib_deps,
     installed_libraries,
     lib_deps_are_pinned,
@@ -462,7 +463,14 @@ class TestAnUntrustedConfiguration:
         renamed = next(library for library in resolution.libraries if library.name == "Renamed")
         assert renamed.purl in resolution.direct
         assert "nobody/Absent@1.0.0" in caplog.text
-        assert "https://oauth2:${sysenv.LIBRARY_TOKEN}@git.example/team/missing.git" in caplog.text
+        assert "https://git.example/team/missing.git" in caplog.text
+        assert "canary" not in caplog.text
+
+    def test_a_login_written_in_the_configuration_is_not_logged(self, tmp_path, caplog):
+        ini = "[env:cyd]\nplatform = native\nlib_deps = Found=https://canary@git.example/team/missing.git\n"
+        path = _project(tmp_path, ini)
+        resolve(path)
+        assert "Found=https://git.example/team/missing.git" in caplog.text
         assert "canary" not in caplog.text
 
     def test_a_value_from_another_file_is_not_logged(self, tmp_path, caplog):
@@ -492,6 +500,35 @@ class TestAnUntrustedConfiguration:
         assert result.success
         assert "found" in output.read_text()
         assert "canary" not in output.read_text()
+
+    @pytest.mark.parametrize(
+        ("uri", "expected"),
+        [
+            ("https://user:canary@host/o/r.git#v1", "https://host/o/r.git#v1"),
+            ("git+https://user:can@ary@host:8443/o/r.git", "git+https://host:8443/o/r.git"),
+            ("HTTPS://canary@host/o/r.git", "HTTPS://host/o/r.git"),
+            ("ssh://user:canary@host/o/r.git", "ssh://host/o/r.git"),
+            ("https://host/o/r.zip?private_token=canary&sha=1#v1", "https://host/o/r.zip#v1"),
+            # Not logins: what a client connects to ends before the "@".
+            ("https://evil.example?x@github.com/o/r.git", "https://evil.example"),
+            ("https://evil.example#x@github.com/o/r.git", "https://evil.example#x@github.com/o/r.git"),
+            ("https://evil.example\\@github.com/o/r.git", "https://evil.example\\@github.com/o/r.git"),
+            ("https://host/o/r@2.git", "https://host/o/r@2.git"),
+            ("git+ssh://git@host/o/r.git", "git+ssh://git@host/o/r.git"),
+            ("git@host:o/r.git", "git@host:o/r.git"),
+            ("file:///srv/r.git", "file:///srv/r.git"),
+            ("symlink:///srv/r", "symlink:///srv/r"),
+        ],
+    )
+    def test_only_the_login_and_the_query_leave_a_url(self, uri, expected):
+        assert _without_login(uri) == expected
+
+    def test_a_url_does_not_pass_for_another_host(self, tmp_path):
+        uri = "git+https://evil.example?x@github.com/team/found.git"
+        path = _project(tmp_path, f"[env:cyd]\nlib_deps = {uri}\n")
+        _git_library(tmp_path / ".pio" / "libdeps" / "cyd", "Found", "1.0.0", uri)
+        purl = next(library.purl for library in installed_libraries(path) if library.name == "Found")
+        assert "evil.example" in purl and "github" not in purl
 
     def test_our_own_token_is_not_available_to_it(self, tmp_path, monkeypatch):
         monkeypatch.setenv("SBOMIFY_TOKEN", "canary")
