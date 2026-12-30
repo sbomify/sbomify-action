@@ -6,14 +6,17 @@ because a step after the upload failed needs to know, or it can never finish
 that step.
 
 The same version is not enough to go by. A branch that publishes every commit
-under one version would put an old SBOM in the release and report success. So a
-published artifact counts only when it holds what this run was about to upload.
+under one version, or a run that corrects a licence, would put the old SBOM in
+the release and report success. So a published artifact counts only when it says
+what this run was about to upload.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import re
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -27,23 +30,29 @@ from sbomify_action.spdx3 import get_spdx3_root_package, is_spdx3, parse_spdx3_f
 def find_published_sbom(
     api_base_url: str, token: str | None, component_id: str, sbom_file: str, sbom_format: str
 ) -> str | None:
-    """ID of the published SBOM with the version and the packages of ``sbom_file``, or None.
-
-    Two runs never write the same bytes, because of timestamps, serial numbers
-    and looked up metadata, so it is the packages that are compared.
-    """
+    """ID of the published SBOM that says the same as ``sbom_file``, or None."""
     document = json.loads(Path(sbom_file).read_text(encoding="utf-8"))
     version = _version(document, sbom_file)
-    packages = _packages(document)
+    content = _content(document)
     client = SbomifyApiClient(api_base_url, token)
+    differences: list[list[str]] = []
     try:
         for sbom_id in client.find_component_sboms(component_id, version, sbom_format):
-            if _packages(client.download_sbom(sbom_id)) == packages:
+            published = _content(client.download_sbom(sbom_id))
+            if published == content:
                 return sbom_id
+            differences.append(sorted(k for k in content | published if content.get(k) != published.get(k)))
     except APIError as e:
         logger.warning(f"Could not look up the SBOM that is already published: {e}")
         return None
-    logger.warning(f"No SBOM published at version '{version}' has the same packages as the one from this run.")
+    if differences:
+        fields: list[str] = min(differences, key=len)
+        logger.warning(
+            f"The SBOM published at version '{version}' is not the one from this run, which was not uploaded. "
+            f"They differ in: {', '.join(fields)}."
+        )
+    else:
+        logger.warning(f"The component lists no SBOM at version '{version}'.")
     return None
 
 
@@ -79,31 +88,66 @@ def _version(document: dict[str, Any], sbom_file: str) -> str:
     return version or ""
 
 
-def _packages(document: dict[str, Any]) -> set[tuple[Any, ...]]:
-    """Name, version and PURL of everything in an SBOM, what it describes included."""
-    if document.get("bomFormat") == "CycloneDX":
-        found = set()
-        pending = [(document.get("metadata") or {}).get("component") or {}, *(document.get("components") or [])]
-        while pending:
-            component = pending.pop()
-            found.add(tuple(component.get(key) for key in ("group", "name", "version", "purl")))
-            pending += component.get("components") or []
-        return found
-    if is_spdx3(document):
-        return {
-            tuple(element.get(key) for key in ("name", "software_packageVersion", "software_packageUrl"))
-            for element in document["@graph"]
-            if element.get("type") == "software_Package"
-        }
-    return {
-        (
-            package.get("name"),
-            package.get("versionInfo"),
-            *sorted(
-                ref["referenceLocator"]
-                for ref in package.get("externalRefs") or []
-                if ref.get("referenceType") == "purl" and "referenceLocator" in ref
-            ),
-        )
-        for package in document.get("packages") or []
+#: What two runs on the same input write differently, as (parent, field): the
+#: number of the document, the time, and the tools with their versions.
+_PER_RUN = {
+    ("", "serialNumber"),
+    ("", "documentNamespace"),
+    ("metadata", "timestamp"),
+    ("metadata", "tools"),
+    ("creationInfo", "created"),
+    ("creationInfo", "createdUsing"),
+    ("creationInfo", "licenseListVersion"),
+    ("annotations", "annotationDate"),
+}
+
+#: An identifier that is made up anew in every run: a UUID, or what
+#: cyclonedx-python-lib gives a component that came without a bom-ref.
+_RANDOM_ID = re.compile(r"BomRef\.\d+\.\d+|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", re.IGNORECASE)
+
+
+def _content(document: dict[str, Any]) -> dict[str, str]:
+    """What an SBOM says, by top level field, spelled the same way in every run.
+
+    Everything counts but ``_PER_RUN`` and the order of lists. A random
+    identifier is replaced by a hash of what it stands for, so a reference to a
+    package is compared by the package.
+    """
+    named = {
+        node[key]: node
+        for node in _objects(document)
+        for key in ("bom-ref", "SPDXID", "spdxId")
+        if isinstance(node.get(key), str) and _RANDOM_ID.search(node[key])
     }
+    unnamed = dict.fromkeys(named, "")
+    names = {id_: hashlib.sha256(_spell(node, unnamed).encode()).hexdigest() for id_, node in named.items()}
+    return {key: _spell(value, names, key) for key, value in document.items() if ("", key) not in _PER_RUN}
+
+
+def _objects(value: Any) -> Iterator[dict[str, Any]]:
+    if isinstance(value, dict):
+        yield value
+    if isinstance(value, dict | list):
+        for item in value.values() if isinstance(value, dict) else value:
+            yield from _objects(item)
+
+
+def _spell(value: Any, names: dict[str, str], parent: str = "") -> str:
+    if isinstance(value, dict):
+        if value.get("type") == "Tool":  # SPDX 3
+            return '"Tool"'
+        fields = (f"{json.dumps(k)}:{_spell(value[k], names, k)}" for k in sorted(value) if (parent, k) not in _PER_RUN)
+        return f"{{{','.join(fields)}}}"
+    if isinstance(value, list):
+        return f"[{','.join(sorted(_spell(item, names, parent) for item in value if not _by_a_tool(item, parent)))}]"
+    return json.dumps(names.get(value, value) if isinstance(value, str) else value)
+
+
+def _by_a_tool(item: Any, parent: str) -> bool:
+    """Whether a list entry names a tool, or is what a tool noted down about its own run."""
+    if parent == "creators":
+        return str(item).startswith("Tool:")
+    if parent == "annotations" and isinstance(item, dict):
+        annotator = item.get("annotator")
+        return isinstance(annotator, dict) and "component" in annotator
+    return False

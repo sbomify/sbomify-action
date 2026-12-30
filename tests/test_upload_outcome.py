@@ -14,10 +14,11 @@ from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 import pytest
 
-from sbomify_action._upload.published import find_published_sbom
+from sbomify_action._upload.published import _content, find_published_sbom
 from sbomify_action.cli.main import build_config, run_pipeline
 
 SBOM = {
@@ -203,20 +204,25 @@ def published_sboms(*documents: dict) -> dict:
     }
 
 
-#: What the first run stored: the packages of this run, and everything around them different.
-EARLIER = {
-    **SBOM,
-    "serialNumber": "urn:uuid:3e671687-395b-41f5-a30f-a58921a69b79",
-    "metadata": {**SBOM["metadata"], "timestamp": "2026-01-01T00:00:00Z"},
-}
 OTHER_PACKAGES = {
     **SBOM,
     "components": [{**SBOM["components"][0], "version": "1.2.0", "purl": "pkg:npm/left-pad@1.2.0"}],
 }
 
 
-def test_running_again_tags_the_sbom_that_is_already_published(server):
-    server.routes = published_sboms(OTHER_PACKAGES, EARLIER) | release_routes()
+@pytest.fixture
+def earlier(server) -> dict:
+    """What a run a week ago stored: the same SBOM, by an older version of the tool."""
+    assert run(server, upload=False, enrich=False) == 0
+    document = json.loads(Path("out.cdx.json").read_text())
+    document["serialNumber"] = "urn:uuid:3e671687-395b-41f5-a30f-a58921a69b79"
+    document["metadata"]["timestamp"] = "2026-01-01T00:00:00Z"
+    document["metadata"]["tools"] = [{"name": "sbomify action", "version": "25.1.0"}]
+    return document
+
+
+def test_running_again_tags_the_sbom_that_is_already_published(server, earlier):
+    server.routes = published_sboms(OTHER_PACKAGES, earlier) | release_routes()
 
     assert run(server, product_releases=RELEASE, enrich=False) == 0
     assert server.bodies[TAG] == {"sbom_id": "sbom-2"}
@@ -240,16 +246,38 @@ def test_running_again_never_tags_another_sbom(server, routes):
     assert TAG not in server.calls
 
 
-def test_running_again_completes_the_other_destination(server, dtrack):
-    server.routes = published_sboms(EARLIER) | {DTRACK_UPLOAD: answer(200, {"token": "t"})}
+LEFT_PAD = SBOM["components"][0]
+
+
+@pytest.mark.parametrize(
+    ("published", "field"),
+    [
+        ({"components": [{**LEFT_PAD, "licenses": [{"license": {"id": "GPL-3.0-only"}}]}]}, "components"),
+        ({"components": [{**LEFT_PAD, "hashes": [{"alg": "SHA-1", "content": "a" * 40}]}]}, "components"),
+        ({"metadata": {**SBOM["metadata"], "supplier": {"name": "Wrong Supplier"}}}, "metadata"),
+        ({"dependencies": [{"ref": "app", "dependsOn": ["left-pad"]}]}, "dependencies"),
+    ],
+    ids=["licence", "hash", "supplier", "dependencies"],
+)
+def test_a_corrected_sbom_is_not_taken_for_the_one_it_corrects(server, caplog, earlier, published, field):
+    """Same version, same packages. The release would keep the mistake, in a green job."""
+    server.routes = published_sboms({**earlier, **published}) | release_routes()
+
+    assert run(server, product_releases=RELEASE, enrich=False) == 1
+    assert TAG not in server.calls
+    assert f"is not the one from this run, which was not uploaded. They differ in: {field}." in caplog.text
+
+
+def test_running_again_completes_the_other_destination(server, dtrack, earlier):
+    server.routes = published_sboms(earlier) | {DTRACK_UPLOAD: answer(200, {"token": "t"})}
 
     assert run(server, upload_destinations=["sbomify", "dependency-track"], enrich=False) == 0
     assert DTRACK_UPLOAD in server.calls
 
 
-def test_a_repeated_version_with_nothing_left_to_do_still_fails(server):
+def test_a_repeated_version_with_nothing_left_to_do_still_fails(server, earlier):
     """This run published nothing new, and the user should know."""
-    server.routes = published_sboms(EARLIER)
+    server.routes = published_sboms(earlier)
 
     assert run(server, enrich=False) == 1
 
@@ -301,7 +329,7 @@ def spdx3(version: str) -> dict:
 
 
 @pytest.mark.parametrize(("make", "version"), [(spdx2, "1.0.0"), (spdx3, "1.3.0")], ids=["spdx-2", "spdx-3"])
-def test_an_spdx_sbom_is_found_by_its_packages_too(server, make, version):
+def test_an_spdx_sbom_is_found_by_its_content_too(server, make, version):
     Path("ours.json").write_text(json.dumps(make("1.3.0")))
     listing = {"items": [{"sbom": {"id": "sbom-1", "version": version, "format": "spdx"}}]}
 
@@ -314,3 +342,61 @@ def test_an_spdx_sbom_is_found_by_its_packages_too(server, make, version):
 
     assert lookup(make("1.3.0")) == "sbom-1"
     assert lookup(make("1.2.0")) is None
+
+
+@pytest.mark.parametrize(
+    ("sbom_format", "spec_version"), [("cyclonedx", "1.6"), ("spdx", "2.2"), ("spdx", "2.3"), ("spdx", "3.0.1")]
+)
+def test_two_runs_on_the_same_input_say_the_same(tmp_path, monkeypatch, sbom_format, spec_version):
+    """Identifiers are random and lists are sorted by them, so no two documents are equal."""
+    monkeypatch.chdir(tmp_path)
+    metadata = {"supplier": {"name": "Acme"}, "licenses": ["MIT"]}
+
+    def content(packages: str) -> tuple[dict, dict[str, str]]:
+        monkeypatch.setenv("ADDITIONAL_PACKAGES", packages)
+        Path("sbomify.json").write_text(json.dumps(metadata))
+        config = build_config(
+            lock_file="none",
+            sbom_format=sbom_format,
+            spec_version=spec_version,
+            component_name="app",
+            component_version="1.0.0",
+            augment=True,
+            upload=False,
+            output_file="out.json",
+        )
+        run_pipeline(config)
+        document = json.loads(Path("out.json").read_text())
+        return document, _content(document)
+
+    packages = "pkg:npm/left-pad@1.3.0,pkg:npm/ms@2.1.3,pkg:pypi/requests@2.31.0"
+    first, second = content(packages), content(packages)
+    assert first[0] != second[0]
+    assert first[1] == second[1]
+
+    assert content(packages.replace("2.1.3", "2.1.2"))[1] != first[1]
+    metadata["supplier"]["name"] = "Other"
+    assert content(packages)[1] != first[1]
+
+
+def test_a_reference_by_a_random_identifier_is_compared_by_what_it_names():
+    def document(*depends_on: str) -> dict:
+        refs = {name: f"BomRef.{uuid4().int}.{uuid4().int}" for name in ("app", "left-pad", "ms")}
+        return {
+            "bomFormat": "CycloneDX",
+            "components": [{"bom-ref": refs[name], "name": name} for name in sorted(refs, key=refs.get)],
+            "dependencies": [{"ref": refs["app"], "dependsOn": [refs[name] for name in depends_on]}],
+        }
+
+    assert _content(document("left-pad", "ms")) == _content(document("ms", "left-pad"))
+    assert _content(document("left-pad")) != _content(document("ms"))
+
+
+def test_a_note_counts_unless_a_tool_wrote_it_about_its_run():
+    def document(annotator: dict, text: str) -> dict:
+        return {"bomFormat": "CycloneDX", "annotations": [{"annotator": annotator, "text": text}]}
+
+    cdxgen, person = {"component": {"name": "cdxgen"}}, {"individual": {"name": "Jo"}}
+    monday, tuesday = "Created on Monday with cdxgen.", "Created on Tuesday with cdxgen."
+    assert _content(document(cdxgen, monday)) == _content(document(cdxgen, tuesday))
+    assert _content(document(person, monday)) != _content(document(person, tuesday))
