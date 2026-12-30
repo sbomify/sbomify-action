@@ -571,24 +571,6 @@ def sanitize_dependency_graph(bom: Bom) -> int:
     from cyclonedx.model import BomRef  # type: ignore[attr-defined]
     from cyclonedx.model.component import Component, ComponentType
 
-    # Collect all known BomRef values
-    known_refs: set[str] = set()
-
-    # Add component BomRefs
-    for comp in bom.components:
-        if comp.bom_ref and comp.bom_ref.value:
-            known_refs.add(comp.bom_ref.value)
-
-    # Add service BomRefs
-    for service in bom.services:
-        if service.bom_ref and service.bom_ref.value:
-            known_refs.add(service.bom_ref.value)
-
-    # Add metadata component BomRef
-    if bom.metadata and bom.metadata.component:
-        if bom.metadata.component.bom_ref and bom.metadata.component.bom_ref.value:
-            known_refs.add(bom.metadata.component.bom_ref.value)
-
     # Collect all refs used in dependency graph
     dependency_refs: set[str] = set()
     for dep in bom.dependencies:
@@ -598,8 +580,9 @@ def sanitize_dependency_graph(bom: Bom) -> int:
             if nested_dep.ref and nested_dep.ref.value:
                 dependency_refs.add(nested_dep.ref.value)
 
-    # Find orphaned refs (in dependencies but not in components)
-    orphaned_refs = dependency_refs - known_refs
+    # Find orphaned refs (in dependencies but not in components). In order, so
+    # that two runs over one input write the stubs alike.
+    orphaned_refs = sorted(dependency_refs - bom_refs(bom))
 
     if not orphaned_refs:
         return 0

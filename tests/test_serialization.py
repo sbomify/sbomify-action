@@ -5,6 +5,7 @@ import copy
 import json
 import os
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from cyclonedx.model import BomRef
@@ -21,6 +22,7 @@ from sbomify_action.serialization import (
     _is_invalid_purl,
     _spdx_licensing_singleton,
     link_root_dependencies,
+    load_cyclonedx_bom,
     normalize_purl,
     restore_spdx_document_describes,
     sanitize_cyclonedx_licenses,
@@ -293,6 +295,62 @@ class TestSanitizeDependencyGraph:
         stubs_added = sanitize_dependency_graph(bom)
         assert stubs_added == 0
         assert len(bom.components) == 0  # No stubs added
+
+    def test_a_component_is_known_wherever_it_sits(self):
+        """A stub for a component that is there, one level down, describes it a second time."""
+        document = {
+            "bomFormat": "CycloneDX",
+            "specVersion": "1.6",
+            "metadata": {
+                "component": {
+                    "type": "application",
+                    "name": "app",
+                    "bom-ref": "root",
+                    "components": [{"type": "library", "name": "module", "bom-ref": "module"}],
+                },
+                "tools": {
+                    "components": [{"type": "application", "name": "tool", "bom-ref": "tool"}],
+                    "services": [{"name": "scanner", "bom-ref": "scanner"}],
+                },
+            },
+            "components": [
+                {
+                    "type": "library",
+                    "name": "outer",
+                    "bom-ref": "outer",
+                    "components": [
+                        {
+                            "type": "library",
+                            "name": "inner",
+                            "bom-ref": "inner",
+                            "components": [{"type": "library", "name": "innermost", "bom-ref": "innermost"}],
+                        }
+                    ],
+                }
+            ],
+            "services": [{"name": "api", "bom-ref": "api", "services": [{"name": "auth", "bom-ref": "auth"}]}],
+            "dependencies": [
+                {"ref": "root", "dependsOn": ["module", "outer", "api"]},
+                {"ref": "inner", "dependsOn": ["innermost", "auth"]},
+                {"ref": "tool", "dependsOn": ["scanner"]},
+            ],
+        }
+        bom = load_cyclonedx_bom(json.loads(json.dumps(document)))
+
+        assert sanitize_dependency_graph(bom) == 0
+        assert json.loads(serialize_cyclonedx_bom(bom, "1.6")) == document
+
+    def test_stubs_are_added_in_the_same_order_every_time(self):
+        bom = Bom()
+        root = Dependency(ref=BomRef("root"))
+        root.dependencies.update(Dependency(ref=BomRef(f"pkg:npm/p{n}@1")) for n in range(20))
+        bom.dependencies.add(root)
+
+        with patch("sbomify_action.serialization.get_transformation_tracker") as tracker:
+            sanitize_dependency_graph(bom)
+
+        added = [call.args[0] for call in tracker.return_value.record_stub_added.call_args_list]
+        assert added == sorted(added)
 
     def test_bom_validates_after_sanitization(self):
         """Test that the BOM passes validation after sanitization."""
