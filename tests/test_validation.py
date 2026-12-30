@@ -376,6 +376,33 @@ class TestSchemaRegistry(unittest.TestCase):
         retrieved = registry.get_or_retrieve(uri)
         self.assertIsNotNone(retrieved)
 
+    def test_signed_cyclonedx_document_gets_a_verdict(self):
+        """The signature is described in a schema of its own, for every version that has one."""
+        for version in ("1.4", "1.5", "1.6", "1.7"):
+            document = {"bomFormat": "CycloneDX", "specVersion": version, "version": 1}
+            signed = {**document, "signature": {"algorithm": "ES256", "value": "c2lnbmF0dXJl"}}
+            own_algorithm = {**document, "signature": {"algorithm": "urn:acme:alg", "value": "c2lnbmF0dXJl"}}
+            no_value = {**document, "signature": {"algorithm": "ES256"}}
+            no_such_algorithm = {**document, "signature": {"algorithm": "ES257", "value": "c2lnbmF0dXJl"}}
+            with self.subTest(version=version):
+                self.assertTrue(validate_sbom_data(signed, "cyclonedx", version).valid)
+                self.assertTrue(validate_sbom_data(own_algorithm, "cyclonedx", version).valid)
+                self.assertIs(validate_sbom_data(no_value, "cyclonedx", version).valid, False)
+                self.assertIs(validate_sbom_data(no_such_algorithm, "cyclonedx", version).valid, False)
+
+    def test_cyclonedx_1_7_algorithm_family_gets_a_verdict(self):
+        """1.7 lists the algorithm families and the elliptic curves in a second schema."""
+
+        def document(algorithm):
+            properties = {"assetType": "algorithm", "algorithmProperties": algorithm}
+            component = {"type": "cryptographic-asset", "name": "key", "cryptoProperties": properties}
+            return {"bomFormat": "CycloneDX", "specVersion": "1.7", "components": [component]}
+
+        known = document({"algorithmFamily": "ECDSA", "ellipticCurve": "nist/P-256"})
+        self.assertTrue(validate_sbom_data(known, "cyclonedx", "1.7").valid)
+        unknown = document({"algorithmFamily": "no such family"})
+        self.assertIs(validate_sbom_data(unknown, "cyclonedx", "1.7").valid, False)
+
 
 class TestValidationWithRealSchemas(unittest.TestCase):
     """Tests using real schema files from the project."""

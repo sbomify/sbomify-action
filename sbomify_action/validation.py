@@ -103,9 +103,11 @@ def _get_schema_registry() -> Registry:
     """
     Get or create a schema registry with bundled schemas.
 
-    This registry includes the SPDX license enumeration schema from cyclonedx-python-lib,
-    which is required for validating CycloneDX SBOMs with SPDX license IDs.
-    The registry prevents jsonschema from trying to fetch remote schemas.
+    This registry includes every schema the CycloneDX schemas refer to: the SPDX
+    license enumeration, the JSON signature format and, since 1.7, the
+    cryptographic algorithm families. cyclonedx-python-lib ships all three.
+    The registry prevents jsonschema from trying to fetch remote schemas, and a
+    reference it does not hold raises instead of reporting a result.
 
     Returns:
         A Registry with pre-registered schemas for local resolution
@@ -115,19 +117,27 @@ def _get_schema_registry() -> Registry:
         return _registry_cache
 
     # Import here to avoid circular imports and make the dependency explicit
-    from cyclonedx.schema._res import SPDX_JSON
+    from cyclonedx.schema._res import CRYPTOGRAPHY_DEFS, JSF, SPDX_JSON
 
-    # Load the SPDX license schema from cyclonedx-python-lib
-    with open(SPDX_JSON, encoding="utf-8") as f:
-        spdx_schema = json.load(f)
-
-    # Create registry with the SPDX schema pre-registered
-    # The schema's $id is "http://cyclonedx.org/schema/spdx.schema.json"
-    # which matches the $ref in CycloneDX schemas
-    _registry_cache = Registry().with_resource(
-        uri="http://cyclonedx.org/schema/spdx.schema.json",
-        resource=Resource.from_contents(spdx_schema, default_specification=DRAFT7),
-    )
+    registry: Registry = Registry()
+    for schema_file in (SPDX_JSON, JSF, CRYPTOGRAPHY_DEFS):
+        with open(schema_file, encoding="utf-8") as f:
+            schema = json.load(f)
+        if schema_file == JSF:
+            # An algorithm is one of a list of names or, failing that, a URI, and
+            # only "format" tells the two apart. jsonschema does not check formats
+            # unless asked to, so every listed name matched both and "oneOf"
+            # refused it. A URI is what starts with a scheme.
+            _names, uri = schema["definitions"]["signer"]["properties"]["algorithm"]["oneOf"]
+            uri["pattern"] = r"^[A-Za-z][A-Za-z0-9+.\-]*:"
+        # Registered under its own $id, for example
+        # "http://cyclonedx.org/schema/spdx.schema.json", which is what the
+        # relative $ref in the CycloneDX schemas resolves to.
+        registry = registry.with_resource(
+            uri=schema["$id"],
+            resource=Resource.from_contents(schema, default_specification=DRAFT7),
+        )
+    _registry_cache = registry
 
     return _registry_cache
 
