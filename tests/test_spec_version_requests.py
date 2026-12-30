@@ -87,9 +87,9 @@ def _fake_build_tool(cmd, name, cwd=None, **_kwargs):
         told, default = re.search(r"-DschemaVersion=(\S+)", line), "1.6"
         written = project / "target" / "bom.json"
     elif name == "cyclonedx-gradle":
-        script = Path(cmd[cmd.index("-I") + 1]).read_text()
-        told, default = re.search(r"schemaVersion = org\.cyclonedx\.Version\.VERSION_(\d+)", script), "1.6"
-        written = project / "build" / "reports" / "cyclonedx" / "bom.json"
+        script = Path(cmd[cmd.index("-I") + 1])
+        told, default = re.search(r"schemaVersion = org\.cyclonedx\.Version\.VERSION_(\d+)", script.read_text()), "1.6"
+        written = script.parent / "bom.json"
     else:
         told, default = re.search(r'set every bomSchemaVersion := "([^"]+)"', line), "1.7"
         written = project / "target" / "demo-1.0.bom.json"

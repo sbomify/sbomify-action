@@ -183,7 +183,7 @@ def test_the_gradle_generator_declines_a_jarless_wrapper(tmp_path, monkeypatch, 
     jvm.CycloneDXGradleGenerator()._run(tmp_path, tmp_path / "out.json", "1.6")
 
     assert calls and calls[0][0] == "gradle", f"used {calls[0][0] if calls else 'nothing'} instead of the pinned tool"
-    assert not (tmp_path / ".sbomify-cyclonedx.init.gradle").exists(), "scaffolding left behind"
+    assert not list(tmp_path.rglob("*init.gradle")), "scaffolding left behind"
 
 
 def test_the_init_script_is_removed_even_when_both_attempts_fail(tmp_path, monkeypatch, declared_wrappers):
@@ -212,7 +212,7 @@ def test_the_init_script_is_removed_even_when_both_attempts_fail(tmp_path, monke
         jvm.CycloneDXGradleGenerator()._run(tmp_path, tmp_path / "out.json", "1.6")
 
     assert attempts == [str(tmp_path / "gradlew"), "gradle"], f"expected both attempts, got {attempts}"
-    assert not (tmp_path / ".sbomify-cyclonedx.init.gradle").exists()
+    assert not list(tmp_path.rglob("*init.gradle"))
 
 
 def test_path_helpers_do_not_mind_a_missing_directory(tmp_path):

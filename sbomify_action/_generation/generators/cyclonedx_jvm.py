@@ -29,6 +29,7 @@ tool for a reason, and the wrapper is how it does so.
 from __future__ import annotations
 
 import shutil
+import tempfile
 from pathlib import Path
 
 from sbomify_action.exceptions import SBOMGenerationError
@@ -100,6 +101,12 @@ def gradle_init_script(spec_version: str) -> str:
     which reads like a classpath fault and is not one. And the plugin is
     published to the Gradle Plugin Portal, not Maven Central: Central's search
     index still answers 1.4.0 and does not carry 3.3.0 at all.
+
+    Every project gets a task named cyclonedxBom, and each writes a file. The
+    one of the project we were pointed at covers all its subprojects, so that
+    one is sent to a bom.json beside this script, where nothing else can be.
+    A composite build runs this script for its included builds as well; those
+    have a parent.
     """
     return f"""initscript {{
   repositories {{
@@ -108,10 +115,14 @@ def gradle_init_script(spec_version: str) -> str:
   }}
   dependencies {{ classpath "{gradle_plugin_coordinate()}" }}
 }}
+def bom = new File(initscript.sourceFile.parentFile, "bom.json")
 allprojects {{
   apply plugin: org.cyclonedx.gradle.CyclonedxPlugin
   tasks.withType(org.cyclonedx.gradle.BaseCyclonedxTask).configureEach {{
     schemaVersion = org.cyclonedx.Version.VERSION_{spec_version.replace(".", "")}
+  }}
+  if (gradle.parent == null && projectDir.canonicalFile == gradle.startParameter.currentDir.canonicalFile) {{
+    tasks.named("cyclonedxBom") {{ jsonOutput = bom }}
   }}
 }}
 """
@@ -213,9 +224,9 @@ def _run_build(cmd: list[str], tool_name: str, project_dir: Path, fallback: str,
 def _largest_bom(candidates: list[Path]) -> Path | None:
     """The document with the most components.
 
-    A multi-module build writes one per module, and the root project's own is
-    usually near-empty; picking the first would report a handful of components
-    for a project with hundreds.
+    A multi-module sbt build writes one per module, and the root project's own
+    is usually near-empty; picking the first would report a handful of
+    components for a project with hundreds.
     """
     import json
 
@@ -374,8 +385,10 @@ class CycloneDXMavenGenerator(_JvmGenerator):
             f"-DschemaVersion={spec_version}",
         ]
         logger.info(f"Running the CycloneDX Maven plugin in {project_dir.name}")
-        _run_build(cmd, "cyclonedx-maven", project_dir, wrapper["tool"], 2400)
         produced = project_dir / "target" / "bom.json"
+        # A pom.xml can send the document elsewhere; an older one must not stand in for it.
+        produced.unlink(missing_ok=True)
+        _run_build(cmd, "cyclonedx-maven", project_dir, wrapper["tool"], 2400)
         if produced.exists():
             shutil.copy(produced, output)
 
@@ -399,20 +412,19 @@ class CycloneDXGradleGenerator(_JvmGenerator):
     runtime = "gradle"
 
     def _run(self, project_dir: Path, output: Path, spec_version: str) -> None:
-        init_script = project_dir / ".sbomify-cyclonedx.init.gradle"
-        init_script.write_text(gradle_init_script(spec_version), encoding="utf-8")
         wrapper = _wrapper_spec("gradle", self.runtime)
         gradle = _wrapper_or(project_dir, wrapper)
-        try:
+        # Outside the checkout, so nothing is left in it and no document that
+        # was already there can be taken for this run's.
+        with tempfile.TemporaryDirectory(prefix="sbomify-gradle-") as scratch:
+            init_script = Path(scratch) / "sbomify-cyclonedx.init.gradle"
+            init_script.write_text(gradle_init_script(spec_version), encoding="utf-8")
             cmd = [gradle, "--no-daemon", "-I", str(init_script), "cyclonedxBom"]
             logger.info(f"Running the CycloneDX Gradle plugin in {project_dir.name}")
             _run_build(cmd, "cyclonedx-gradle", project_dir, wrapper["tool"], 2400)
-            found = _largest_bom(sorted(project_dir.rglob("*bom.json")))
-            if found:
-                shutil.copy(found, output)
-        finally:
-            # Never leave our scaffolding in someone's checkout.
-            init_script.unlink(missing_ok=True)
+            produced = Path(scratch) / "bom.json"
+            if produced.exists():
+                shutil.copy(produced, output)
 
 
 class CycloneDXSbtGenerator(_JvmGenerator):
@@ -436,14 +448,21 @@ class CycloneDXSbtGenerator(_JvmGenerator):
         injected.write_text(
             f'addSbtPlugin("com.github.sbt" % "sbt-sbom" % "{sbt_plugin_version()}")\n', encoding="utf-8"
         )
+
+        def documents() -> dict[Path, int]:
+            found = sorted(path for path in project_dir.rglob("*.bom.json") if path.is_file())
+            return {path: path.stat().st_mtime_ns for path in found}
+
         try:
             logger.info(f"Running the sbt-sbom plugin in {project_dir.name}")
+            before = documents()
             # "every", because the plugin sets its own default in each project.
             version_setting = f'set every bomSchemaVersion := "{spec_version}"'
             run_command(
                 ["sbt", "-batch", version_setting, "makeBom"], "cyclonedx-sbt", timeout=2400, cwd=str(project_dir)
             )
-            found = _largest_bom([p for p in sorted(project_dir.rglob("*.bom.json"))])
+            # makeBom always writes its file, so one that did not change is not from this run.
+            found = _largest_bom([path for path, written in documents().items() if before.get(path) != written])
             if found:
                 shutil.copy(found, output)
         finally:
