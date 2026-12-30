@@ -218,6 +218,10 @@ class ProjectConfig:
             return value
         if _depth > 20:
             raise _Unresolvable(f"{section}.{option} recurses")
+        return self._expand(section, value, _depth)
+
+    def _expand(self, section: str, value: str, _depth: int = 0) -> str:
+        """`value`, which an option of `section` holds, with interpolations expanded."""
 
         def expand(match: re.Match[str]) -> str:
             ref_section, ref_option = match.group(1), match.group(2)
@@ -251,15 +255,24 @@ class ProjectConfig:
             value = self._raw(section, option)
         return self.parse_multi_values(value) if value else []
 
-    def shown(self, value: str) -> str:
-        """`value` for a log line: only as far as the configuration spells it out.
+    def shown(self, section: str, option: str, value: str) -> str:
+        """`value`, one entry of an option, for a log line: as the configuration writes it.
 
         A `${sysenv.TOKEN}` in a library's URL is how PlatformIO documents
         access to a private repository. The expanded URL is needed to match
-        the library, and must not be printed.
+        the library, and must not be printed. The same goes for a variable
+        that names another option, which can come from any file that
+        `extra_configs` read. An entry spelled out under this option's own
+        name, as in a shared `[common] lib_deps`, is still named itself.
         """
-        written = (raw for section in self._parser.sections() for raw in self._parser[section].values())
-        return value if any(value in raw for raw in written) else "(an entry that contains a variable)"
+        for name in self._parser.sections():
+            raw = self._parser.get(name, option, fallback="")
+            if value == raw or value in self.parse_multi_values(raw):
+                return value
+        for item in self.parse_multi_values(self._raw(section, option) or ""):
+            if value in self.parse_multi_values(self._expand(section, item)):
+                return item
+        return "(an entry that contains a variable)"
 
     def get_dir(self, option: str) -> Path | None:
         """A `[platformio]` directory option, or None if it cannot be resolved."""
@@ -1057,7 +1070,8 @@ def _env_frameworks(config: ProjectConfig, env: str) -> tuple[str, list[Framewor
                 break
     if found is None:
         logger.info(
-            f"PlatformIO: platform {config.shown(platform_value)} for env:{env} is not installed; it is left out"
+            f"PlatformIO: platform {config.shown(section, 'platform', platform_value)} for env:{env} is not installed; "
+            "it is left out"
         )
         return name, []
     directory, metadata, platform = found
@@ -1237,8 +1251,9 @@ def resolve(ini_path: Path) -> Resolution:
         walk(reached)
         if unmatched:
             leftover = [library for library in installed if library not in reached]
+            shown = dict.fromkeys(config.shown(section, "lib_deps", entry) for entry in unmatched)
             logger.warning(
-                f"PlatformIO: env:{env} lib_deps {', '.join(map(config.shown, unmatched))} could not be matched to an "
+                f"PlatformIO: env:{env} lib_deps {', '.join(shown)} could not be matched to an "
                 f"installed library; keeping {len(leftover)} installed but unreached libraries rather than guess"
             )
             reached.extend(leftover)

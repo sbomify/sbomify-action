@@ -457,7 +457,22 @@ class TestAnUntrustedConfiguration:
         renamed = next(library for library in resolution.libraries if library.name == "Renamed")
         assert renamed.purl in resolution.direct
         assert "nobody/Absent@1.0.0" in caplog.text
-        assert "contains a variable" in caplog.text
+        assert "https://oauth2:${sysenv.LIBRARY_TOKEN}@git.example/team/missing.git" in caplog.text
+        assert "canary" not in caplog.text
+
+    def test_a_value_from_another_file_is_not_logged(self, tmp_path, caplog):
+        (tmp_path / "other.ini").write_text(
+            "[private]\npassword = canary\n\n[common]\nlib_deps = nobody/Absent@1.0.0\n"
+        )
+        ini = (
+            "[platformio]\nextra_configs = other.ini\n\n[env:cyd]\nplatform = ${private.password}\nlib_deps =\n"
+            "    ${private.password}\n    ${common.lib_deps}\n"
+        )
+        with caplog.at_level("DEBUG"):
+            resolve(_project(tmp_path, ini))
+
+        assert "platform ${private.password} for env:cyd is not installed" in caplog.text
+        assert "lib_deps ${private.password}, nobody/Absent@1.0.0 could not be matched" in caplog.text
         assert "canary" not in caplog.text
 
     @pytest.mark.parametrize("host", ["git.example/team", "github.com/team"])
