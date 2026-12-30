@@ -45,7 +45,8 @@ from ..protocol import SPDX_VERSIONS, FormatVersion, GenerationInput
 from ..result import GenerationResult
 from ..utils import convert_to_spdx, run_command
 
-#: All three plugins emit these; 1.6 is what the plugins default to.
+#: All three plugins emit these. Their own defaults differ, and sbt-sbom's moved
+#: to 1.7, so the version is always passed on.
 JVM_CYCLONEDX_VERSIONS = ("1.4", "1.5", "1.6")
 JVM_CYCLONEDX_DEFAULT = "1.6"
 
@@ -91,7 +92,7 @@ def sbt_plugin_version() -> str:
 #: which reads like a classpath fault and is not one. And the plugin is
 #: published to the Gradle Plugin Portal, not Maven Central: Central's search
 #: index still answers 1.4.0 and does not carry 3.3.0 at all.
-def gradle_init_script() -> str:
+def gradle_init_script(spec_version: str) -> str:
     """Applied through --init-script so the project's build files are never edited.
 
     Two details that cost real time. The class is CyclonedxPlugin with a
@@ -107,7 +108,12 @@ def gradle_init_script() -> str:
   }}
   dependencies {{ classpath "{gradle_plugin_coordinate()}" }}
 }}
-allprojects {{ apply plugin: org.cyclonedx.gradle.CyclonedxPlugin }}
+allprojects {{
+  apply plugin: org.cyclonedx.gradle.CyclonedxPlugin
+  tasks.withType(org.cyclonedx.gradle.BaseCyclonedxTask).configureEach {{
+    schemaVersion = org.cyclonedx.Version.VERSION_{spec_version.replace(".", "")}
+  }}
+}}
 """
 
 
@@ -282,7 +288,7 @@ class _JvmGenerator:
         allowed = JVM_SPDX_VERSIONS if input.output_format == "spdx" else JVM_CYCLONEDX_VERSIONS
         return not (input.spec_version and input.spec_version not in allowed)
 
-    def _run(self, project_dir: Path, output: Path) -> None:  # pragma: no cover - overridden
+    def _run(self, project_dir: Path, output: Path, spec_version: str) -> None:  # pragma: no cover - overridden
         raise NotImplementedError
 
     def generate(self, input: GenerationInput) -> GenerationResult:
@@ -299,7 +305,7 @@ class _JvmGenerator:
             # The JDK, and the build tool that drives the plugin.
             ensure_runtime("java")
             ensure_runtime(self.runtime)
-            self._run(project_dir, produced)
+            self._run(project_dir, produced, JVM_CYCLONEDX_DEFAULT if wants_spdx else spec_version)
             if wants_spdx:
                 if not produced.exists():
                     raise SBOMGenerationError(f"{self.name} produced no CycloneDX document to convert")
@@ -339,7 +345,7 @@ class CycloneDXMavenGenerator(_JvmGenerator):
     tool_name = "cyclonedx-maven"
     runtime = "maven"
 
-    def _run(self, project_dir: Path, output: Path) -> None:
+    def _run(self, project_dir: Path, output: Path, spec_version: str) -> None:
         wrapper = _wrapper_spec("maven", self.runtime)
         mvn = _wrapper_or(project_dir, wrapper)
         cmd = [
@@ -365,6 +371,7 @@ class CycloneDXMavenGenerator(_JvmGenerator):
             f"{maven_plugin_coordinate()}:makeAggregateBom",
             "-DoutputFormat=json",
             "-DoutputName=bom",
+            f"-DschemaVersion={spec_version}",
         ]
         logger.info(f"Running the CycloneDX Maven plugin in {project_dir.name}")
         _run_build(cmd, "cyclonedx-maven", project_dir, wrapper["tool"], 2400)
@@ -391,9 +398,9 @@ class CycloneDXGradleGenerator(_JvmGenerator):
     tool_name = "cyclonedx-gradle"
     runtime = "gradle"
 
-    def _run(self, project_dir: Path, output: Path) -> None:
+    def _run(self, project_dir: Path, output: Path, spec_version: str) -> None:
         init_script = project_dir / ".sbomify-cyclonedx.init.gradle"
-        init_script.write_text(gradle_init_script(), encoding="utf-8")
+        init_script.write_text(gradle_init_script(spec_version), encoding="utf-8")
         wrapper = _wrapper_spec("gradle", self.runtime)
         gradle = _wrapper_or(project_dir, wrapper)
         try:
@@ -420,7 +427,7 @@ class CycloneDXSbtGenerator(_JvmGenerator):
     tool_name = "cyclonedx-sbt"
     runtime = "sbt"
 
-    def _run(self, project_dir: Path, output: Path) -> None:
+    def _run(self, project_dir: Path, output: Path, spec_version: str) -> None:
         # sbt has no per-invocation plugin flag, so the plugin is dropped into
         # project/ and removed afterwards.
         plugin_dir = project_dir / "project"
@@ -431,7 +438,11 @@ class CycloneDXSbtGenerator(_JvmGenerator):
         )
         try:
             logger.info(f"Running the sbt-sbom plugin in {project_dir.name}")
-            run_command(["sbt", "-batch", "makeBom"], "cyclonedx-sbt", timeout=2400, cwd=str(project_dir))
+            # "every", because the plugin sets its own default in each project.
+            version_setting = f'set every bomSchemaVersion := "{spec_version}"'
+            run_command(
+                ["sbt", "-batch", version_setting, "makeBom"], "cyclonedx-sbt", timeout=2400, cwd=str(project_dir)
+            )
             found = _largest_bom([p for p in sorted(project_dir.rglob("*.bom.json"))])
             if found:
                 shutil.copy(found, output)

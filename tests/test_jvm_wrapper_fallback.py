@@ -178,9 +178,9 @@ def test_the_gradle_generator_declines_a_jarless_wrapper(tmp_path, monkeypatch, 
 
     calls: list[list[str]] = []
     monkeypatch.setattr(jvm, "run_command", lambda cmd, name, **kw: calls.append(list(cmd)))
-    monkeypatch.setattr(jvm, "gradle_init_script", lambda: "// init")
+    monkeypatch.setattr(jvm, "gradle_init_script", lambda _version: "// init")
 
-    jvm.CycloneDXGradleGenerator()._run(tmp_path, tmp_path / "out.json")
+    jvm.CycloneDXGradleGenerator()._run(tmp_path, tmp_path / "out.json", "1.6")
 
     assert calls and calls[0][0] == "gradle", f"used {calls[0][0] if calls else 'nothing'} instead of the pinned tool"
     assert not (tmp_path / ".sbomify-cyclonedx.init.gradle").exists(), "scaffolding left behind"
@@ -206,10 +206,10 @@ def test_the_init_script_is_removed_even_when_both_attempts_fail(tmp_path, monke
         raise SBOMGenerationError("no")
 
     monkeypatch.setattr(jvm, "run_command", always_fails)
-    monkeypatch.setattr(jvm, "gradle_init_script", lambda: "// init")
+    monkeypatch.setattr(jvm, "gradle_init_script", lambda _version: "// init")
 
     with pytest.raises(SBOMGenerationError):
-        jvm.CycloneDXGradleGenerator()._run(tmp_path, tmp_path / "out.json")
+        jvm.CycloneDXGradleGenerator()._run(tmp_path, tmp_path / "out.json", "1.6")
 
     assert attempts == [str(tmp_path / "gradlew"), "gradle"], f"expected both attempts, got {attempts}"
     assert not (tmp_path / ".sbomify-cyclonedx.init.gradle").exists()

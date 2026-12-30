@@ -18,7 +18,7 @@ from sbomify_action.serialization import (
     sanitize_spdx_licenses,
 )
 from sbomify_action.tool_checks import check_tool_for_input, format_no_tools_error
-from sbomify_action.validation import validate_sbom_file
+from sbomify_action.validation import detect_sbom_format_and_version, validate_sbom_file
 
 from .protocol import CYCLONEDX_VERSIONS, SPDX_VERSIONS, FormatVersion, GenerationInput, Generator
 from .result import GenerationResult
@@ -356,6 +356,39 @@ def _describes_nothing(result: GenerationResult) -> bool:
     return isinstance(components, list) and len(components) == 0
 
 
+def _at_the_written_version(result: GenerationResult, asked_for: str | None) -> GenerationResult:
+    """Hold a successful result to the version its document says it has.
+
+    A tool can write another version than it was told to: a pom.xml that
+    configures the plugin outranks our command line, and a tool's default
+    moves. When a version was asked for, that document is declined, so another
+    generator gets its turn and the run fails if none can. When none was, the
+    result carries the real version instead of the one we expected.
+    """
+    if not result.success or not result.output_file:
+        return result
+    try:
+        with open(result.output_file, encoding="utf-8") as handle:
+            _, written = detect_sbom_format_and_version(json.load(handle))
+    except Exception:  # noqa: BLE001 - an unreadable document is validation's to report
+        return result
+    if not written or written == result.spec_version:
+        return result
+    if not asked_for:
+        return replace(result, spec_version=written)
+    # Nothing later may mistake this for its own output.
+    os.unlink(result.output_file)
+    return GenerationResult.declined_result(
+        error_message=(
+            f"wrote {format_display_name(result.sbom_format)} {written} where {asked_for} was asked for; "
+            f"check whether the project's own build configuration sets the version"
+        ),
+        sbom_format=result.sbom_format,
+        spec_version=written,
+        generator_name=result.generator_name,
+    )
+
+
 class _DowngradeRefused(SBOMGenerationError):
     """Raised by strict mode to abort rather than silently downgrade.
 
@@ -534,11 +567,12 @@ class GeneratorRegistry:
         # _describes_nothing.
         empty: GenerationResult | None = None
         empty_from: str | None = None
+        empty_document = b""
         for index, generator in enumerate(generators):
             logger.info(f"Trying generator: {generator.name}")
             attempted_generators.append(generator.name)
             try:
-                result = generator.generate(input)
+                result = _at_the_written_version(generator.generate(input), input.spec_version)
                 if result.success and _describes_nothing(result):
                     # Always hand on, including from the last generator.
                     # Returning here instead would skip the block after the
@@ -548,6 +582,9 @@ class GeneratorRegistry:
                     # the first, highest-priority one recorded below.
                     if empty is None:
                         empty, empty_from = result, generator.name
+                        # The next generator writes to the same path.
+                        with open(str(result.output_file), "rb") as handle:
+                            empty_document = handle.read()
                     errors.append(f"{generator.name}: produced an SBOM with no components")
                     if remaining := [g.name for g in generators[index + 1 :]]:
                         logger.warning(
@@ -604,6 +641,8 @@ class GeneratorRegistry:
                 f"are not being read -- check that the file passed to LOCK_FILE is the one "
                 f"that declares them."
             )
+            with open(str(empty.output_file), "wb") as handle:
+                handle.write(empty_document)
             if validate and empty.output_file:
                 empty = self._validate_result(empty)
             return empty

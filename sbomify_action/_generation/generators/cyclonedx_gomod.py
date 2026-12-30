@@ -22,7 +22,7 @@ from ..protocol import SPDX_VERSIONS, FormatVersion, GenerationInput
 from ..result import GenerationResult
 from ..utils import convert_to_spdx, run_command
 
-#: Versions cyclonedx-gomod can emit via --spec-version.
+#: Versions cyclonedx-gomod can emit via -output-version.
 GOMOD_CYCLONEDX_VERSIONS = ("1.4", "1.5", "1.6")
 GOMOD_CYCLONEDX_DEFAULT = "1.6"
 
@@ -138,6 +138,7 @@ class CycloneDXGomodGenerator:
         # gomod writes CycloneDX; SPDX is converted from it.
         produced = output.with_suffix(".cyclonedx.json") if wants_spdx else output
         output_file_abs = str(produced)
+        tool_version = GOMOD_CYCLONEDX_DEFAULT if wants_spdx else spec_version
 
         try:
             ensure_runtime("cyclonedx-gomod")
@@ -148,12 +149,14 @@ class CycloneDXGomodGenerator:
                 "cyclonedx-gomod",
                 "mod",
                 "-json",
+                "-output-version",
+                tool_version,
                 "-output",
                 output_file_abs,
                 "-std",
                 str(project_dir),
             ]
-            logger.info(f"Running cyclonedx-gomod for {input.lock_file_name} (CycloneDX {spec_version})")
+            logger.info(f"Running cyclonedx-gomod for {input.lock_file_name} (CycloneDX {tool_version})")
             run_command(cmd, "cyclonedx-gomod", timeout=600, cwd=str(project_dir))
             if wants_spdx:
                 if not produced.exists():

@@ -9,14 +9,16 @@ passed to the tool, and reported back as if it had been.
 from __future__ import annotations
 
 import json
+import re
 import shutil
 from pathlib import Path
 
 import pytest
 
-from sbomify_action._generation import create_default_registry, utils
+from sbomify_action._generation import GeneratorRegistry, create_default_registry, utils
 from sbomify_action._generation.generators import cyclonedx_cargo, cyclonedx_gomod, cyclonedx_jvm
-from sbomify_action._generation.protocol import CYCLONEDX_VERSIONS, SPDX_VERSIONS, GenerationInput
+from sbomify_action._generation.protocol import CYCLONEDX_VERSIONS, SPDX_VERSIONS, FormatVersion, GenerationInput
+from sbomify_action._generation.result import GenerationResult
 
 PROJECTS = Path(__file__).parent / "test-data" / "projects"
 
@@ -65,3 +67,140 @@ def test_a_converted_document_has_the_version_that_was_asked_for(tmp_path, monke
     utils.convert_to_spdx(source, tmp_path / "out.json", tmp_path, spec_version)
 
     assert json.loads((tmp_path / "out.json").read_text())["spdxVersion"] == f"SPDX-{spec_version}"
+
+
+def _document(version: str, *, empty: bool = False) -> str:
+    components = [] if empty else [{"type": "library", "name": "left-pad", "version": "1.0.0"}]
+    return json.dumps(
+        {"bomFormat": "CycloneDX", "specVersion": version, "version": 1, "metadata": {}, "components": components}
+    )
+
+
+def _fake_build_tool(cmd, name, cwd=None, **_kwargs):
+    """Write what the real tool writes: its own default unless told a version."""
+    project = Path(cwd)
+    line = " ".join(cmd)
+    if name == "cyclonedx-gomod":
+        told, default = re.search(r"-output-version (\S+)", line), "1.6"
+        written = Path(cmd[cmd.index("-output") + 1])
+    elif name == "cyclonedx-maven":
+        told, default = re.search(r"-DschemaVersion=(\S+)", line), "1.6"
+        written = project / "target" / "bom.json"
+    elif name == "cyclonedx-gradle":
+        script = Path(cmd[cmd.index("-I") + 1]).read_text()
+        told, default = re.search(r"schemaVersion = org\.cyclonedx\.Version\.VERSION_(\d+)", script), "1.6"
+        written = project / "build" / "reports" / "cyclonedx" / "bom.json"
+    else:
+        told, default = re.search(r'set every bomSchemaVersion := "([^"]+)"', line), "1.7"
+        written = project / "target" / "demo-1.0.bom.json"
+    written.parent.mkdir(parents=True, exist_ok=True)
+    version = told.group(1) if told else default
+    written.write_text(_document(version if "." in version else f"{version[0]}.{version[1:]}"))
+
+
+@pytest.fixture
+def fake_tools(monkeypatch):
+    for module in (cyclonedx_jvm, cyclonedx_gomod):
+        monkeypatch.setattr(module, "ensure_runtime", lambda name: None)
+        monkeypatch.setattr(module, "run_command", _fake_build_tool)
+    monkeypatch.setattr(cyclonedx_jvm, "bundle_wrappers", lambda provider: {})
+    monkeypatch.setattr(cyclonedx_jvm, "bundle_plugin_version", lambda provider, name: "9.9.9")
+
+
+BUILD_TOOLS = [
+    (cyclonedx_jvm.CycloneDXMavenGenerator, "pom.xml"),
+    (cyclonedx_jvm.CycloneDXGradleGenerator, "build.gradle"),
+    (cyclonedx_jvm.CycloneDXSbtGenerator, "build.sbt"),
+    (cyclonedx_gomod.CycloneDXGomodGenerator, "go.mod"),
+]
+
+
+@pytest.mark.parametrize("asked_for", [None, "1.4", "1.5", "1.6"])
+@pytest.mark.parametrize(("generator", "build_file"), BUILD_TOOLS)
+def test_the_tool_is_told_the_version(fake_tools, tmp_path, generator, build_file, asked_for):
+    output = tmp_path / "out.json"
+    result = generator().generate(
+        GenerationInput(lock_file=str(tmp_path / build_file), output_file=str(output), spec_version=asked_for)
+    )
+    assert result.success, result.error_message
+    assert json.loads(output.read_text())["specVersion"] == result.spec_version == (asked_for or "1.6")
+
+
+@pytest.mark.parametrize(("generator", "build_file"), BUILD_TOOLS)
+def test_an_spdx_version_is_not_passed_to_a_cyclonedx_tool(fake_tools, tmp_path, monkeypatch, generator, build_file):
+    converted = {}
+
+    def convert(cyclonedx, output, _cwd, spec_version):
+        converted.update(source=json.loads(cyclonedx.read_text())["specVersion"], target=spec_version)
+        output.write_text("{}")
+
+    for module in (cyclonedx_jvm, cyclonedx_gomod):
+        monkeypatch.setattr(module, "convert_to_spdx", convert)
+    result = generator().generate(
+        GenerationInput(
+            lock_file=str(tmp_path / build_file),
+            output_file=str(tmp_path / "out.json"),
+            output_format="spdx",
+            spec_version="2.2",
+        )
+    )
+    assert result.success, result.error_message
+    assert converted == {"source": "1.6", "target": "2.2"}
+
+
+class _Writes:
+    """A generator that claims every version and writes the one it likes."""
+
+    supported_formats = [FormatVersion("cyclonedx", CYCLONEDX_VERSIONS, "1.6")]
+
+    def __init__(self, name: str, priority: int, version: str | None, *, empty: bool = False) -> None:
+        self.name, self.priority, self.version, self.empty = name, priority, version, empty
+
+    def supports(self, _input: GenerationInput) -> bool:
+        return True
+
+    def generate(self, input: GenerationInput) -> GenerationResult:
+        output = Path(input.output_file)
+        if self.version:
+            output.write_text(_document(self.version, empty=self.empty))
+        outcome = GenerationResult.success_result if output.exists() else GenerationResult.failure_result
+        first = str(output) if output.exists() else "wrote nothing"
+        return outcome(first, "cyclonedx", input.spec_version or "1.6", self.name)
+
+
+def _generate(tmp_path: Path, monkeypatch, asked_for: str | None, *generators: _Writes) -> GenerationResult:
+    # As in our image, where a broken generator ends the run.
+    monkeypatch.setenv("SBOMIFY_IN_CONTAINER", "1")
+    registry = GeneratorRegistry()
+    for generator in generators:
+        registry.register(generator)
+    return registry.generate(
+        GenerationInput(lock_file="pom.xml", output_file=str(tmp_path / "out.json"), spec_version=asked_for)
+    )
+
+
+def test_another_version_than_asked_for_goes_to_the_next_generator(tmp_path, monkeypatch):
+    result = _generate(tmp_path, monkeypatch, "1.5", _Writes("stubborn", 10, "1.6"), _Writes("obedient", 20, "1.5"))
+    assert (result.success, result.generator_name, result.spec_version) == (True, "obedient", "1.5")
+    assert json.loads((tmp_path / "out.json").read_text())["specVersion"] == "1.5"
+
+
+def test_another_version_than_asked_for_fails_when_nobody_can(tmp_path, monkeypatch):
+    # The second one writes nothing: the first one's document must not pass for its own.
+    result = _generate(tmp_path, monkeypatch, "1.5", _Writes("stubborn", 10, "1.6"), _Writes("broken", 20, None))
+    assert not result.success
+    assert "wrote CycloneDX 1.6 where 1.5 was asked for" in result.error_message
+
+
+def test_a_refused_version_does_not_take_an_empty_document_along(tmp_path, monkeypatch):
+    """A project without dependencies is entitled to the empty document it got."""
+    result = _generate(
+        tmp_path, monkeypatch, "1.5", _Writes("empty", 10, "1.5", empty=True), _Writes("stubborn", 20, "1.6")
+    )
+    assert (result.success, result.generator_name) == (True, "empty")
+    assert json.loads((tmp_path / "out.json").read_text())["specVersion"] == "1.5"
+
+
+def test_a_version_nobody_asked_for_is_reported_as_it_is(tmp_path, monkeypatch):
+    result = _generate(tmp_path, monkeypatch, None, _Writes("modern", 10, "1.7"))
+    assert (result.success, result.spec_version, result.validation_error) == (True, "1.7", None)
