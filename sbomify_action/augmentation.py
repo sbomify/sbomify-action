@@ -30,6 +30,7 @@ Version support:
     - SPDX: 2.2, 2.3
 """
 
+import copy
 import os
 import re
 from pathlib import Path
@@ -1738,6 +1739,9 @@ def augment_spdx3_sbom(
     if doc:
         doc.element.append(tool_id)
         if doc.creation_info and tool_id not in doc.creation_info.created_using:
+            # A copy of its own. Elements that point at one CreationInfo share
+            # the object, and the action did not take part in creating those.
+            doc.creation_info = copy.deepcopy(doc.creation_info)
             doc.creation_info.created_using.append(tool_id)
     logger.info("Added sbomify as processing tool")
 

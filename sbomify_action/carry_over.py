@@ -87,17 +87,18 @@ def _carry_list(original: list[Any], before: list[Any], after: list[Any]) -> lis
     removed, added = was - now, now - was
     result = original
     if removed:
-        result = []
         # ponytail: compares every item with every other when the model rewrote
         # them all. These lists are short; index them if one is not.
-        for item in original:
-            written_as = _written_as(item, before)
-            if written_as is None or (written_as in removed and written_as in now):
-                # It may be the item that was removed. Leaving out something
-                # the model cannot hold is better than bringing that one back.
-                return after
-            if written_as not in removed:
-                result.append(item)
+        written_as = [_written_as(item, before) for item in original]
+        gone = sum(written in removed for written in written_as)
+        # An item the model spells differently can only be told apart from the
+        # removed ones by counting: every other item has to be accounted for.
+        counted = len(original) == len(before) and gone == removed.total()
+        if (None in written_as and not counted) or not removed.keys() <= set(written_as) - now.keys():
+            # It may be the item that was removed. Leaving out something the
+            # model cannot hold is better than bringing that one back.
+            return after
+        result = [item for item, written in zip(original, written_as) if written not in removed]
     extra = []
     for item in after:
         if added[_frozen(item)] > 0:

@@ -15,6 +15,7 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
+from spdx_tools.spdx3.model.software import SoftwarePurpose
 
 from sbomify_action._enrichment.registry import SourceRegistry
 from sbomify_action._hash_enrichment.enricher import enrich_sbom_with_hashes
@@ -24,6 +25,7 @@ from sbomify_action.carry_over import carry_over
 from sbomify_action.cli.main import _apply_sbom_name_override, _apply_sbom_version_override, _write_final_output
 from sbomify_action.enrichment import enrich_sbom
 from sbomify_action.serialization import load_cyclonedx_bom, serialize_cyclonedx_bom
+from sbomify_action.spdx3 import get_spdx3_root_package, parse_spdx3_data, parse_spdx3_file, write_spdx3_file
 from sbomify_action.validation import validate_sbom_data
 
 TEST_DATA = Path(__file__).parent / "test-data"
@@ -107,9 +109,16 @@ def _add_hashes(path: Path) -> None:
 
 
 def _override_with_the_same(path: Path) -> None:
-    component = _read(path).get("metadata", {}).get("component", {})
-    _apply_sbom_version_override(str(path), MagicMock(component_version=component.get("version")))
-    _apply_sbom_name_override(str(path), MagicMock(component_name=component.get("name")))
+    document = _read(path)
+    if "@graph" in document:
+        name = next(e.get("name") for e in document["@graph"] if e["type"] == "SpdxDocument")
+        root = get_spdx3_root_package(parse_spdx3_data(document))
+        version = root.package_version if root else None
+    else:
+        component = document.get("metadata", {}).get("component", {})
+        name, version = component.get("name"), component.get("version")
+    _apply_sbom_version_override(str(path), MagicMock(component_version=version))
+    _apply_sbom_name_override(str(path), MagicMock(component_name=name))
 
 
 def _finalize(path: Path) -> None:
@@ -156,7 +165,13 @@ def _unchanged(document: dict[str, Any], step: Step, allowed: set[str], tmp_path
     path.write_text(json.dumps(document), encoding="utf-8")
     step(path)
     result = _read(path)
-    damaged, added = differences(document, result)
+    if step is _augment and "@graph" in document:
+        # The document gets a CreationInfo of its own, because it alone names
+        # the action. Whether one is pointed at or spelled out says nothing.
+        document, compared = _with_creation_info_inline(document), _with_creation_info_inline(result)
+    else:
+        compared = result
+    damaged, added = differences(document, compared)
     assert damaged == []
     assert set(added) <= allowed
     return result
@@ -279,6 +294,160 @@ def test_an_edit_leaves_the_rest_alone(version):
     del expected["components"][0]["purl"]
     del expected["dependencies"][0]["dependsOn"]
     assert result == expected
+
+
+# --- SPDX 3 ----------------------------------------------------------------
+
+
+def _parse_and_write_spdx3(path: Path) -> None:
+    write_spdx3_file(parse_spdx3_file(str(path)), str(path))
+
+
+SPDX3_STEPS: dict[Step, set[str]] = {
+    _parse_and_write_spdx3: set(),
+    _override_with_the_same: set(),
+    # The action names itself as a tool the document was made with.
+    _augment: {
+        ".@graph[]",
+        ".@graph[].element[]",
+        ".@graph[].creationInfo.createdUsing[]",
+        ".@graph[].software_packageUrl",
+    },
+    _enrich: set(),
+    _finalize: set(),
+}
+
+
+def _with_creation_info_inline(document: dict[str, Any]) -> dict[str, Any]:
+    document = copy.deepcopy(document)
+    by_id = {e["@id"]: {k: v for k, v in e.items() if k != "@id"} for e in document["@graph"] if "@id" in e}
+    for element in document["@graph"]:
+        if isinstance(element.get("creationInfo"), str):
+            element["creationInfo"] = copy.deepcopy(by_id[element["creationInfo"]])
+    return document
+
+
+def _spdx3_with_everything() -> dict[str, Any]:
+    """A valid 3.0.1 document that uses what spdx-tools 0.8.5 has no field for."""
+    document = _read(TEST_DATA / "spdx3_conformant.json")
+    graph = document["@graph"]
+    by_type = {element["type"]: element for element in graph}
+
+    by_type["SpdxDocument"]["import"] = [
+        {"type": "ExternalMap", "externalSpdxId": "urn:other:pkg", "locationHint": "https://other.test/sbom.json"}
+    ]
+    by_type["SpdxDocument"]["namespaceMap"] = [
+        {"type": "NamespaceMap", "prefix": "acme", "namespace": "https://acme.test/"}
+    ]
+    package = by_type["software_Package"]
+    package["externalIdentifier"] = [
+        {
+            "type": "ExternalIdentifier",
+            "externalIdentifierType": "packageUrl",
+            "identifier": "pkg:pypi/my-app@1.2.3",
+            "identifierLocator": ["https://pypi.org/project/my-app/"],
+            "issuingAuthority": "PyPI",
+        }
+    ]
+    package["externalRef"].append({"type": "ExternalRef", "externalRefType": "privacyAssessment", "locator": ["x"]})
+    package["verifiedUsing"] = [
+        {"type": "Hash", "algorithm": algorithm, "hashValue": "a" * 64, "comment": "from the release page"}
+        for algorithm in ("sha3_256", "sha3_512", "blake2b256", "crystalsKyber", "adler32")
+    ]
+    graph.append(
+        {
+            "type": "software_File",
+            "spdxId": "urn:acme:dir",
+            "creationInfo": "_:creationinfo",
+            "name": "src",
+            "software_fileKind": "directory",
+            "contentType": "text/plain",
+        }
+    )
+    graph.append(
+        {
+            "type": "Relationship",
+            "spdxId": "urn:acme:rel3",
+            "creationInfo": "_:creationinfo",
+            "relationshipType": "contains",
+            "from": "urn:acme:pkg1",
+            "to": ["urn:acme:dir"],
+            "completeness": "incomplete",
+            "startTime": "2024-01-01T00:00:00Z",
+            "endTime": "2025-01-01T00:00:00Z",
+        }
+    )
+    return document
+
+
+@pytest.mark.parametrize("step", SPDX3_STEPS, ids=_id)
+@pytest.mark.parametrize("name", ["spdx3_conformant", "spdx3_minimal", "spdx3_multi_type"])
+def test_a_real_spdx3_file_survives_every_step(name, step, tmp_path):
+    _unchanged(_read(TEST_DATA / f"{name}.json"), step, SPDX3_STEPS[step], tmp_path)
+
+
+@pytest.mark.parametrize("step", SPDX3_STEPS, ids=_id)
+def test_what_the_spdx3_model_has_no_field_for_survives_every_step(step, tmp_path):
+    document = _spdx3_with_everything()
+    assert validate_sbom_data(document, "spdx", "3.0.1").valid
+
+    result = _unchanged(document, step, SPDX3_STEPS[step], tmp_path)
+
+    assert validate_sbom_data(result, "spdx", "3.0.1").valid
+
+
+def test_augmenting_does_not_claim_to_have_made_the_elements(tmp_path):
+    document = _spdx3_with_everything()
+
+    result = _unchanged(document, _augment, SPDX3_STEPS[_augment], tmp_path)
+
+    before = {e.get("spdxId"): e for e in document["@graph"]}
+    changed = [e["type"] for e in result["@graph"] if e != before.get(e.get("spdxId"), e)]
+    assert changed == ["SpdxDocument"]
+
+
+def test_an_edit_to_an_spdx3_document_leaves_the_rest_alone(tmp_path):
+    document = _spdx3_with_everything()
+    payload = parse_spdx3_data(copy.deepcopy(document))
+    package = get_spdx3_root_package(payload)
+    package.summary = "An app"
+    package.download_location = None
+    package.verified_using = package.verified_using[1:]
+    package.primary_purpose = SoftwarePurpose.APPLICATION
+
+    write_spdx3_file(payload, str(tmp_path / "sbom.json"))
+
+    expected = next(e for e in document["@graph"] if e["type"] == "software_Package")
+    expected["summary"] = "An app"
+    del expected["software_downloadLocation"]
+    del expected["verifiedUsing"][0]
+    expected["software_primaryPurpose"] = "application"
+    assert _read(tmp_path / "sbom.json") == document
+
+
+@pytest.mark.parametrize(
+    ("spelled", "spec"),
+    [
+        ("sha3256", "sha3_256"),
+        ("sha3512", "sha3_512"),
+        ("blake2B256", "blake2b256"),
+        ("crystalsKyber", "crystalsKyber"),
+    ],
+)
+def test_a_hash_algorithm_is_spelled_the_way_the_spec_does(spelled, spec, tmp_path):
+    """spdx-tools writes the first, which the schema refuses, and so did the action."""
+    document = _spdx3_with_everything()
+    package = next(e for e in document["@graph"] if e["type"] == "software_Package")
+    package["verifiedUsing"] = [{"type": "Hash", "algorithm": spelled, "hashValue": "a" * 64}]
+    payload = parse_spdx3_data(document)
+    # Minted rather than carried over, so that it is the model that spells it.
+    payload.arrived = None
+
+    write_spdx3_file(payload, str(tmp_path / "sbom.json"))
+
+    result = _read(tmp_path / "sbom.json")
+    package = next(e for e in result["@graph"] if e["type"] == "software_Package")
+    assert package["verifiedUsing"][0]["algorithm"] == spec
 
 
 # --- signatures ------------------------------------------------------------
