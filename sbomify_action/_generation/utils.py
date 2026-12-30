@@ -1,5 +1,6 @@
 """Shared utilities for SBOM generation."""
 
+import hashlib
 import os
 import re
 import shutil
@@ -325,7 +326,10 @@ def _log_error_grouped(command_name: str, output: str, message: str) -> None:
         import sentry_sdk
 
         with sentry_sdk.new_scope() as scope:
-            scope.fingerprint = ["tool-error", command_name, error_signature(output)]
+            # Sentry receives the fingerprint, and the signature is a line of the
+            # tool's output. A hash of it groups just as well.
+            signature = hashlib.sha256(error_signature(output).encode()).hexdigest()[:16]
+            scope.fingerprint = ["tool-error", command_name, signature]
             logger.error(message)
             logged = True
     except Exception:  # noqa: BLE001 - deliberately broad; see above

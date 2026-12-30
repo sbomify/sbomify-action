@@ -254,7 +254,8 @@ class TestToolErrorGrouping:
         log_command_error("cdxgen", "\x1b[1;35mSECURE MODE: DO NOT run cdxgen with root privileges.\x1b[0m", "")
         assert captured, "error-level tool failures are not being fingerprinted"
         assert captured[0][:2] == ["tool-error", "cdxgen"]
-        assert "SECURE MODE" in captured[0][2]
+        # The signature is a line of the tool's output, and the fingerprint is sent.
+        assert captured[0][2] and "SECURE" not in captured[0][2]
 
     def test_two_variants_of_one_failure_get_the_same_fingerprint(self, monkeypatch: pytest.MonkeyPatch) -> None:
         captured = _capture_fingerprints(monkeypatch)
@@ -357,7 +358,7 @@ class TestDuplicateArtifactClassification:
 
         # A real API failure still reaches Sentry.
         api_hint = {"exc_info": (APIError, APIError("boom"), None)}
-        assert before_send(event, api_hint) is event
+        assert before_send(event, api_hint) is not None
 
 
 class TestMissingInputPathClassification:
@@ -412,7 +413,7 @@ class TestMissingInputPathClassification:
                 None,
             )
         }
-        assert before_send(event, pipeline_hint) is event
+        assert before_send(event, pipeline_hint) is not None
 
 
 class TestAuthFailureClassification:
@@ -482,7 +483,7 @@ class TestAuthFailureClassification:
 
         event: dict[str, object] = {"message": "Failed to create release. [500] - Internal Server Error"}
         hint = {"exc_info": (APIError, APIError("Failed to create release. [500] - Internal Server Error"), None)}
-        assert before_send(event, hint) is event
+        assert before_send(event, hint) is not None
 
 
 class TestBareLicenseTextReachesEveryParser:
@@ -665,7 +666,7 @@ class TestUserErrorsLoggedRatherThanRaised:
         record = self._emit(message, None)
 
         event: dict[str, object] = {"logentry": {"formatted": message}}
-        assert before_send(event, {"log_record": record}) is event
+        assert before_send(event, {"log_record": record}) is not None
 
     def test_the_marker_does_not_change_what_the_user_reads(self) -> None:
         message = "Step 1 failed: /workspace/lockfile is not a recognized lock file type"

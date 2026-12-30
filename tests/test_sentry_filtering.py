@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import sentry_sdk
 
+from sbomify_action._generation.utils import log_command_error
 from sbomify_action.cli.main import SBOMIFY_VERSION, initialize_sentry
 from sbomify_action.exceptions import (
     ConfigurationError,
@@ -675,6 +676,55 @@ class TestSentryFiltering(unittest.TestCase):
         client.flush()
         sent = [item.type for envelope in client.transport.envelopes for item in envelope.items]
         self.assertNotIn("log", sent)
+
+    def _sent(self) -> tuple[list[dict], str]:
+        """Every event of this test, and all that went out as one string."""
+        client = sentry_sdk.get_client()
+        client.flush()
+        envelopes = client.transport.envelopes
+        events = [item.get_event() for envelope in envelopes for item in envelope.items]
+        return [event for event in events if event], "".join(repr(envelope.serialize()) for envelope in envelopes)
+
+    def test_nothing_from_the_scanned_project_is_sent(self):
+        """Command line, tool output, error text and earlier log lines can all hold secrets."""
+        argv = ["sbomify-action", "--token", "canary-argv"]
+        with patch("sys.argv", argv), patch("socket.gethostname", return_value="canary-host"):
+            clear_sentry_state()
+            initialize_sentry()
+
+            logger = logging.getLogger("sbomify_action")
+            logger.info("canary-breadcrumb")
+            log_command_error("cdxgen", "npm error //registry.example/:_authToken=canary-stderr", "canary-stdout")
+            logger.error("Failed to read %s", "canary-log", extra={"detail": "canary-extra"})
+            try:
+                try:
+                    raise ValueError("canary-cause")
+                except ValueError as cause:
+                    raise SBOMGenerationError("canary-exception") from cause
+            except SBOMGenerationError:
+                logger.exception("canary-logged")
+                sentry_sdk.capture_exception()
+
+        events, sent = self._sent()
+        self.assertNotIn("canary", sent)
+        self.assertNotIn(os.getcwd(), sent)
+
+        # What is left still says which failure it was, and where.
+        tool, log, exception = events
+        self.assertEqual(tool["logentry"], {"message": "cdxgen failed"})
+        self.assertEqual(tool["fingerprint"][:2], ["tool-error", "cdxgen"])
+        self.assertIn("test_nothing_from_the_scanned_project_is_sent", log["logentry"]["message"])
+        self.assertEqual([v["type"] for v in exception["exception"]["values"]], ["ValueError", "SBOMGenerationError"])
+        frame = exception["exception"]["values"][-1]["stacktrace"]["frames"][-1]
+        self.assertEqual(frame["function"], "test_nothing_from_the_scanned_project_is_sent")
+        self.assertGreater(frame["lineno"], 0)
+        self.assertEqual(exception["tags"]["action.version"], SBOMIFY_VERSION)
+
+    def test_requests_carry_no_tracing_headers(self):
+        """The SDK's defaults add its own headers to every request, whoever it goes to."""
+        clear_sentry_state()
+        initialize_sentry()
+        self.assertNotIn("stdlib", sentry_sdk.get_client().integrations)
 
     @patch.dict(os.environ, {"TELEMETRY": "false"}, clear=True)
     def test_sentry_telemetry_disabled(self):
