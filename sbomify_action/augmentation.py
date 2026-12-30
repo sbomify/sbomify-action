@@ -74,6 +74,7 @@ from .serialization import (
     get_spdx_root_package,
     link_root_dependencies,
     load_cyclonedx_bom,
+    purl_at_version,
     restore_spdx_document_describes,
     sanitize_dependency_graph,
     sanitize_spdx_json_file,
@@ -231,14 +232,7 @@ def _update_component_purl_version(component: Component, new_version: str) -> bo
             return False
 
         # Create new PURL with updated version, preserving all other fields
-        new_purl = PackageURL(
-            type=old_purl.type,
-            namespace=old_purl.namespace,
-            name=old_purl.name,
-            version=new_version,
-            qualifiers=old_purl.qualifiers,
-            subpath=old_purl.subpath,
-        )
+        new_purl = purl_at_version(old_purl, new_version)
         component.purl = new_purl
         logger.debug(f"Updated component PURL version: {old_purl} -> {new_purl}")
 
@@ -267,14 +261,7 @@ def _update_spdx_package_purl_version(package: Package, new_version: str) -> boo
         if ref.reference_type == "purl":
             try:
                 old_purl = PackageURL.from_string(ref.locator)
-                new_purl = PackageURL(
-                    type=old_purl.type,
-                    namespace=old_purl.namespace,
-                    name=old_purl.name,
-                    version=new_version,
-                    qualifiers=old_purl.qualifiers,
-                    subpath=old_purl.subpath,
-                )
+                new_purl = purl_at_version(old_purl, new_version)
                 old_locator = ref.locator
                 ref.locator = str(new_purl)
                 logger.debug(f"Updated SPDX package PURL version: {old_locator} -> {ref.locator}")
@@ -1827,16 +1814,7 @@ def augment_spdx3_sbom(
         if root_pkg.package_url:
             try:
                 old_purl = PackageURL.from_string(root_pkg.package_url)
-                root_pkg.package_url = str(
-                    PackageURL(
-                        type=old_purl.type,
-                        namespace=old_purl.namespace,
-                        name=old_purl.name,
-                        version=component_version,
-                        qualifiers=old_purl.qualifiers,
-                        subpath=old_purl.subpath,
-                    )
-                )
+                root_pkg.package_url = str(purl_at_version(old_purl, component_version))
                 logger.debug(f"Updated SPDX 3 package PURL version: {old_purl} -> {root_pkg.package_url}")
             except Exception as e:
                 logger.warning(f"Failed to update SPDX 3 package PURL version: {e}")

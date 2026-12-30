@@ -151,6 +151,10 @@ def _extract_component_info_from_purl(
 _DOUBLE_ENCODED_AT_PATTERN = re.compile(r"(%40){2,}")  # %40%40... → %40
 _DOUBLE_AT_PATTERN = re.compile(r"@@+")  # @@... → @
 
+# A content digest, "sha256:<hex>", the way OCI writes one. Not a Debian version
+# with an epoch, which has a colon too.
+_DIGEST_PATTERN = re.compile(r"[a-z][a-z0-9+._-]*:[0-9a-fA-F]{32,}")
+
 
 def normalize_purl(purl_str: str | None) -> tuple[str | None, bool]:
     """
@@ -191,6 +195,20 @@ def normalize_purl(purl_str: str | None) -> tuple[str | None, bool]:
         logger.debug(f"Normalized PURL: {original} → {normalized}")
 
     return normalized, was_modified
+
+
+def purl_at_version(purl: PackageURL, version: str) -> PackageURL:
+    """*purl* with its version replaced, where a release version can stand there.
+
+    The version of an image PURL is the digest of the image. That is the whole
+    identity of the thing described, and a release version in its place names an
+    image that does not exist. A PURL that states no version does not gain one,
+    for the same reason: an image PURL without a digest would then appear to
+    have one. The release version has a field of its own in every format.
+    """
+    if not purl.version or _DIGEST_PATTERN.fullmatch(purl.version):
+        return purl
+    return PackageURL(**{**purl._asdict(), "version": version})
 
 
 def _is_invalid_purl(purl_str: str | None) -> tuple[bool, str]:

@@ -76,6 +76,7 @@ from ..serialization import (
     _fix_purl_encoding_bugs_in_json,
     get_spdx_json_root_package,
     load_cyclonedx_bom,
+    purl_at_version,
     sanitize_spdx_licenses,
     serialize_cyclonedx_bom,
 )
@@ -2986,15 +2987,7 @@ def _update_spdx_json_purl_version(package_json: dict[str, Any], new_version: st
         if ref.get("referenceType") == "purl":
             try:
                 old_purl = PackageURL.from_string(ref.get("referenceLocator", ""))
-                new_purl = PackageURL(
-                    type=old_purl.type,
-                    namespace=old_purl.namespace,
-                    name=old_purl.name,
-                    version=new_version,
-                    qualifiers=old_purl.qualifiers,
-                    subpath=old_purl.subpath,
-                )
-                ref["referenceLocator"] = str(new_purl)
+                ref["referenceLocator"] = str(purl_at_version(old_purl, new_version))
                 logger.debug(f"Updated SPDX package PURL version in JSON: {old_purl} -> {ref['referenceLocator']}")
                 return True
             except Exception as e:
