@@ -2987,7 +2987,10 @@ def _update_spdx_json_purl_version(package_json: dict[str, Any], new_version: st
         if ref.get("referenceType") == "purl":
             try:
                 old_purl = PackageURL.from_string(ref.get("referenceLocator", ""))
-                ref["referenceLocator"] = str(purl_at_version(old_purl, new_version))
+                new_purl = purl_at_version(old_purl, new_version)
+                if new_purl != old_purl:
+                    # Otherwise it stays as it is spelled, `sha256%3A` included.
+                    ref["referenceLocator"] = str(new_purl)
                 logger.debug(f"Updated SPDX package PURL version in JSON: {old_purl} -> {ref['referenceLocator']}")
                 return True
             except Exception as e:

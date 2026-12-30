@@ -22,7 +22,10 @@ from license_expression import ExpressionError, Licensing, get_spdx_licensing
 if TYPE_CHECKING:
     from cyclonedx.model.component import Component
 from packageurl import PackageURL
+from spdx_tools.spdx.document_utils import create_document_without_duplicates
+from spdx_tools.spdx.jsonschema.document_converter import DocumentConverter
 from spdx_tools.spdx.model import Document, Package, RelationshipType  # type: ignore[attr-defined]
+from spdx_tools.spdx.parser.parse_anything import parse_file as spdx_parse_file
 
 from .carry_over import carry_over
 from .console import get_transformation_tracker
@@ -504,6 +507,53 @@ def restore_spdx_document_describes(file_path: str) -> int:
         return 0
 
     return added_count
+
+
+def load_spdx_document(file_path: str) -> Document:
+    """Read an SPDX 2 file, remembering what the model has no field for.
+
+    Write it back with :func:`write_spdx_document`.
+    """
+    document: Document = spdx_parse_file(file_path)
+    with open(file_path, encoding="utf-8") as f:
+        arrived = json.load(f)
+    if arrived["spdxVersion"] == "SPDX-2.2":
+        # The hyphen is 2.3's. 2.2 does not allow it, and is often given it.
+        _respell_categories(arrived, "-", "_")
+    document._carried = (arrived, _spdx_as_modelled(document))  # type: ignore[attr-defined]
+    return document
+
+
+def write_spdx_document(document: Document, file_path: str) -> None:
+    """Write an SPDX 2 document as JSON.
+
+    One that came from :func:`load_spdx_document` is the document that was read
+    with the edits applied to it. Anything else is what the model can write.
+    """
+    data = _spdx_as_modelled(document)
+    carried: tuple[dict[str, Any], dict[str, Any]] | None = getattr(document, "_carried", None)
+    if carried:
+        data = carry_over(*carried, data)
+    with open(file_path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    sanitize_spdx_json_file(file_path)
+    restore_spdx_document_describes(file_path)
+
+
+def _spdx_as_modelled(document: Document) -> dict[str, Any]:
+    data: dict[str, Any] = DocumentConverter().convert(  # type: ignore[no-untyped-call]
+        create_document_without_duplicates(document)
+    )
+    if data["spdxVersion"] != "SPDX-2.2":
+        _respell_categories(data, "_", "-")
+    return data
+
+
+def _respell_categories(data: dict[str, Any], old: str, new: str) -> None:
+    """Spell PACKAGE-MANAGER and PERSISTENT-ID the way the version of the document does."""
+    for package in data.get("packages", []):
+        for ref in package.get("externalRefs", []):
+            ref["referenceCategory"] = ref["referenceCategory"].replace(old, new)
 
 
 def get_spdx_json_root_package(data: dict[str, Any]) -> dict[str, Any] | None:

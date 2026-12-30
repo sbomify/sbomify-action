@@ -31,7 +31,6 @@ from spdx_tools.spdx.model import (  # type: ignore[attr-defined]
     Package,
     SpdxNoAssertion,
 )
-from spdx_tools.spdx.parser.parse_anything import parse_file as spdx_parse_file
 from spdx_tools.spdx.writer.write_anything import write_file as spdx_write_file
 
 from .logging_config import logger
@@ -39,9 +38,10 @@ from .serialization import (
     bom_refs,
     give_bom_ref,
     load_cyclonedx_bom,
-    restore_spdx_document_describes,
+    load_spdx_document,
     sanitize_spdx_json_file,
     serialize_cyclonedx_bom,
+    write_spdx_document,
 )
 from .spdx3 import is_spdx3
 
@@ -598,7 +598,7 @@ def inject_additional_packages(sbom_file: str) -> int:
             return 0
 
         try:
-            document = spdx_parse_file(str(sbom_path))
+            document = load_spdx_document(str(sbom_path))
         except Exception as e:
             logger.error(f"Failed to parse SPDX SBOM: {e}")
             return 0
@@ -607,9 +607,7 @@ def inject_additional_packages(sbom_file: str) -> int:
 
         if injected > 0:
             # Write back
-            spdx_write_file(document, str(sbom_path), validate=False)
-            sanitize_spdx_json_file(str(sbom_path))
-            restore_spdx_document_describes(str(sbom_path))
+            write_spdx_document(document, str(sbom_path))
             logger.info(f"Injected {injected} additional package(s) into SPDX SBOM")
 
         return injected

@@ -74,8 +74,6 @@ from spdx_tools.spdx.model import (  # type: ignore[attr-defined]
     SpdxNone,
 )
 from spdx_tools.spdx.parser.jsonlikedict.license_expression_parser import LicenseExpressionParser
-from spdx_tools.spdx.parser.parse_anything import parse_file as spdx_parse_file
-from spdx_tools.spdx.writer.write_anything import write_file as spdx_write_file
 
 from . import format_display_name
 
@@ -107,12 +105,12 @@ from .serialization import (
     get_spdx_root_package,
     link_root_dependencies,
     load_cyclonedx_bom,
-    restore_spdx_document_describes,
+    load_spdx_document,
     sanitize_dependency_graph,
     sanitize_purls,
-    sanitize_spdx_json_file,
     sanitize_spdx_purls,
     serialize_cyclonedx_bom,
+    write_spdx_document,
 )
 from .validation import validate_sbom_file_auto
 
@@ -1761,7 +1759,7 @@ def _enrich_spdx_sbom(input_path: Path, output_path: Path, enricher: Enricher) -
     logger.info("Processing SPDX SBOM")
 
     try:
-        document = spdx_parse_file(str(input_path))
+        document = load_spdx_document(str(input_path))
     except Exception as e:
         raise SBOMValidationError(f"Failed to parse SPDX SBOM: {e}")
 
@@ -1774,9 +1772,7 @@ def _enrich_spdx_sbom(input_path: Path, output_path: Path, enricher: Enricher) -
     packages = _extract_packages_from_spdx(document)
     if not packages:
         logger.warning("No packages with PURLs found in SBOM, skipping enrichment")
-        spdx_write_file(document, str(output_path), validate=False)
-        sanitize_spdx_json_file(str(output_path))
-        restore_spdx_document_describes(str(output_path))
+        write_spdx_document(document, str(output_path))
         return
 
     logger.info(f"Found {len(packages)} packages to enrich")
@@ -1803,9 +1799,7 @@ def _enrich_spdx_sbom(input_path: Path, output_path: Path, enricher: Enricher) -
 
     # Write output
     try:
-        spdx_write_file(document, str(output_path), validate=False)
-        sanitize_spdx_json_file(str(output_path))
-        restore_spdx_document_describes(str(output_path))
+        write_spdx_document(document, str(output_path))
         logger.info(f"Enriched SBOM written to: {output_path}")
     except Exception as e:
         raise Exception(f"Failed to write enriched SBOM: {e}")

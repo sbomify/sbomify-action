@@ -59,8 +59,6 @@ from spdx_tools.spdx.model import (  # type: ignore[attr-defined]
     Package,
 )
 from spdx_tools.spdx.parser.jsonlikedict.license_expression_parser import LicenseExpressionParser
-from spdx_tools.spdx.parser.parse_anything import parse_file as spdx_parse_file
-from spdx_tools.spdx.writer.write_anything import write_file as spdx_write_file
 
 # Import augmentation plugin architecture
 from ._augmentation import create_default_registry
@@ -75,11 +73,11 @@ from .serialization import (
     get_spdx_root_package,
     link_root_dependencies,
     load_cyclonedx_bom,
+    load_spdx_document,
     purl_at_version,
-    restore_spdx_document_describes,
     sanitize_dependency_graph,
-    sanitize_spdx_json_file,
     serialize_cyclonedx_bom,
+    write_spdx_document,
 )
 from .spdx3 import is_spdx3
 from .validation import validate_sbom_file_auto
@@ -2057,7 +2055,7 @@ def augment_sbom_from_file(
         elif data.get("spdxVersion"):
             # Parse as SPDX 2.x
             try:
-                document = spdx_parse_file(str(input_path))
+                document = load_spdx_document(str(input_path))
             except Exception as e:
                 raise SBOMValidationError(f"Failed to parse SPDX SBOM: {e}")
             logger.info("Processing SPDX SBOM")
@@ -2070,9 +2068,7 @@ def augment_sbom_from_file(
             # Write output
             output_path = Path(output_file)
             try:
-                spdx_write_file(document, str(output_path), validate=False)
-                sanitize_spdx_json_file(str(output_path))
-                restore_spdx_document_describes(str(output_path))
+                write_spdx_document(document, str(output_path))
             except PermissionError:
                 raise PermissionError(f"Permission denied writing output file: {output_file}")
             except OSError as e:

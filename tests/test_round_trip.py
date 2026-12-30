@@ -24,7 +24,13 @@ from sbomify_action.augmentation import augment_sbom_from_file
 from sbomify_action.carry_over import carry_over
 from sbomify_action.cli.main import _apply_sbom_name_override, _apply_sbom_version_override, _write_final_output
 from sbomify_action.enrichment import enrich_sbom
-from sbomify_action.serialization import load_cyclonedx_bom, serialize_cyclonedx_bom
+from sbomify_action.serialization import (
+    get_spdx_json_root_package,
+    load_cyclonedx_bom,
+    load_spdx_document,
+    serialize_cyclonedx_bom,
+    write_spdx_document,
+)
 from sbomify_action.spdx3 import get_spdx3_root_package, parse_spdx3_data, parse_spdx3_file, write_spdx3_file
 from sbomify_action.validation import validate_sbom_data
 
@@ -114,6 +120,9 @@ def _override_with_the_same(path: Path) -> None:
         name = next(e.get("name") for e in document["@graph"] if e["type"] == "SpdxDocument")
         root = get_spdx3_root_package(parse_spdx3_data(document))
         version = root.package_version if root else None
+    elif "spdxVersion" in document:
+        root = get_spdx_json_root_package(document)
+        name, version = document["name"], root.get("versionInfo") if root else None
     else:
         component = document.get("metadata", {}).get("component", {})
         name, version = component.get("name"), component.get("version")
@@ -448,6 +457,174 @@ def test_a_hash_algorithm_is_spelled_the_way_the_spec_does(spelled, spec, tmp_pa
     result = _read(tmp_path / "sbom.json")
     package = next(e for e in result["@graph"] if e["type"] == "software_Package")
     assert package["verifiedUsing"][0]["algorithm"] == spec
+
+
+# --- SPDX 2 ----------------------------------------------------------------
+
+
+def _parse_and_write_spdx2(path: Path) -> None:
+    write_spdx_document(load_spdx_document(str(path)), str(path))
+
+
+#: The short form of the DESCRIBES relationships, which consumers look for.
+SPDX2_STEPS: dict[Step, set[str]] = {
+    _parse_and_write_spdx2: {".documentDescribes"},
+    _add_hashes: set(),
+    _override_with_the_same: set(),
+    # The action names itself as a tool, and as a processor of the root.
+    _augment: {
+        ".documentDescribes",
+        ".creationInfo.creators[]",
+        ".packages[].externalRefs",
+        ".packages[].externalRefs[]",
+    },
+    # What the name of an operating system or a lockfile says about itself.
+    _enrich: {
+        ".documentDescribes",
+        ".packages[].comment",
+        ".packages[].description",
+        ".packages[].versionInfo",
+    },
+    _finalize: set(),
+}
+
+
+def _spdx2_with_everything(version: str) -> dict[str, Any]:
+    """A valid document that uses what spdx-tools moves, renames or has no field for."""
+    category = "PACKAGE_MANAGER" if version == "2.2" else "PACKAGE-MANAGER"
+    package: dict[str, Any] = {
+        "SPDXID": "SPDXRef-app",
+        "name": "app",
+        "versionInfo": "1.0",
+        "downloadLocation": "NOASSERTION",
+        "filesAnalyzed": True,
+        "packageVerificationCode": {"packageVerificationCodeValue": "d" * 40},
+        "hasFiles": ["SPDXRef-file"],
+        "licenseConcluded": "(MIT AND LicenseRef-acme)",
+        "licenseDeclared": "NONE",
+        "licenseInfoFromFiles": ["MIT"],
+        "copyrightText": "NOASSERTION",
+        "attributionTexts": ["Made by Acme"],
+        "externalRefs": [
+            {"referenceCategory": category, "referenceType": "purl", "referenceLocator": "pkg:pypi/app@1.0"},
+            {"referenceCategory": "OTHER", "referenceType": "acme", "referenceLocator": "x", "comment": "internal"},
+        ],
+        "annotations": [
+            {
+                "annotationDate": "2024-01-01T00:00:00Z",
+                "annotationType": "REVIEW",
+                "annotator": "Person: Ann",
+                "comment": "checked",
+            }
+        ],
+    }
+    if version == "2.3":
+        package |= {"primaryPackagePurpose": "OPERATING-SYSTEM", "releaseDate": "2024-01-01T00:00:00Z"}
+    return {
+        "spdxVersion": f"SPDX-{version}",
+        "SPDXID": "SPDXRef-DOCUMENT",
+        "name": "app",
+        "dataLicense": "CC0-1.0",
+        "documentNamespace": "https://acme.test/app",
+        "comment": "for the release",
+        "creationInfo": {"created": "2024-01-01T00:00:00Z", "creators": ["Tool: acme"], "licenseListVersion": "3.20"},
+        "externalDocumentRefs": [
+            {
+                "externalDocumentId": "DocumentRef-base",
+                "spdxDocument": "https://acme.test/base",
+                "checksum": {"algorithm": "SHA1", "checksumValue": "a" * 40},
+            }
+        ],
+        "hasExtractedLicensingInfos": [
+            {
+                "licenseId": "LicenseRef-acme",
+                "extractedText": "Do as you like",
+                "name": "Acme",
+                "seeAlsos": ["https://a.test"],
+            }
+        ],
+        "documentDescribes": ["SPDXRef-app"],
+        "packages": [package],
+        "files": [
+            {
+                "SPDXID": "SPDXRef-file",
+                "fileName": "./app.py",
+                "checksums": [{"algorithm": "SHA1", "checksumValue": "b" * 40}],
+                "licenseConcluded": "MIT",
+                "licenseInfoInFiles": ["MIT"],
+                "copyrightText": "NONE",
+                "fileContributors": ["Ann"],
+                "noticeText": "notice",
+            }
+        ],
+        "snippets": [
+            {
+                "SPDXID": "SPDXRef-snippet",
+                "name": "main",
+                "snippetFromFile": "SPDXRef-file",
+                "licenseConcluded": "MIT",
+                "licenseInfoInSnippets": ["MIT"],
+                "copyrightText": "NONE",
+                "ranges": [
+                    {
+                        "startPointer": {"reference": "SPDXRef-file", "offset": 1},
+                        "endPointer": {"reference": "SPDXRef-file", "offset": 9},
+                    }
+                ],
+            }
+        ],
+        "relationships": [
+            {
+                "spdxElementId": "SPDXRef-app",
+                "relationshipType": "DEPENDS_ON",
+                "relatedSpdxElement": "DocumentRef-base:SPDXRef-os",
+                "comment": "at run time",
+            }
+        ],
+    }
+
+
+@pytest.mark.parametrize("step", SPDX2_STEPS, ids=_id)
+@pytest.mark.parametrize("source", _real_files("*.spdx.json"), ids=_id)
+def test_a_real_spdx2_file_survives_every_step(source, step, tmp_path):
+    _unchanged(_read(source), step, SPDX2_STEPS[step], tmp_path)
+
+
+@pytest.mark.parametrize("step", SPDX2_STEPS, ids=_id)
+@pytest.mark.parametrize("version", ["2.2", "2.3"])
+def test_what_the_spdx2_model_changes_survives_every_step(version, step, tmp_path):
+    document = _spdx2_with_everything(version)
+    assert validate_sbom_data(document, "spdx", version).valid
+
+    result = _unchanged(document, step, SPDX2_STEPS[step], tmp_path)
+
+    assert validate_sbom_data(result, "spdx", version).valid
+
+
+def test_a_2_2_document_with_the_2_3_spelling_is_put_right(tmp_path):
+    document = _spdx2_with_everything("2.2")
+    document["packages"][0]["externalRefs"][0]["referenceCategory"] = "PACKAGE-MANAGER"
+    path = tmp_path / "sbom.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+    _parse_and_write_spdx2(path)
+
+    assert _read(path) == _spdx2_with_everything("2.2")
+
+
+@pytest.mark.parametrize(("version", "category"), [("2.2", "PACKAGE_MANAGER"), ("2.3", "PACKAGE-MANAGER")])
+def test_an_added_spdx2_package_is_spelled_like_the_rest(version, category, tmp_path, monkeypatch):
+    path = tmp_path / "sbom.json"
+    path.write_text(json.dumps(_spdx2_with_everything(version)), encoding="utf-8")
+    monkeypatch.setenv("ADDITIONAL_PACKAGES", "pkg:npm/left-pad@1.3.0")
+    monkeypatch.chdir(tmp_path)
+
+    assert inject_additional_packages(str(path)) == 1
+
+    result = _read(path)
+    assert [p["name"] for p in result["packages"]] == ["app", "left-pad"]
+    assert result["packages"][0] == _spdx2_with_everything(version)["packages"][0]
+    assert result["packages"][1]["externalRefs"][0]["referenceCategory"] == category
 
 
 # --- signatures ------------------------------------------------------------
