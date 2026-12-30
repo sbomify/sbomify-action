@@ -70,6 +70,7 @@ A report is sent only for a failure that looks like a defect. Mistakes in the co
 rejected credentials and a project that its package manager cannot resolve are not reported. A report contains:
 
 - the version of the action and of Python, the time, and random event ids
+- the environment name `production`, or your `SENTRY_ENVIRONMENT` if the reports go to your own `SENTRY_DSN`
 - the type of the exception and its call stack: module, function and line number, without variables or source lines
 - for a failed tool, its name and a hash of the first line of its error output, which groups equal failures
 - for an error that was only logged, the function and line that logged it

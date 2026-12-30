@@ -1326,6 +1326,9 @@ def initialize_sentry() -> None:
         dsn=sentry_dsn,
         before_send=before_send,  # type: ignore[arg-type]
         release=f"sbomify-action@{SBOMIFY_VERSION}",
+        # Unset, the SDK takes SENTRY_ENVIRONMENT, which names the environment of
+        # the scanned project. Only a report to the user's own Sentry may say it.
+        environment=None if os.getenv("SENTRY_DSN") else "production",
         # before_send drops these too; not collecting them is cheaper.
         max_breadcrumbs=0,
         data_collection={

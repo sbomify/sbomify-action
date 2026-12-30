@@ -720,6 +720,18 @@ class TestSentryFiltering(unittest.TestCase):
         self.assertGreater(frame["lineno"], 0)
         self.assertEqual(exception["tags"]["action.version"], SBOMIFY_VERSION)
 
+    @patch.dict(os.environ, {"SENTRY_ENVIRONMENT": "acme-staging"})
+    def test_the_projects_environment_name_goes_only_to_its_own_sentry(self):
+        """The variable belongs to the scanned project's application."""
+        clear_sentry_state()
+        initialize_sentry()  # setUp configures a DSN, as a user with a Sentry project does
+        self.assertEqual(sentry_sdk.get_client().options["environment"], "acme-staging")
+
+        del os.environ["SENTRY_DSN"]
+        initialize_sentry()  # no event is captured from here on
+        self.assertEqual(sentry_sdk.get_client().options["environment"], "production")
+        sentry_sdk.init()
+
     def test_requests_carry_no_tracing_headers(self):
         """The SDK's defaults add its own headers to every request, whoever it goes to."""
         clear_sentry_state()
