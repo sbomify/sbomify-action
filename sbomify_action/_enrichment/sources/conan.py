@@ -123,6 +123,14 @@ class ConanSource:
             logger.debug(f"Not a Conan Center reference: {purl.name}/{purl.version}")
             return None
 
+        # Conan Center has only packages without a user and channel ("_" stands for
+        # none). One that has them is somebody's own, with the same name at best.
+        # The namespace is where some tools put the user.
+        owners = (purl.namespace, purl.qualifiers.get("user"), purl.qualifiers.get("channel"))
+        if any(owner not in (None, "", "_") for owner in owners):
+            logger.debug(f"Not a Conan Center package: {purl.name}/{purl.version} has a user or channel")
+            return None
+
         # Build cache key
         cache_key = f"conan:{purl.name}:{purl.version}"
 

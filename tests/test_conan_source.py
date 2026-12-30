@@ -188,6 +188,24 @@ class TestConanSourceFetchMocked:
         session.get.assert_not_called()
 
     @pytest.mark.parametrize(
+        "purl",
+        [
+            "pkg:conan/zlib@1.3.1?user=acme&channel=stable",
+            "pkg:conan/zlib@1.3.1?channel=stable",
+            "pkg:conan/acme/zlib@1.3.1",
+        ],
+    )
+    def test_somebodys_own_package_is_not_looked_up(self, purl):
+        assert _fetch() is not None  # Conan Center's package of that name is in the cache
+        session = _session()
+        assert ConanSource().fetch(PackageURL.from_string(purl), session) is None
+        session.get.assert_not_called()
+
+    @pytest.mark.parametrize("extra", ["?user=_&channel=_", "?rrev=cac0f6daea041b0ccf42934163defb20"])
+    def test_a_package_without_a_user_and_channel_still_is(self, extra):
+        assert _fetch(purl=f"pkg:conan/zlib@1.3.1{extra}").licenses == ["Zlib"]
+
+    @pytest.mark.parametrize(
         "answer", [requests.exceptions.Timeout(), requests.exceptions.ConnectionError(), _response(503), _response()]
     )
     def test_an_outage_is_not_recorded_as_a_miss(self, answer):
