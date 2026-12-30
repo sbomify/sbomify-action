@@ -6,6 +6,7 @@ registry library, and inside `.git/` for a library installed from git.
 
 from __future__ import annotations
 
+import configparser
 import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -360,6 +361,83 @@ class TestLibDepsPinning:
         path = self._ini(tmp_path, "    bblanchon/ArduinoJson@7.4.3")
         assert not resolution_was_inferred(str(path))
         assert records_a_resolution(str(path))
+
+
+class TestAnUntrustedConfiguration:
+    """platformio.ini belongs to the scanned project; the machine that scans it does not."""
+
+    def _checkout(self, tmp_path: Path, extra_configs: str, subdirectory: str = "firmware") -> Path:
+        project = tmp_path / "checkout" / subdirectory
+        project.mkdir(parents=True)
+        (tmp_path / "checkout" / ".git").mkdir()
+        path = project / "platformio.ini"
+        path.write_text(f"[platformio]\nextra_configs = {extra_configs}\n\n[env:x]\nlib_deps = ${{private.password}}\n")
+        return path
+
+    @pytest.mark.parametrize("extra_configs", ["{outside}", "../../outside.ini", "link.ini", "~/outside.ini"])
+    def test_a_file_outside_the_checkout_is_not_read(self, tmp_path, caplog, monkeypatch, extra_configs):
+        monkeypatch.setenv("HOME", str(tmp_path))
+        outside = tmp_path / "outside.ini"
+        outside.write_text("[private]\npassword = canary\n")
+        path = self._checkout(tmp_path, extra_configs.format(outside=outside))
+        (path.parent / "link.ini").symlink_to(outside)
+
+        assert declared_lib_deps(path) == ["${private.password}"]
+        assert "outside the repository" in caplog.text
+        assert "canary" not in caplog.text
+
+    def test_the_checkout_token_is_not_read(self, tmp_path):
+        path = self._checkout(tmp_path, "../.git/config")
+        (tmp_path / "checkout" / ".git" / "config").write_text("[private]\npassword = canary\n")
+        assert declared_lib_deps(path) == ["${private.password}"]
+
+    @pytest.mark.parametrize("extra_configs", ["../shared/*.ini", "local.ini"])
+    def test_a_shared_file_elsewhere_in_the_checkout_is_still_read(self, tmp_path, extra_configs):
+        path = self._checkout(tmp_path, extra_configs)
+        shared = tmp_path / "checkout" / "shared"
+        shared.mkdir()
+        for target in (shared / "common.ini", path.parent / "local.ini"):
+            target.write_text("[private]\npassword = a/b@1.0.0\n")
+        assert declared_lib_deps(path) == ["a/b@1.0.0"]
+
+    @pytest.mark.parametrize("content", ["canary=1\n", "[env:x]\ncanary\n"])
+    def test_a_file_that_does_not_parse_is_reported_without_its_text(self, tmp_path, content):
+        path = tmp_path / "platformio.ini"
+        path.write_text(content)
+        with pytest.raises(
+            configparser.Error, match=r"platformio\.ini is not a valid configuration file \(line \d"
+        ) as e:
+            declared_lib_deps(path)
+        assert "canary" not in str(e.value)
+        # Nothing printed with a traceback either.
+        assert e.value.__suppress_context__
+
+    def test_a_private_library_is_matched_but_its_token_is_not_logged(self, tmp_path, caplog, monkeypatch):
+        monkeypatch.setenv("LIBRARY_TOKEN", "canary")
+        ini = (
+            "[env:cyd]\nplatform = ${sysenv.LIBRARY_TOKEN}\nlib_deps =\n"
+            "    https://oauth2:${sysenv.LIBRARY_TOKEN}@git.example/team/missing.git\n"
+            "    https://oauth2:${sysenv.LIBRARY_TOKEN}@git.example/team/found.git\n"
+            "    nobody/Absent@1.0.0\n"
+        )
+        path = _project(tmp_path, ini)
+        cyd = tmp_path / ".pio" / "libdeps" / "cyd"
+        _git_library(cyd, "Renamed", "1.0.0", "git+https://oauth2:canary@git.example/team/found.git")
+
+        with caplog.at_level("DEBUG"):
+            resolution = resolve(path)
+
+        renamed = next(library for library in resolution.libraries if library.name == "Renamed")
+        assert renamed.purl in resolution.direct
+        assert "nobody/Absent@1.0.0" in caplog.text
+        assert "contains a variable" in caplog.text
+        assert "canary" not in caplog.text
+
+    def test_our_own_token_is_not_available_to_it(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("SBOMIFY_TOKEN", "canary")
+        path = tmp_path / "platformio.ini"
+        path.write_text("[env:x]\nlib_deps = a/b@${sysenv.SBOMIFY_TOKEN}\n")
+        assert declared_lib_deps(path) == ["a/b@"]
 
 
 class TestGenerator:

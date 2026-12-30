@@ -48,6 +48,7 @@ from typing import Any
 
 from packageurl import PackageURL
 
+from sbomify_action._runtime.child_env import child_environment
 from sbomify_action.logging_config import logger
 
 PLATFORMIO_INI = "platformio.ini"
@@ -83,6 +84,10 @@ class ProjectConfig:
     handling, the same `extends` walk, the same multi-value splitting and the
     same interpolation rules. Anything it cannot resolve is left as the
     literal `${...}` so callers can treat it as unknown rather than guess.
+
+    Unlike PlatformIO it reads `extra_configs` only from inside the checkout:
+    the file belongs to the project being scanned, and must not be able to
+    name any other file of the machine that scans it.
     """
 
     _SYSENV_DIRS = {
@@ -115,7 +120,12 @@ class ProjectConfig:
         if resolved in seen:
             return
         seen.add(resolved)
-        self._parser.read(path, encoding="utf-8")
+        try:
+            self._parser.read(path, encoding="utf-8")
+        except configparser.Error as e:
+            # Its own message quotes the line, and the line may be anything.
+            line = getattr(e, "lineno", None) or next((number for number, _ in getattr(e, "errors", [])), "unknown")
+            raise configparser.Error(f"{path.name} is not a valid configuration file (line {line})") from None
         for pattern in self.get_list("platformio", "extra_configs"):
             if "${" in pattern:
                 continue
@@ -123,7 +133,18 @@ class ProjectConfig:
             if not os.path.isabs(pattern):
                 pattern = str(self.project_dir / pattern)
             for item in sorted(glob.glob(pattern, recursive=True)):
-                self._read(Path(item), seen)
+                if self._in_checkout(Path(item)):
+                    self._read(Path(item), seen)
+                else:
+                    logger.warning(f"PlatformIO: extra_configs file {item} is outside the repository; it is not read")
+
+    def _in_checkout(self, path: Path) -> bool:
+        """Whether `path`, with symlinks followed, is a file of the repository itself."""
+        above = (self.project_dir, *self.project_dir.parents)
+        root = next((directory for directory in above if (directory / ".git").exists()), self.project_dir)
+        resolved = path.resolve()
+        # .git/config is an INI file as well, and a CI checkout can keep its token there.
+        return resolved.is_relative_to(root) and ".git" not in resolved.relative_to(root).parts
 
     @staticmethod
     def parse_multi_values(value: str) -> list[str]:
@@ -182,7 +203,7 @@ class ProjectConfig:
                 # Build-time (SCons) variables stay as written.
                 return match.group(0)
             if ref_section == "sysenv":
-                return os.environ.get(ref_option, "")
+                return child_environment().get(ref_option, "")
             if ref_section == "this":
                 if ref_option == "__env__":
                     if not section.startswith("env:"):
@@ -205,6 +226,16 @@ class ProjectConfig:
         except _Unresolvable:
             value = self._raw(section, option)
         return self.parse_multi_values(value) if value else []
+
+    def shown(self, value: str) -> str:
+        """`value` for a log line: only as far as the configuration spells it out.
+
+        A `${sysenv.TOKEN}` in a library's URL is how PlatformIO documents
+        access to a private repository. The expanded URL is needed to match
+        the library, and must not be printed.
+        """
+        written = (raw for section in self._parser.sections() for raw in self._parser[section].values())
+        return value if any(value in raw for raw in written) else "(an entry that contains a variable)"
 
     def get_dir(self, option: str) -> Path | None:
         """A `[platformio]` directory option, or None if it cannot be resolved."""
@@ -992,7 +1023,9 @@ def _env_frameworks(config: ProjectConfig, env: str) -> tuple[str, list[Framewor
             if found:
                 break
     if found is None:
-        logger.info(f"PlatformIO: platform {platform_value} for env:{env} is not installed; it is left out")
+        logger.info(
+            f"PlatformIO: platform {config.shown(platform_value)} for env:{env} is not installed; it is left out"
+        )
         return name, []
     directory, metadata, platform = found
     platform_name = str(metadata.get("name") or platform.get("name") or name)
@@ -1172,8 +1205,8 @@ def resolve(ini_path: Path) -> Resolution:
         if unmatched:
             leftover = [library for library in installed if library not in reached]
             logger.warning(
-                f"PlatformIO: env:{env} lib_deps {', '.join(unmatched)} could not be matched to an installed "
-                f"library; keeping {len(leftover)} installed but unreached libraries rather than guess"
+                f"PlatformIO: env:{env} lib_deps {', '.join(map(config.shown, unmatched))} could not be matched to an "
+                f"installed library; keeping {len(leftover)} installed but unreached libraries rather than guess"
             )
             reached.extend(leftover)
             walk(leftover)
