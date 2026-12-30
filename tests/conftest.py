@@ -30,6 +30,14 @@ def offline_action_pin(monkeypatch):
     ci_emitter.resolve_action_ref.cache_clear()
 
 
+@pytest.fixture(autouse=True)
+def fresh_busy_budget(monkeypatch):
+    """Start each test with the whole wait for a busy server, which is kept per process."""
+    from sbomify_action import sbomify_api
+
+    monkeypatch.setattr(sbomify_api, "_busy_waited", 0.0, raising=False)
+
+
 class NoNetworkTransport(Transport):
     """A Sentry transport that keeps every envelope in this process.
 

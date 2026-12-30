@@ -13,6 +13,11 @@ collisions, contact-profile resolution, etc.) lives on top, not inside.
 
 from __future__ import annotations
 
+import random
+import time
+from collections.abc import Callable
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any, Iterator
 
 import requests
@@ -24,6 +29,20 @@ from sbomify_action.logging_config import logger
 DEFAULT_TIMEOUT = 60
 DEFAULT_PAGE_SIZE = 100
 MAX_PAGES = 500  # Safety limit against runaway pagination.
+
+# The answers that mean "come back later": over a rate limit, or too busy to
+# take the request in. The wait covers a rate limit window of one minute twice
+# over, and stops well short of the lifetime of an OIDC-minted token.
+BUSY_STATUSES = frozenset({429, 503})
+BUSY_RETRIES = 4
+BUSY_BACKOFF = 5.0  # Seconds, doubled for each further retry.
+BUSY_MAX_RETRY_AFTER = 60.0
+BUSY_MAX_TOTAL_WAIT = 180.0
+
+# Seconds waited since the server last gave another answer. Kept for the
+# process and not per request, because a run can make thousands of requests:
+# in an outage they share one BUSY_MAX_TOTAL_WAIT, then fail at once.
+_busy_waited = 0.0
 
 # Artifact types the sbomify backend accepts via the ?bom_type= query param.
 # None/"sbom" is the default plain SBOM upload; the others are uploaded as-is.
@@ -119,6 +138,76 @@ def clean_validation_error(detail: Any) -> str | None:
     return str(detail)
 
 
+def _retry_after_seconds(response: requests.Response) -> float | None:
+    """Seconds the ``Retry-After`` header asks for, or None without a usable one.
+
+    The header is either a number of seconds or an HTTP date.
+    """
+    value = response.headers.get("Retry-After")
+    if value is None:
+        return None
+    try:
+        return max(0, int(value))
+    except ValueError:
+        pass
+    try:
+        when = parsedate_to_datetime(value)
+    except (ValueError, OverflowError):
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=UTC)
+    return max(0.0, (when - datetime.now(UTC)).total_seconds())
+
+
+def send_with_busy_retry(send: Callable[[], requests.Response]) -> requests.Response:
+    """Call ``send``, and call it again while the server answers 429 or 503.
+
+    ``send`` must issue the whole request each time. The last answer is
+    returned whatever it is, so a server that stays busy is reported by the
+    caller like any other error. An exception from ``send`` is not retried: a
+    connection lost partway says nothing about what the server did.
+
+    Each wait is what ``Retry-After`` asks for, or a doubling backoff without
+    one, plus up to one backoff of jitter: jobs refused together are told to
+    come back at the same moment, and would only be refused together again.
+
+    A 429 is sent before the request is looked at, and so is the 503 for too
+    many large uploads. A 503 can also come from an outage partway through, so
+    the request may have been carried out. Sending it again is still safe,
+    because the server refuses a second copy as a duplicate, or for a VEX goes
+    by the newer of two equal documents. A 409 does not tell whose copy came
+    first, so it is passed on as it is, with a warning saying so.
+    """
+    global _busy_waited
+    seen_503 = False
+    response = send()
+    for retry in range(BUSY_RETRIES):
+        if response.status_code not in BUSY_STATUSES:
+            break
+        backoff = BUSY_BACKOFF * 2**retry
+        asked = _retry_after_seconds(response)
+        delay = min(backoff if asked is None else asked, BUSY_MAX_RETRY_AFTER) + random.uniform(0, backoff)
+        if _busy_waited + delay > BUSY_MAX_TOTAL_WAIT:
+            break
+        logger.warning(
+            f"sbomify is busy (HTTP {response.status_code}). "
+            f"Waiting {delay:.0f}s before retry {retry + 1} of {BUSY_RETRIES}."
+        )
+        time.sleep(delay)
+        _busy_waited += delay
+        seen_503 = seen_503 or response.status_code == 503
+        response = send()
+    if response.status_code not in BUSY_STATUSES:
+        _busy_waited = 0.0
+    if seen_503 and response.status_code == 409:
+        logger.warning(
+            "sbomify says this already exists, after an earlier try in this run got HTTP 503. "
+            "That try may have stored it, or it was there before. Check in sbomify before you delete it "
+            "or change the version."
+        )
+    return response
+
+
 class SbomifyApiClient:
     """Thin wrapper around the sbomify REST API.
 
@@ -162,6 +251,7 @@ class SbomifyApiClient:
         ``files`` sends a multipart/form-data body (document upload), in which
         case ``data`` carries the accompanying form fields and no Content-Type
         is set: requests must generate it, boundary included.
+        A 429 or 503 is retried a few times, see :func:`send_with_busy_retry`.
         Connection / timeout failures and 401s raise immediately; other
         non-2xx responses are returned to the caller so they can build
         endpoint-specific error messages from the body.
@@ -173,15 +263,17 @@ class SbomifyApiClient:
             headers.update(extra_headers)
 
         try:
-            response = self.session.request(
-                method,
-                url,
-                headers=headers,
-                params=params,
-                json=json_body,
-                data=data,
-                files=files,
-                timeout=timeout if timeout is not None else self.timeout,
+            response = send_with_busy_retry(
+                lambda: self.session.request(
+                    method,
+                    url,
+                    headers=headers,
+                    params=params,
+                    json=json_body,
+                    data=data,
+                    files=files,
+                    timeout=timeout if timeout is not None else self.timeout,
+                )
             )
         except requests.exceptions.ConnectionError:
             raise APIError("Failed to connect to sbomify API")

@@ -2,12 +2,26 @@
 
 from __future__ import annotations
 
+import gzip
+import json
+import logging
+import random
+import threading
+import time
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 import requests
 
+from sbomify_action._upload.destinations.sbomify import SbomifyDestination
+from sbomify_action._upload.documents import DocumentUploadInput, upload_document
+from sbomify_action._upload.protocol import UploadInput
 from sbomify_action.exceptions import APIError, AuthError, PlanLimitError
 from sbomify_action.sbomify_api import SbomifyApiClient
 
@@ -82,6 +96,185 @@ def test_request_timeout_raises_api_error() -> None:
     client = SbomifyApiClient("https://api.test", "tok", session=session)
     with pytest.raises(APIError, match="timed out"):
         client._request("GET", "/x")
+
+
+# ----------------------------------------------------------------------
+# a busy server: 429 and 503
+
+
+@pytest.fixture
+def waits(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """Record the waits instead of sleeping them, with the jitter at zero."""
+    slept: list[float] = []
+    monkeypatch.setattr(time, "sleep", slept.append)
+    monkeypatch.setattr(random, "uniform", lambda low, high: low)
+    return slept
+
+
+def _busy(status: int = 503, retry_after: str | None = "5") -> _FakeResponse:
+    headers = {} if retry_after is None else {"Retry-After": retry_after}
+    return _FakeResponse(status, {"detail": "The server is busy."}, headers=headers)
+
+
+@pytest.mark.parametrize("status", [429, 503])
+def test_busy_answer_is_retried_after_the_time_asked_for(status: int, waits: list[float]) -> None:
+    client, session = _client_with([_busy(status), _busy(status, "7"), _FakeResponse(201, {"id": "s1"})])
+    response = client.upload_sbom("c1", b"{}")
+    assert response.json() == {"id": "s1"}
+    assert waits == [5, 7]
+    first, *others = session.request.call_args_list
+    assert others == [first, first]
+
+
+def test_retry_after_as_a_date(waits: list[float]) -> None:
+    when = format_datetime(datetime.now(UTC) + timedelta(seconds=30), usegmt=True)
+    client, _ = _client_with([_busy(retry_after=when), _FakeResponse(201, {})])
+    assert client.upload_sbom("c1", b"{}").ok
+    assert len(waits) == 1
+    assert 25 < waits[0] <= 30
+
+
+def test_retry_after_in_the_past_means_now(waits: list[float]) -> None:
+    client, _ = _client_with([_busy(retry_after="Wed, 21 Oct 2015 07:28:00 GMT"), _FakeResponse(201, {})])
+    assert client.upload_sbom("c1", b"{}").ok
+    assert waits == [0]
+
+
+@pytest.mark.parametrize("header", [None, "", "soon", "1.5", "Thu, 01 Jan 2099 00:00:00 +999999999999999999999"])
+def test_without_a_usable_retry_after_the_wait_doubles(header: str | None, waits: list[float]) -> None:
+    client, _ = _client_with([_busy(retry_after=header)] * 3 + [_FakeResponse(201, {})])
+    assert client.upload_sbom("c1", b"{}").ok
+    assert waits == [5, 10, 20]
+
+
+def test_jitter_is_added_to_retry_after_and_grows(waits: list[float], monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every job is told the same Retry-After, so the spread has to come from here."""
+    monkeypatch.setattr(random, "uniform", lambda low, high: high)
+    client, _ = _client_with([_busy()] * 3 + [_FakeResponse(201, {})])
+    assert client.upload_sbom("c1", b"{}").ok
+    assert waits == [5 + 5, 5 + 10, 5 + 20]
+
+
+def test_a_server_that_stays_busy_is_reported_after_four_retries(waits: list[float]) -> None:
+    client, session = _client_with([_busy()] * 10)
+    assert client.upload_sbom("c1", b"{}").status_code == 503
+    assert session.request.call_count == 5
+    assert waits == [5, 5, 5, 5]
+
+
+def test_a_long_retry_after_is_capped_and_so_is_the_total(waits: list[float]) -> None:
+    client, _ = _client_with([_busy(429, "86400")] * 10)
+    assert client.upload_sbom("c1", b"{}").status_code == 429
+    assert waits == [60, 60, 60]
+
+
+def test_requests_in_one_outage_share_the_total_wait(waits: list[float]) -> None:
+    """A Yocto run makes a request or more per package, and carries on past a failure."""
+    client, session = _client_with([_busy(429, "60")] * 9 + [_FakeResponse(200, {}), _busy(), _FakeResponse(200, {})])
+    for _ in range(6):
+        assert client._request("GET", "/x").status_code == 429
+    assert waits == [60, 60, 60]
+    assert session.request.call_count == 9
+
+    # Another answer ends the outage, and the next one gets the whole wait again.
+    assert client._request("GET", "/x").ok
+    assert client._request("GET", "/x").ok
+    assert waits == [60, 60, 60, 5]
+
+
+@pytest.mark.parametrize("status", [400, 403, 404, 408, 409, 413, 500, 502, 504])
+def test_other_statuses_are_not_retried(status: int, waits: list[float]) -> None:
+    client, session = _client_with([_FakeResponse(status, {}, headers={"Retry-After": "5"})])
+    assert client.upload_sbom("c1", b"{}").status_code == status
+    assert session.request.call_count == 1
+    assert waits == []
+
+
+def test_a_lost_connection_is_not_retried(waits: list[float]) -> None:
+    """The server may have stored the file before the connection went."""
+    client, session = _client_with([_busy(), requests.exceptions.ConnectionError("boom"), _FakeResponse(201, {})])
+    with pytest.raises(APIError, match="connect"):
+        client.upload_sbom("c1", b"{}")
+    assert session.request.call_count == 2
+
+
+def test_each_wait_is_one_log_line(waits: list[float], caplog: pytest.LogCaptureFixture) -> None:
+    client, _ = _client_with([_busy(503, "5"), _busy(429, "12"), _FakeResponse(201, {})])
+    with caplog.at_level(logging.INFO, logger="sbomify_action"):
+        client.upload_sbom("c1", b"{}")
+    assert [r.getMessage() for r in caplog.records] == [
+        "sbomify is busy (HTTP 503). Waiting 5s before retry 1 of 4.",
+        "sbomify is busy (HTTP 429). Waiting 12s before retry 2 of 4.",
+    ]
+
+
+@pytest.mark.parametrize(("status", "warned"), [(503, True), (429, False), (None, False)])
+def test_a_duplicate_after_a_503_says_it_may_be_our_own(
+    status: int | None, warned: bool, waits: list[float], caplog: pytest.LogCaptureFixture, tmp_path: Path
+) -> None:
+    """It stays a duplicate, since nothing tells whose copy the server holds."""
+    sbom = tmp_path / "sbom.json"
+    sbom.write_text("{}")
+    duplicate = _FakeResponse(409, {"error_code": "DUPLICATE_ARTIFACT", "detail": "already exists"})
+    client, session = _client_with([*([_busy(status)] if status else []), duplicate])
+    with pytest.MonkeyPatch.context() as patch, caplog.at_level(logging.WARNING, logger="sbomify_action"):
+        patch.setattr(requests, "Session", lambda: session)
+        result = SbomifyDestination("tok", "c1", "https://api.test").upload(UploadInput(str(sbom), "cyclonedx"))
+    assert session.request.call_count == (2 if status else 1)
+    assert not result.success
+    assert result.error_code == "DUPLICATE_ARTIFACT"
+    assert ("That try may have stored it" in caplog.text) is warned
+
+
+@pytest.fixture
+def busy_once_server() -> Iterator[tuple[str, list[bytes]]]:
+    """A server that reads every body whole, answers the first with 503 and the rest with 201."""
+    bodies: list[bytes] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            bodies.append(self.rfile.read(int(self.headers["Content-Length"])))
+            answer = b'{"id": "stored"}'
+            self.send_response(503 if len(bodies) == 1 else 201)
+            self.send_header("Retry-After", "5")
+            self.send_header("Content-Length", str(len(answer)))
+            self.end_headers()
+            self.wfile.write(answer)
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{server.server_port}", bodies
+    server.shutdown()
+    thread.join()
+    server.server_close()
+
+
+def test_an_sbom_is_sent_again_in_full(
+    busy_once_server: tuple[str, list[bytes]], waits: list[float], tmp_path: Path
+) -> None:
+    url, bodies = busy_once_server
+    sbom = tmp_path / "sbom.json"
+    sbom.write_text(json.dumps({"bomFormat": "CycloneDX", "specVersion": "1.6", "x": "a" * 2_000_000}))
+    result = SbomifyDestination("tok", "c1", url).upload(UploadInput(str(sbom), "cyclonedx"))
+    assert result.sbom_id == "stored"
+    assert waits == [5]
+    assert [gzip.decompress(body) for body in bodies] == [sbom.read_bytes()] * 2
+
+
+def test_a_document_is_sent_again_in_full(
+    busy_once_server: tuple[str, list[bytes]], waits: list[float], tmp_path: Path
+) -> None:
+    url, bodies = busy_once_server
+    document = tmp_path / "report.pdf"
+    document.write_bytes(random.randbytes(3_000_000))
+    result = upload_document(DocumentUploadInput(str(document)), token="tok", component_id="c1", api_base_url=url)
+    assert result.document_id == "stored"
+    assert waits == [5]
+    assert [document.read_bytes() in body for body in bodies] == [True, True]
 
 
 # ----------------------------------------------------------------------
