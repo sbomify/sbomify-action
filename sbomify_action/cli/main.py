@@ -29,7 +29,8 @@ from .. import format_display_name
 from .._runtime import CIPlatform, get_platform, legacy_workspaces, workspace_candidates
 from .._runtime.child_env import close_own_environment
 from .._runtime.output_guard import guard_output
-from .._upload import VALID_BOM_TYPES, VALID_DESTINATIONS
+from .._upload import VALID_BOM_TYPES, VALID_DESTINATIONS, DocumentUploadInput
+from .._upload.published import find_published_document, find_published_sbom
 from ..additional_packages import inject_additional_packages
 from ..augmentation import augment_sbom_from_file
 from ..console import (
@@ -2267,7 +2268,21 @@ def _run_document_pipeline(config: "Config") -> None:
         compliance_subcategory=config.document_compliance_subcategory,
     )
 
-    if not result.success:
+    document_id = result.document_id
+    if result.error_code == "DUPLICATE_ARTIFACT" and config.product_releases:
+        # As for an SBOM: the release is still to be tagged.
+        document_id = find_published_document(
+            config.api_base_url,
+            config.token,
+            str(config.component_id),
+            config.document_file,
+            DocumentUploadInput(config.document_file, name=config.document_name).resolved_name,
+            config.document_version or "1.0",
+        )
+        if document_id:
+            logger.info(f"This document is already published, continuing with it (id: {document_id}).")
+
+    if not result.success and not document_id:
         if result.error_code == "COMPONENT_NOT_FOUND":
             print_component_not_found_error(config.component_id)
         if result.error_code == "DUPLICATE_ARTIFACT":
@@ -2287,8 +2302,8 @@ def _run_document_pipeline(config: "Config") -> None:
 
     _log_step_end(1)
 
-    if result.document_id and config.product_releases:
-        _run_post_upload_processing(config, result.document_id, artifact_kind="document", step_number=2)
+    if document_id and config.product_releases:
+        _run_post_upload_processing(config, document_id, artifact_kind="document", step_number=2)
     elif config.product_releases:
         _log_step_header(2, "Post-upload Processing - SKIPPED")
         logger.error("PRODUCT_RELEASE is set, but the upload returned no document ID to add to the release.")
@@ -2961,6 +2976,22 @@ def run_pipeline(config: Config) -> None:
                             f"this SBOM first; reusing the existing one (id: {recovered})."
                         )
                         sbom_id = recovered
+                        continue
+
+                # Something is left to do after this upload, so a job that is
+                # run again must get past it. Without that a repeated version
+                # fails as before: this run published nothing new.
+                if (
+                    upload_result.error_code == "DUPLICATE_ARTIFACT"
+                    and destination == "sbomify"
+                    and (config.product_releases or len(config.upload_destinations or []) > 1)
+                ):
+                    published = find_published_sbom(
+                        config.api_base_url, config.token, str(config.component_id), config.output_file, FORMAT
+                    )
+                    if published:
+                        logger.info(f"This SBOM is already published, continuing with it (id: {published}).")
+                        sbom_id = published
                         continue
 
                 if not upload_result.success:

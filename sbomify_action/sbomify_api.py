@@ -541,20 +541,51 @@ class SbomifyApiClient:
         )
 
     def find_component_sbom(self, component_id: str, version: str, sbom_format: str) -> str | None:
-        """ID of the newest SBOM at exactly ``(version, sbom_format)``, or None.
+        """ID of the newest SBOM at exactly ``(version, sbom_format)``, or None."""
+        return next(iter(self.find_component_sboms(component_id, version, sbom_format)), None)
+
+    def find_component_sboms(self, component_id: str, version: str, sbom_format: str) -> list[str]:
+        """IDs of the SBOMs at exactly ``(version, sbom_format)``, newest first.
+
+        There can be several: the backend also tells SBOMs apart by the
+        qualifiers of the root PURL, such as the architecture of an image.
 
         The filter params are re-checked client-side: a backend that
         predates the server-side filters ignores unknown query params and
         would otherwise return the full unfiltered listing, silently
         matching the wrong SBOM.
         """
+        found = []
         for item in self.list_component_sboms(component_id, version=version, sbom_format=sbom_format):
             sbom = item.get("sbom")
             if not isinstance(sbom, dict):
                 continue
             if sbom.get("version") == version and sbom.get("format") == sbom_format and sbom.get("id"):
-                return str(sbom["id"])
-        return None
+                found.append(str(sbom["id"]))
+        return found
+
+    def download_sbom(self, sbom_id: str) -> dict[str, Any]:
+        """The SBOM document as it was uploaded."""
+        return self._get_dict(f"/api/v1/sboms/{sbom_id}/download", f"download SBOM {sbom_id}")
+
+    def list_component_documents(self, component_id: str) -> list[dict[str, Any]]:
+        """List a component's documents, newest first, as ``{"document": {id, name, version, ...}, ...}``."""
+        return list(
+            self._paginate(f"/api/v1/components/{component_id}/documents", error_context="list component documents")
+        )
+
+    def get_document(self, document_id: str) -> dict[str, Any]:
+        """A document's metadata, with the ``sha256_hash`` of its file."""
+        return self._get_dict(f"/api/v1/documents/{document_id}", f"fetch document {document_id}")
+
+    def _get_dict(self, path: str, error_context: str) -> dict[str, Any]:
+        response = self._request("GET", path)
+        if not response.ok:
+            raise APIError(self._build_error(f"Failed to {error_context}.", response))
+        data = self._safe_json_dict(response)
+        if data is None:
+            raise APIError(f"Failed to {error_context}: the answer is not a JSON object")
+        return data
 
     def get_augmentation_meta(self, component_id: str) -> dict[str, Any]:
         """Fetch augmentation metadata for a component.
