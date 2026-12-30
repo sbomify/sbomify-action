@@ -35,7 +35,7 @@ def fresh_busy_budget(monkeypatch):
     """Start each test with the whole wait for a busy server, which is kept per process."""
     from sbomify_action import sbomify_api
 
-    monkeypatch.setattr(sbomify_api, "_busy_waited", 0.0, raising=False)
+    monkeypatch.setattr(sbomify_api, "_busy_waited", {"upload": 0.0, "other": 0.0})
 
 
 class NoNetworkTransport(Transport):

@@ -169,7 +169,7 @@ def test_a_long_retry_after_is_capped_and_so_is_the_total(waits: list[float]) ->
 
 
 def test_requests_in_one_outage_share_the_total_wait(waits: list[float]) -> None:
-    """A Yocto run makes a request or more per package, and carries on past a failure."""
+    """A run can make a request or more per package, and carry on past a failure."""
     client, session = _client_with([_busy(429, "60")] * 9 + [_FakeResponse(200, {}), _busy(), _FakeResponse(200, {})])
     for _ in range(6):
         assert client._request("GET", "/x").status_code == 429
@@ -180,6 +180,27 @@ def test_requests_in_one_outage_share_the_total_wait(waits: list[float]) -> None
     assert client._request("GET", "/x").ok
     assert client._request("GET", "/x").ok
     assert waits == [60, 60, 60, 5]
+
+
+def test_refused_uploads_share_the_total_wait_although_other_calls_succeed(waits: list[float]) -> None:
+    """A Yocto run over the upload limit: the metadata call before each upload is answered."""
+    client, session = _client_with([])
+    session.request.side_effect = lambda method, url, **_: (
+        _FakeResponse(200, {}) if method == "GET" else _busy(429, "3600")
+    )
+    for _ in range(20):
+        client.get_augmentation_meta("c1")
+        assert client.upload_sbom("c1", b"{}").status_code == 429
+    assert waits == [60, 60, 60]
+
+
+def test_an_upload_can_wait_although_another_call_gave_up(waits: list[float]) -> None:
+    """Augmentation carries on without the metadata, and the upload must still get its retries."""
+    client, _ = _client_with([_busy(429, "60")] * 5 + [_FakeResponse(201, {})])
+    with pytest.raises(APIError):
+        client.get_augmentation_meta("c1")
+    assert client.upload_sbom("c1", b"{}").ok
+    assert waits == [60, 60, 60, 60]
 
 
 @pytest.mark.parametrize("status", [400, 403, 404, 408, 409, 413, 500, 502, 504])

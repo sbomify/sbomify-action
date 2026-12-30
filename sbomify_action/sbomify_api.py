@@ -41,8 +41,10 @@ BUSY_MAX_TOTAL_WAIT = 180.0
 
 # Seconds waited since the server last gave another answer. Kept for the
 # process and not per request, because a run can make thousands of requests:
-# in an outage they share one BUSY_MAX_TOTAL_WAIT, then fail at once.
-_busy_waited = 0.0
+# in an outage they share one BUSY_MAX_TOTAL_WAIT, then fail at once. Uploads
+# are counted apart from the rest, because the server has limits for them
+# alone: it can refuse every upload of a run and answer all else in between.
+_busy_waited = {"upload": 0.0, "other": 0.0}
 
 # Artifact types the sbomify backend accepts via the ?bom_type= query param.
 # None/"sbom" is the default plain SBOM upload; the others are uploaded as-is.
@@ -159,7 +161,7 @@ def _retry_after_seconds(response: requests.Response) -> float | None:
     return max(0.0, (when - datetime.now(UTC)).total_seconds())
 
 
-def send_with_busy_retry(send: Callable[[], requests.Response]) -> requests.Response:
+def send_with_busy_retry(send: Callable[[], requests.Response], *, upload: bool = False) -> requests.Response:
     """Call ``send``, and call it again while the server answers 429 or 503.
 
     ``send`` must issue the whole request each time. The last answer is
@@ -178,7 +180,7 @@ def send_with_busy_retry(send: Callable[[], requests.Response]) -> requests.Resp
     by the newer of two equal documents. A 409 does not tell whose copy came
     first, so it is passed on as it is, with a warning saying so.
     """
-    global _busy_waited
+    kind = "upload" if upload else "other"
     seen_503 = False
     response = send()
     for retry in range(BUSY_RETRIES):
@@ -187,18 +189,18 @@ def send_with_busy_retry(send: Callable[[], requests.Response]) -> requests.Resp
         backoff = BUSY_BACKOFF * 2**retry
         asked = _retry_after_seconds(response)
         delay = min(backoff if asked is None else asked, BUSY_MAX_RETRY_AFTER) + random.uniform(0, backoff)
-        if _busy_waited + delay > BUSY_MAX_TOTAL_WAIT:
+        if _busy_waited[kind] + delay > BUSY_MAX_TOTAL_WAIT:
             break
         logger.warning(
             f"sbomify is busy (HTTP {response.status_code}). "
             f"Waiting {delay:.0f}s before retry {retry + 1} of {BUSY_RETRIES}."
         )
         time.sleep(delay)
-        _busy_waited += delay
+        _busy_waited[kind] += delay
         seen_503 = seen_503 or response.status_code == 503
         response = send()
     if response.status_code not in BUSY_STATUSES:
-        _busy_waited = 0.0
+        _busy_waited[kind] = 0.0
     if seen_503 and response.status_code == 409:
         logger.warning(
             "sbomify says this already exists, after an earlier try in this run got HTTP 503. "
@@ -273,7 +275,8 @@ class SbomifyApiClient:
                     data=data,
                     files=files,
                     timeout=timeout if timeout is not None else self.timeout,
-                )
+                ),
+                upload=data is not None,  # Only the two upload methods send ``data``.
             )
         except requests.exceptions.ConnectionError:
             raise APIError("Failed to connect to sbomify API")
