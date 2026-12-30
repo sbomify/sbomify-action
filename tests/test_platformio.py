@@ -383,7 +383,7 @@ class TestAnUntrustedConfiguration:
         (path.parent / "link.ini").symlink_to(outside)
 
         assert declared_lib_deps(path) == ["${private.password}"]
-        assert "outside the repository" in caplog.text
+        assert "outside the checkout" in caplog.text
         assert "canary" not in caplog.text
 
     def test_the_checkout_token_is_not_read(self, tmp_path):
@@ -399,6 +399,33 @@ class TestAnUntrustedConfiguration:
         for target in (shared / "common.ini", path.parent / "local.ini"):
             target.write_text("[private]\npassword = a/b@1.0.0\n")
         assert declared_lib_deps(path) == ["a/b@1.0.0"]
+
+    @pytest.mark.parametrize("layout", ["started there", "workspace of the job", "submodule"])
+    def test_the_checkout_is_more_than_the_nearest_git_directory(self, tmp_path, monkeypatch, layout):
+        monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+        path = self._checkout(tmp_path, "../common.ini")
+        checkout = tmp_path / "checkout"
+        (checkout / "common.ini").write_text("[private]\npassword = a/b@1.0.0\n")
+        if layout == "submodule":
+            (path.parent / ".git").write_text("gitdir: ../.git/modules/firmware\n")
+        else:
+            (checkout / ".git").rmdir()
+        if layout == "started there":
+            monkeypatch.chdir(checkout)
+        if layout == "workspace of the job":
+            monkeypatch.setenv("GITHUB_ACTIONS", "true")
+            monkeypatch.setenv("GITHUB_WORKSPACE", str(checkout))
+        assert declared_lib_deps(path) == ["a/b@1.0.0"]
+
+    def test_a_home_directory_is_not_a_checkout(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+        path = self._checkout(tmp_path, "../common.ini")
+        checkout = tmp_path / "checkout"
+        (checkout / ".git").rmdir()
+        (checkout / "common.ini").write_text("[private]\npassword = canary\n")
+        monkeypatch.setenv("HOME", str(checkout))
+        monkeypatch.chdir(checkout)
+        assert declared_lib_deps(path) == ["${private.password}"]
 
     @pytest.mark.parametrize("content", ["canary=1\n", "[env:x]\ncanary\n"])
     def test_a_file_that_does_not_parse_is_reported_without_its_text(self, tmp_path, content):

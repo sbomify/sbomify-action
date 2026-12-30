@@ -43,11 +43,13 @@ import os
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
+from functools import cached_property
 from pathlib import Path
 from typing import Any
 
 from packageurl import PackageURL
 
+from sbomify_action._runtime import workspace_candidates
 from sbomify_action._runtime.child_env import child_environment
 from sbomify_action.logging_config import logger
 
@@ -136,15 +138,37 @@ class ProjectConfig:
                 if self._in_checkout(Path(item)):
                     self._read(Path(item), seen)
                 else:
-                    logger.warning(f"PlatformIO: extra_configs file {item} is outside the repository; it is not read")
+                    logger.warning(
+                        f"PlatformIO: extra_configs file {item} is outside the checkout {self._checkout}; it is not read"
+                    )
+
+    @cached_property
+    def _checkout(self) -> Path:
+        """The outermost directory that is known to belong to the scanned checkout.
+
+        Its repository or the run's workspace, whichever holds more. A source
+        archive or a build context has no `.git`, and a submodule has its own
+        below the repository it is a part of.
+        """
+        above = (self.project_dir, *self.project_dir.parents)
+        roots = [self.project_dir]
+        for directory in above:
+            git = directory / ".git"
+            if git.exists():
+                roots.append(directory)
+                if not git.is_file() or "/modules/" not in git.read_text(encoding="utf-8", errors="replace"):
+                    break
+        # Someone who starts this in their home directory does not mean all of it.
+        home = Path(os.path.expanduser("~")).resolve()
+        workspaces = (workspace.resolve() for workspace in workspace_candidates())
+        roots += [root for root in workspaces if root in above and not home.is_relative_to(root)]
+        return min(roots, key=lambda root: len(root.parts))
 
     def _in_checkout(self, path: Path) -> bool:
-        """Whether `path`, with symlinks followed, is a file of the repository itself."""
-        above = (self.project_dir, *self.project_dir.parents)
-        root = next((directory for directory in above if (directory / ".git").exists()), self.project_dir)
+        """Whether `path`, with symlinks followed, is a file of the checkout itself."""
         resolved = path.resolve()
         # .git/config is an INI file as well, and a CI checkout can keep its token there.
-        return resolved.is_relative_to(root) and ".git" not in resolved.relative_to(root).parts
+        return resolved.is_relative_to(self._checkout) and ".git" not in resolved.relative_to(self._checkout).parts
 
     @staticmethod
     def parse_multi_values(value: str) -> list[str]:
