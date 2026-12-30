@@ -560,10 +560,23 @@ class Config:
         #
         # Only lock files and Docker images run through the generator plugins whose
         # capabilities these tuples describe, so the check is scoped to them:
-        #   * additional-packages-only mode builds the document itself and can
-        #     bootstrap SPDX 3.0.1 (additional_packages.create_empty_sbom)
+        #   * additional-packages-only mode builds the document itself, with
+        #     limits of its own (additional_packages.create_empty_sbom)
         #   * a real SBOM_FILE never consults spec_version at all
         # Enforcing generator limits on those would reject workflows that work.
+        if self.spec_version and self.is_additional_packages_only:
+            from .._generation import SPDX_VERSIONS
+            from ..serialization import get_supported_cyclonedx_versions
+
+            writable = (
+                get_supported_cyclonedx_versions() if self.sbom_format == "cyclonedx" else [*SPDX_VERSIONS, "3.0.1"]
+            )
+            if self.spec_version not in writable:
+                raise ConfigurationError(
+                    f"Invalid spec_version '{self.spec_version}' for an SBOM built only from additional packages. "
+                    f"Supported for {format_display_name(self.sbom_format)}: {', '.join(writable)}."
+                )
+
         uses_generator_plugin = not self.is_additional_packages_only and bool(self.lock_file or self.docker_image)
 
         if self.spec_version and uses_generator_plugin:
@@ -598,9 +611,9 @@ class Config:
                         " Docker image -- no generator plugin emits any SPDX 3."
                     )
                     if readable:
-                        # The empty-SBOM route always writes 3.0.1, whatever
-                        # was asked for, so say which version it hands back
-                        # rather than implying it honours this one.
+                        # The empty-SBOM route writes no SPDX 3 but 3.0.1, so
+                        # say which version it hands back rather than implying
+                        # it honours this one.
                         hint += (
                             " Two other routes produce one:"
                             f" pass an existing {self.spec_version} document as SBOM_FILE, or use"

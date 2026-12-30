@@ -15,7 +15,7 @@ import json
 import os
 import re
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, List, Optional
 
 from cyclonedx.model import Property
 from cyclonedx.model.bom import Bom
@@ -362,6 +362,7 @@ def inject_packages_into_spdx(document: Document, purls: List[str]) -> int:
             version=purl.version if purl.version else "unknown",
             download_location=SpdxNoAssertion(),
             comment=f"Injected via {SBOMIFY_SOURCE_VALUE}",
+            **_no_assertions(document.creation_info.spdx_version),
         )
 
         # Add PURL as external reference
@@ -381,6 +382,13 @@ def inject_packages_into_spdx(document: Document, purls: List[str]) -> int:
     return injected
 
 
+def _no_assertions(spdx_version: str) -> dict[str, Any]:
+    """What SPDX 2.2 requires of every package and 2.3 made optional."""
+    if spdx_version != "SPDX-2.2":
+        return {}
+    return {field: SpdxNoAssertion() for field in ("license_concluded", "license_declared", "copyright_text")}
+
+
 def create_empty_sbom(
     output_file: str, sbom_format: str, spec_version: str | None = None, root_name: str | None = None
 ) -> str:
@@ -393,7 +401,8 @@ def create_empty_sbom(
     Args:
         output_file: Path to write the empty SBOM
         sbom_format: Either "cyclonedx" or "spdx"
-        spec_version: Optional spec version override (e.g. "3.0.1" for SPDX 3)
+        spec_version: Spec version to write: any that serialize_cyclonedx_bom
+            writes, or SPDX 2.2, 2.3 or 3.0.1. Default: 1.6 and 2.3
         root_name: Name of the package an SPDX document should describe; without
             it the document describes nothing. CycloneDX needs none: the
             overrides create its component.
@@ -411,7 +420,7 @@ def create_empty_sbom(
 
     if sbom_format == "cyclonedx":
         bom = Bom()
-        serialized = serialize_cyclonedx_bom(bom, DEFAULT_CYCLONEDX_VERSION)
+        serialized = serialize_cyclonedx_bom(bom, spec_version or DEFAULT_CYCLONEDX_VERSION)
         with open(output_file, "w", encoding="utf-8") as f:
             f.write(serialized)
         logger.info(f"Created empty CycloneDX SBOM: {output_file}")
@@ -423,7 +432,7 @@ def create_empty_sbom(
             return _create_empty_spdx3(output_file, root_name)
 
         creation_info = CreationInfo(
-            spdx_version="SPDX-2.3",
+            spdx_version=f"SPDX-{spec_version or '2.3'}",
             spdx_id="SPDXRef-DOCUMENT",
             name="additional-packages-sbom",
             document_namespace=f"https://sbomify.com/additional-packages/{uuid.uuid4()}",
@@ -438,6 +447,7 @@ def create_empty_sbom(
                     name=root_name,
                     download_location=SpdxNoAssertion(),
                     files_analyzed=False,
+                    **_no_assertions(creation_info.spdx_version),
                 )
             )
             document.relationships.append(

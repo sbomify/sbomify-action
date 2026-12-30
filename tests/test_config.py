@@ -1417,8 +1417,8 @@ class TestSpdx3AdviceIsRoutableAdvice(unittest.TestCase):
         self.assertIn("3.0.1", message)
 
     def test_the_empty_sbom_route_says_which_version_it_writes(self):
-        """create_empty_sbom writes 3.0.1 whatever was asked for, so naming it
-        beats implying the request is honoured."""
+        """create_empty_sbom writes no SPDX 3 but 3.0.1, so naming it beats
+        implying the request is honoured."""
         message = self._error("3.0.0")
 
         self.assertIn("which writes 3.0.1", message)

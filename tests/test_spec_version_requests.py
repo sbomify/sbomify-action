@@ -19,7 +19,9 @@ from sbomify_action._generation import GeneratorRegistry, create_default_registr
 from sbomify_action._generation.generators import cyclonedx_cargo, cyclonedx_gomod, cyclonedx_jvm
 from sbomify_action._generation.protocol import CYCLONEDX_VERSIONS, SPDX_VERSIONS, FormatVersion, GenerationInput
 from sbomify_action._generation.result import GenerationResult
-from sbomify_action.exceptions import SBOMGenerationError
+from sbomify_action.cli.main import Config, build_config, run_pipeline
+from sbomify_action.exceptions import ConfigurationError, SBOMGenerationError
+from sbomify_action.validation import validate_sbom_file_auto
 
 PROJECTS = Path(__file__).parent / "test-data" / "projects"
 
@@ -235,3 +237,57 @@ def test_a_refused_version_does_not_take_an_empty_document_along(tmp_path, monke
 def test_a_version_nobody_asked_for_is_reported_as_it_is(tmp_path, monkeypatch):
     result = _generate(tmp_path, monkeypatch, None, _Writes("modern", 10, "1.7"))
     assert (result.success, result.spec_version, result.validation_error) == (True, "1.7", None)
+
+
+# ---------------------------------------------------------------------------
+# LOCK_FILE=none: an SBOM built only from ADDITIONAL_PACKAGES, without a generator.
+
+
+def _from_additional_packages(tmp_path: Path, monkeypatch, sbom_format: str, spec_version: str | None) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ADDITIONAL_PACKAGES", "pkg:pypi/requests@2.31.0")
+    run_pipeline(
+        build_config(
+            lock_file="none",
+            sbom_format=sbom_format,
+            spec_version=spec_version,
+            component_name="app",
+            component_version="1.0.0",
+            augment=True,  # which refuses a document that its schema refuses
+            upload=False,
+            output_file="out.json",
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("sbom_format", "asked_for", "written"),
+    [
+        *(("cyclonedx", version, version) for version in ("1.3", "1.4", "1.5", "1.6", "1.7")),
+        ("cyclonedx", None, "1.6"),
+        ("spdx", "2.2", "2.2"),
+        ("spdx", "2.3", "2.3"),
+        ("spdx", "3.0.1", "3.0.1"),
+        ("spdx", None, "2.3"),
+    ],
+)
+def test_an_sbom_of_additional_packages_has_the_version_that_was_asked_for(
+    tmp_path, monkeypatch, sbom_format, asked_for, written
+):
+    _from_additional_packages(tmp_path, monkeypatch, sbom_format, asked_for)
+
+    checked = validate_sbom_file_auto(str(tmp_path / "out.json"))
+    assert (checked.sbom_format, checked.spec_version, checked.valid) == (sbom_format, written, True)
+
+
+@pytest.mark.parametrize(
+    ("sbom_format", "asked_for", "supported"),
+    [("cyclonedx", "1.2", "1.3, 1.4, 1.5, 1.6, 1.7"), ("spdx", "2.1", "2.2, 2.3, 3.0.1"), ("spdx", "3.0.0", "3.0.1")],
+)
+def test_a_version_that_additional_packages_cannot_have_is_refused(monkeypatch, sbom_format, asked_for, supported):
+    monkeypatch.setenv("ADDITIONAL_PACKAGES", "pkg:pypi/requests@2.31.0")
+    config = Config(
+        token="", component_id="", upload=False, lock_file="none", sbom_format=sbom_format, spec_version=asked_for
+    )
+    with pytest.raises(ConfigurationError, match=f"Invalid spec_version '{asked_for}'.* {supported}"):
+        config.validate()
