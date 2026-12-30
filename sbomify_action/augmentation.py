@@ -1727,6 +1727,11 @@ def augment_spdx3_sbom(
     payload = parse_spdx3_file(input_file)
     doc = get_spdx3_document(payload)
     root_pkg = get_spdx3_root_package(payload)
+    if root_pkg is None:
+        logger.warning(
+            "SPDX 3 SBOM names no root package, so supplier, licenses, version, VCS, security contact "
+            "and support period were not added"
+        )
 
     # Add sbomify tool
     tool_id = make_spdx3_spdx_id()

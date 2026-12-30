@@ -1449,24 +1449,35 @@ def get_spdx3_packages(payload: Payload) -> list[Package]:
 
 
 def get_spdx3_root_package(payload: Payload) -> Package | None:
-    """Find the root package (referenced by ``SpdxDocument.root_element``).
+    """Find the root package (what ``SpdxDocument.root_element`` leads to).
 
     Returns the first Package found among the document's ``root_element``
     references, or ``None``. Never the first package in the payload: that is
     a dependency as often as not, and callers write the component's name,
     version and PURL to whatever this returns.
+
+    A document may root on a ``software_Sbom`` that roots on the package, which
+    is what Yocto writes. The library does not model that element, so it is
+    looked up among the ones carried through.
     """
     doc = get_spdx3_document(payload)
     if doc is None:
         return None
 
-    for root_id in doc.root_element:
-        try:
-            element = payload.get_element(root_id)
-            if isinstance(element, Package):
-                return element
-        except KeyError:
+    elements: dict[str, Any] = payload.get_full_map()
+    collections: dict[str, Any] = {}
+    if isinstance(payload, Spdx3Payload):
+        collections = {elem.get("spdxId") or elem.get("@id") or "": elem for elem in payload.passthrough_elements}
+
+    queue, seen = list(doc.root_element), set()
+    for root_id in queue:
+        if not isinstance(root_id, str) or root_id in seen:
             continue
+        seen.add(root_id)
+        if isinstance(elements.get(root_id), Package):
+            return elements[root_id]
+        roots = collections.get(root_id, {}).get("rootElement", [])
+        queue.extend([roots] if isinstance(roots, str) else roots)
 
     return None
 

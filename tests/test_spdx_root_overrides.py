@@ -352,6 +352,55 @@ def test_spdx3_overrides_land_on_the_root_element(tmp_path, described):
     assert spdx_document["name"] == NAME
 
 
+def rooted_on_an_sbom(roots: str | list[str]) -> dict:
+    """A document whose root is a software_Sbom that names the package, as Yocto writes it."""
+    document = spdx3_with_a_dependency_first(described=True)
+    document["@graph"][0]["rootElement"] = ["urn:spdx.dev:sbom"]
+    document["@graph"].append(
+        {
+            "type": "software_Sbom",
+            "spdxId": "urn:spdx.dev:sbom",
+            "creationInfo": "_:CreationInfo0",
+            "software_sbomType": ["build"],
+            "rootElement": roots,
+        }
+    )
+    return document
+
+
+@pytest.mark.parametrize("roots", ["urn:spdx.dev:pkg-test", ["urn:spdx.dev:gone", "urn:spdx.dev:pkg-test"]])
+def test_an_spdx3_root_is_found_through_the_sbom_that_names_it(tmp_path, roots):
+    from sbomify_action.augmentation import augment_spdx3_sbom
+
+    path = tmp_path / "sbom.spdx3.json"
+    path.write_text(json.dumps(rooted_on_an_sbom(roots)))
+    cli_main._apply_sbom_purl_override(str(path), Cfg())
+
+    augment_spdx3_sbom(str(path), str(path), BACKEND, component_name=NAME, component_version=VERSION)
+
+    result = json.loads(path.read_text())
+    packages = spdx3_packages(result)
+    assert packages["urn:spdx.dev:pkg-test"][:2] == (NAME, VERSION)
+    assert packages["urn:spdx.dev:pkg-dep"] == ("arrow", "1.4.0", "pkg:pypi/arrow@1.4.0")
+    [root] = [e for e in result["@graph"] if e.get("spdxId") == "urn:spdx.dev:pkg-test"]
+    [supplier] = [e for e in result["@graph"] if e.get("spdxId") == root["suppliedBy"]]
+    assert supplier["name"] == "sbomify"
+
+
+@pytest.mark.parametrize("roots", [[], ["urn:spdx.dev:gone"], ["urn:spdx.dev:sbom"]], ids=["none", "gone", "itself"])
+def test_augmenting_an_spdx3_document_without_a_root_package_says_so(tmp_path, caplog, roots):
+    from sbomify_action.augmentation import augment_spdx3_sbom
+
+    document = rooted_on_an_sbom(roots)
+    path = tmp_path / "sbom.spdx3.json"
+    path.write_text(json.dumps(document))
+
+    augment_spdx3_sbom(str(path), str(path), BACKEND, component_version=VERSION)
+
+    assert spdx3_packages(json.loads(path.read_text())) == spdx3_packages(document)
+    assert "names no root package" in caplog.text
+
+
 # ---------------------------------------------------------------------------
 # Enrichment copies the root's supplier and version onto related packages.
 
