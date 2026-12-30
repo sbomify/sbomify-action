@@ -523,6 +523,11 @@ class TestAnUntrustedConfiguration:
             ("https://evil.example#x@github.com/o/r.git", ""),
             ("https://evil.example\\@github.com/o/r.git", ""),
             ("https://user:can\\ary@host/o/r.git", ""),
+            ("https://user:can/ary@host/o/r.git", ""),
+            # A second URL inside the first, as with a download mirror.
+            ("https://mirror/https://user:canary@github.com/o/r.git", ""),
+            ("https://mirror/https://github.com/o/r.git", "https://mirror/https://github.com/o/r.git"),
+            ("https://host:8443/o/r.git#v1", "https://host:8443/o/r.git#v1"),
             ("https://host/o/r@2.git", "https://host/o/r@2.git"),
             ("git+ssh://git@host/o/r.git", "git+ssh://git@host/o/r.git"),
             ("git@host:o/r.git", "git@host:o/r.git"),
