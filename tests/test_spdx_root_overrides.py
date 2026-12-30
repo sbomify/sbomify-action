@@ -214,6 +214,27 @@ def test_additional_packages_alone_describe_nothing_without_a_version_or_purl(tm
     assert [p["name"] for p in result["packages"]] == ["requests"]
 
 
+@pytest.mark.parametrize("augment", [False, True], ids=["augment-off", "augment-on"])
+def test_a_package_can_name_itself_the_root(tmp_path, monkeypatch, augment):
+    """DESCRIBED_BY is DESCRIBES read from the other end, and sbomify reads both."""
+    document = syft_uv_lock()
+    document["relationships"][-1] = {
+        "spdxElementId": ROOT,
+        "relatedSpdxElement": "SPDXRef-DOCUMENT",
+        "relationshipType": "DESCRIBED_BY",
+    }
+    # Not said to the document, so it makes no root.
+    document["relationships"].insert(
+        0, {"spdxElementId": ARROW, "relatedSpdxElement": ATTRS, "relationshipType": "DESCRIBED_BY"}
+    )
+
+    packages = by_id(run_on_uv_lock(tmp_path, monkeypatch, document, augment=augment))
+
+    assert (packages[ROOT]["versionInfo"], purls(packages[ROOT])) == (VERSION, [PURL])
+    assert (packages[ROOT]["name"] == NAME) == augment
+    assert (packages[ARROW]["name"], packages[ARROW]["versionInfo"]) == ("arrow", "1.4.0")
+
+
 # ---------------------------------------------------------------------------
 # The overrides alone, on documents that describe something other than one
 # package, or nothing at all.
