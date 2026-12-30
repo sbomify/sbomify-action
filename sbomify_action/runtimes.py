@@ -55,6 +55,7 @@ from typing import Any, TypeVar
 
 import requests
 
+from ._runtime.child_env import child_environment
 from .exceptions import SBOMGenerationError
 from .logging_config import logger
 from .tool_manifest import STAGE_RUNTIME, TOOLS_RELEASE, Bundle, bundle_for, tools_for_stage
@@ -488,7 +489,7 @@ def _verify_attestation(artifact: Path, bundle_url: str, label: str) -> None:
             str(artifact),
         ]
         try:
-            environment = {**os.environ, "COSIGN_MAX_ATTACHMENT_SIZE": _ATTESTATION_MAX_BLOB}
+            environment = {**child_environment(), "COSIGN_MAX_ATTACHMENT_SIZE": _ATTESTATION_MAX_BLOB}
             result = subprocess.run(  # noqa: S603
                 cmd, capture_output=True, text=True, timeout=_ATTESTATION_TIMEOUT, env=environment
             )

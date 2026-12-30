@@ -27,6 +27,7 @@ from sentry_sdk.integrations.threading import ThreadingIntegration
 # Add cyclonedx imports for proper SBOM handling
 from .. import format_display_name
 from .._runtime import CIPlatform, get_platform, legacy_workspaces, workspace_candidates
+from .._runtime.child_env import close_own_environment
 from .._runtime.output_guard import guard_output
 from .._upload import VALID_BOM_TYPES, VALID_DESTINATIONS
 from ..additional_packages import inject_additional_packages
@@ -4697,6 +4698,7 @@ def main() -> None:
     When called with CLI arguments, those take precedence over environment variables.
     """
     guard_output()
+    close_own_environment()
     cli(standalone_mode=True)
 
 

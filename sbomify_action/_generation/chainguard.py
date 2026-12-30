@@ -22,6 +22,7 @@ from cyclonedx.model.contact import OrganizationalEntity
 from cyclonedx.model.tool import Tool
 from packageurl import PackageURL
 
+from sbomify_action._runtime.child_env import child_environment
 from sbomify_action.exceptions import SBOMGenerationError
 from sbomify_action.logging_config import logger
 from sbomify_action.runtimes import ensure_runtime
@@ -80,7 +81,9 @@ def _run_crane(args: list[str]) -> str:
     cmd = ["crane"] + args
     logger.debug(f"Running: {' '.join(cmd)}")
     # nosemgrep: dangerous-subprocess-use-audit  # list-form, shell=False, fixed executable
-    result = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=60)
+    result = subprocess.run(
+        cmd, capture_output=True, text=True, check=True, timeout=60, env=child_environment(for_image=True)
+    )
     return result.stdout
 
 
@@ -90,7 +93,9 @@ def _run_cosign(args: list[str]) -> str:
     cmd = ["cosign"] + args
     logger.debug(f"Running: {' '.join(cmd)}")
     # nosemgrep: dangerous-subprocess-use-audit  # list-form, shell=False, fixed executable
-    result = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=120)
+    result = subprocess.run(
+        cmd, capture_output=True, text=True, check=True, timeout=120, env=child_environment(for_image=True)
+    )
     return result.stdout
 
 

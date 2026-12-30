@@ -254,6 +254,8 @@ In this repository:
 
 **Trivy** is currently not shipped, after [compromised releases in March 2026](https://sbomify.com/2026/03/26/trivy-compromise-hardening-sbomify-action/). The remaining generators cover every supported ecosystem.
 
+**Your build's environment.** Gradle, Maven, sbt and Mix projects are resolved by running their build. It receives your environment variables, except the credentials that belong to the action itself (`TOKEN`, `SBOMIFY_TOKEN`, `DTRACK_API_KEY`, `SENTRY_DSN`, the OIDC request variables, and container registry logins when no image is scanned). [SECURITY.md](https://github.com/sbomify/sbomify-action/blob/master/SECURITY.md#what-your-build-can-see) has the full list.
+
 **Error reports.** When the action fails because of a bug or a tool failure, it reports which step failed and where in its own code to sbomify's Sentry server. The report holds no command line, tool output, error text or file content, and names the repository only when it is public. Set `TELEMETRY=false` (or pass `--no-telemetry`) to turn it off. [SECURITY.md](https://github.com/sbomify/sbomify-action/blob/master/SECURITY.md#error-reports) lists every field.
 
 **Pinning.** Examples here use `@master` so they stay correct as the action moves. Do not ship that: pin to a release tag, or for production to a full 40-character commit SHA — see [SECURITY.md](https://github.com/sbomify/sbomify-action/blob/master/SECURITY.md). The wizard does this automatically for the workflows it generates.

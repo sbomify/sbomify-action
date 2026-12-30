@@ -39,6 +39,27 @@ When using sbomify-action in your workflows:
 3. **Store API tokens as GitHub secrets** — never hardcode them in workflow files
 4. **Review SBOM outputs** before uploading to ensure no sensitive information is included
 
+## What Your Build Can See
+
+Generating an SBOM from source can run code from your repository. Gradle, Maven, sbt, Mix and similar builds are
+programs, and so are their plugins. Scan a repository only if you would also build it, and take care with pull requests
+from forks.
+
+These environment variables are the action's own, and are not passed to any program it starts:
+
+- `TOKEN`, `SBOMIFY_TOKEN` and `DTRACK_API_KEY`
+- `ACTIONS_ID_TOKEN_REQUEST_TOKEN` and `ACTIONS_ID_TOKEN_REQUEST_URL`, which can request an OIDC token for the workflow
+- `ACTIONS_RUNTIME_TOKEN`, which can write to the build cache
+- `SENTRY_DSN`
+
+Container registry credentials are passed on only to scan an image: `DOCKER_AUTH_CONFIG`, `DOCKER_USER`,
+`DOCKER_PASSWORD`, `SYFT_REGISTRY_AUTH_*` (username, password, token), `TRIVY_USERNAME`, `TRIVY_PASSWORD` and
+`TRIVY_REGISTRY_TOKEN`.
+
+Every other variable reaches your build, because it may need it: credentials for private package registries, proxies,
+language settings, and also `GITHUB_TOKEN` if you set it. Give the step only the secrets it needs. Prefer the
+environment variable `TOKEN` over the `--token` flag, since other processes can read a command line.
+
 ## Error Reports
 
 The action reports its own failures to a Sentry server run by sbomify (`sentry.vikpire.com`). This is on by default.
