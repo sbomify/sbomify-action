@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import json
+import re
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
 import requests
+import yaml
 
 from sbomify_action.cli.wizard import apply as apply_mod
 from sbomify_action.cli.wizard import ci_emitter
@@ -426,6 +430,95 @@ def test_emit_token_mode_no_attestation_no_permissions_block(tmp_path: Path) -> 
     yaml = emit_workflow(plan, facts=facts, api_base_url="https://app.sbomify.com")
     assert "permissions:" not in yaml
     assert "TOKEN: ${{ secrets.SBOMIFY_TOKEN }}" in yaml
+
+
+#: Names people use, and what YAML makes of them when nothing quotes them.
+AWKWARD = [
+    "Payments: API",
+    'it\'s "quoted"',
+    "api # internal",
+    "@acme/web",
+    "- dash",
+    "{braces}",
+    "[brackets], and a comma",
+    "*alias",
+    "yes",
+    "null",
+    "1.10",
+    "12e456",
+    " padded ",
+    "two\nlines",
+    "line\u2028separator",
+    "Zürich",
+    "a very long name " * 10 + "end",
+    "costs ${{ secrets.SBOMIFY_TOKEN }}",
+    "${{",
+]
+
+
+def _evaluated(value: str) -> str:
+    """``value`` after GitHub replaced the expressions in it, if they are plain strings."""
+    return re.sub(r"\$\{\{ '([^']*)' \}\}", r"\1", value)
+
+
+@pytest.mark.parametrize("name", AWKWARD)
+def test_emit_values_read_back_as_they_were_entered(tmp_path: Path, name: str) -> None:
+    """A name used to be pasted in as it was. One with a colon broke the file,
+    and one with ``${{`` was evaluated by GitHub."""
+    lockfile = DiscoveredLockfile(
+        path=tmp_path / name / "uv.lock",
+        rel_path=Path(name) / "uv.lock",
+        ecosystem="python",
+        suggested_name="widget-py",
+        nested_repo=name,
+        nested_repo_kind="submodule",
+    )
+    plan = Plan(use_product_id="prod-1", attestation=True, create_components=[PlannedComponent(lockfile, name=name)])
+
+    text = emit_workflow(
+        plan,
+        facts=_facts(tmp_path, branch=name),
+        api_base_url="https://app.sbomify.com",
+        component_ids={str(lockfile.rel_path): name},
+    )
+
+    workflow = yaml.safe_load(text)
+    [row] = workflow["jobs"]["sbom"]["strategy"]["matrix"]["include"]
+    assert _evaluated(row["component_name"]) == name
+    assert _evaluated(row["component_id"]) == name
+    assert _evaluated(row["lockfile"]) == f"{name}/uv.lock"
+    assert _evaluated(row["submodule_path"]) == name
+    # Only what we wrote ourselves is left for GitHub to evaluate.
+    assert "${{ secrets" not in str(row)
+    # PyYAML reads ``on`` as true.
+    push = workflow[True]["push"]
+    assert push["branches"] == [name.replace("${{", "*")]
+    assert push["paths"] == [f"{name}/uv.lock".replace("${{", "*"), ".github/workflows/sboms.yml"]
+
+
+def test_emit_quotes_a_number_only_github_reads_as_one(tmp_path: Path) -> None:
+    """PyYAML would read this one back as a string either way."""
+    plan = Plan(
+        use_product_id="prod-1",
+        create_components=[PlannedComponent(lockfile=_python_lockfile(tmp_path), name="widget-py")],
+    )
+    text = emit_workflow(
+        plan, facts=_facts(tmp_path), api_base_url="https://app.sbomify.com", component_ids={"uv.lock": "12e456"}
+    )
+    assert "            component_id: '12e456'\n" in text
+
+
+def test_emit_product_id_stays_inside_its_json(tmp_path: Path) -> None:
+    plan = Plan(
+        use_product_id='it\'s "p": ${{ github.token }}',
+        release_strategy="tag",
+        create_components=[PlannedComponent(lockfile=_python_lockfile(tmp_path), name="widget-py")],
+    )
+    text = emit_workflow(plan, facts=_facts(tmp_path, tags=True), api_base_url="https://app.sbomify.com")
+
+    [step] = [s for s in yaml.safe_load(text)["jobs"]["sbom"]["steps"] if "PRODUCT_RELEASE" in s.get("env", {})]
+    release = _evaluated(step["env"]["PRODUCT_RELEASE"])
+    assert json.loads(release) == ['it\'s "p": ${{ github.token }}:${{ steps.ver.outputs.v }}']
 
 
 def test_emit_uses_supplied_action_ref(tmp_path: Path) -> None:
