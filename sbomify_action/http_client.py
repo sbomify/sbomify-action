@@ -1,9 +1,14 @@
 """HTTP client utilities with consistent user agent."""
 
+import logging
+import os
 import re
 from typing import Optional
 
 from .exceptions import ConfigurationError
+
+# By name: logging_config imports the platforms, and one of them imports this module.
+logger = logging.getLogger("sbomify_action")
 
 
 def _get_package_version() -> str:
@@ -73,3 +78,22 @@ def get_default_headers(token: Optional[str] = None, content_type: Optional[str]
     if content_type:
         headers["Content-Type"] = content_type
     return headers
+
+
+def github_auth_headers() -> dict[str, str]:
+    """Authorization header for the GitHub API when a token is available.
+
+    The API is rate limited to 60 requests/hour per IP when unauthenticated,
+    and CI runners share IPs, so lookups fail intermittently there. An
+    authenticated call gets 5000/hour.
+
+    No token is required, and one that cannot be sent is left out: the lookups
+    that use this are best effort.
+    """
+    name = "GITHUB_TOKEN" if os.environ.get("GITHUB_TOKEN") else "GH_TOKEN"
+    try:
+        token = clean_credential(os.environ.get(name, ""), name)
+    except ConfigurationError as e:
+        logger.warning(f"{e} Continuing without it.")
+        return {}
+    return {"Authorization": f"Bearer {token}"} if token else {}
