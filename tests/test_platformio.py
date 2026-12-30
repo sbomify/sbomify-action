@@ -518,17 +518,21 @@ class TestAnUntrustedConfiguration:
             ("ssh://user:canary@host/o/r.git", "ssh://host/o/r.git"),
             ("https://host/o/r.zip?private_token=canary&sha=1#v1", "https://host/o/r.zip#v1"),
             ("https://host?private_token=canary", "https://host"),
-            # Clients disagree on where the host is in these, so nothing is claimed.
+            # It is not plain where a login ends in these, so nothing is claimed.
             ("https://evil.example?x@github.com/o/r.git", ""),
             ("https://evil.example#x@github.com/o/r.git", ""),
             ("https://evil.example\\@github.com/o/r.git", ""),
             ("https://user:can\\ary@host/o/r.git", ""),
             ("https://user:can/ary@host/o/r.git", ""),
+            ("https://can/ary@host/o/r.git", ""),
+            ("https://user:c@n/ary@host/o/r.git", ""),
+            ("https://user:can/ary?x@host/o/r.git", ""),
+            ("https://host/o/r@2.git", ""),
+            ("https://mirror/user:canary@github.com/o/r.git", ""),
             # A second URL inside the first, as with a download mirror.
             ("https://mirror/https://user:canary@github.com/o/r.git", ""),
             ("https://mirror/https://github.com/o/r.git", "https://mirror/https://github.com/o/r.git"),
             ("https://host:8443/o/r.git#v1", "https://host:8443/o/r.git#v1"),
-            ("https://host/o/r@2.git", "https://host/o/r@2.git"),
             ("git+ssh://git@host/o/r.git", "git+ssh://git@host/o/r.git"),
             ("git@host:o/r.git", "git@host:o/r.git"),
             ("file:///srv/r.git", "file:///srv/r.git"),

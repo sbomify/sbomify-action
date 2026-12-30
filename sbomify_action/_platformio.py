@@ -774,17 +774,17 @@ def _without_login(uri: str) -> str:
     host has its own name for a token in it. The `git@` of an SSH URL is not
     a secret.
 
-    Empty if it is not plain where the login ends and the host begins, or if
-    another login may follow, as in a mirror's URL with a second URL in it:
-    a guess could print a password, or name a host the library never came
-    from.
+    Empty if an "@" is left after that, or a client may see the host end
+    earlier. It can belong to a password with a slash in it or to the URL
+    behind a mirror's, and a guess could print a password, or name a host the
+    library never came from. A plain "@" in a path costs that library its URL.
     """
     start, separator, rest = uri.partition("://")
     if not separator:
         return uri
     authority, slash, path = rest.partition("/")
     login, at, host = authority.rpartition("@")
-    if at and re.search(r"[\\?#]", authority) or "@" in path and (":" in host or "://" in path):
+    if "@" in path or (at and re.search(r"[\\?#]", authority)):
         return ""
     url, hash_sign, ref = f"{host}{slash}{path}".partition("#")
     return f"{start}://{'git@' if login == 'git' else ''}{url.partition('?')[0]}{hash_sign}{ref}"
