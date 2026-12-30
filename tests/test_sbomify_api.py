@@ -266,6 +266,15 @@ def test_a_duplicate_after_a_503_says_it_may_be_our_own(
     assert ("That try may have stored it" in caplog.text) is warned
 
 
+def test_a_release_tag_that_exists_after_a_503_is_no_warning(
+    waits: list[float], caplog: pytest.LogCaptureFixture
+) -> None:
+    client, _ = _client_with([_busy(), _FakeResponse(409, {"error_code": "DUPLICATE_ARTIFACT"})])
+    with caplog.at_level(logging.WARNING, logger="sbomify_action"):
+        client.tag_sbom_with_release("s1", "r1")
+    assert caplog.messages == ["sbomify is busy (HTTP 503). Waiting 5s before retry 1 of 4."]
+
+
 @pytest.fixture
 def busy_once_server() -> Iterator[tuple[str, list[bytes]]]:
     """A server that reads every body whole, answers the first with 503 and the rest with 201."""

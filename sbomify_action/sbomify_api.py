@@ -190,7 +190,8 @@ def send_with_busy_retry(send: Callable[[], requests.Response], *, upload: bool 
     the request may have been carried out. Sending it again is still safe,
     because the server refuses a second copy as a duplicate, or for a VEX goes
     by the newer of two equal documents. A 409 does not tell whose copy came
-    first, so it is passed on as it is, with a warning saying so.
+    first, so it is passed on as it is. For an ``upload`` a warning says so;
+    the other calls recover from a 409 on their own.
     """
     waited = _busy_waited.seconds
     kind = "upload" if upload else "other"
@@ -218,7 +219,7 @@ def send_with_busy_retry(send: Callable[[], requests.Response], *, upload: bool 
         response = send()
     if response.status_code not in BUSY_STATUSES:
         waited[kind] = 0.0
-    if seen_503 and response.status_code == 409:
+    if upload and seen_503 and response.status_code == 409:
         logger.warning(
             "sbomify says this already exists, after an earlier try in this run got HTTP 503. "
             "That try may have stored it, or it was there before. Check in sbomify before you delete it "
