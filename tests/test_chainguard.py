@@ -2,6 +2,7 @@
 
 import base64
 import json
+import subprocess
 from unittest.mock import patch
 
 import pytest
@@ -479,6 +480,39 @@ class TestFetchChainguardSbom:
 
         assert result["spdxVersion"] == "SPDX-2.3"
         assert len(result["packages"]) == 3
+
+    @patch("sbomify_action._generation.chainguard.ensure_runtime")
+    @patch("sbomify_action._generation.chainguard._run_cosign")
+    def test_the_signature_is_checked_against_chainguards_identity(self, mock_cosign, mock_which):
+        mock_cosign.return_value = _make_cosign_attestation_output(SAMPLE_SPDX_SBOM)
+        fetch_chainguard_sbom(ChainguardBaseImage(image_ref="cgr.dev/chainguard/python", digest="sha256:abc"))
+
+        (arguments,) = mock_cosign.call_args.args
+        assert arguments[0] == "verify-attestation"
+        assert arguments[-1] == "cgr.dev/chainguard/python@sha256:abc"
+        options = dict(zip(arguments[1:-1:2], arguments[2:-1:2], strict=True))
+        # Exact values: a pattern or a missing option would accept other signers.
+        assert options == {
+            "--type": "https://spdx.dev/Document",
+            "--certificate-oidc-issuer": "https://token.actions.githubusercontent.com",
+            "--certificate-identity": "https://github.com/chainguard-images/images/.github/workflows/release.yaml"
+            "@refs/heads/main",
+        }
+
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            subprocess.CalledProcessError(1, "cosign", stderr="Error: no matching attestations"),
+            subprocess.TimeoutExpired("cosign", 120),
+        ],
+    )
+    @patch("sbomify_action._generation.chainguard.ensure_runtime")
+    @patch("sbomify_action._generation.chainguard._run_cosign")
+    def test_an_unverified_sbom_is_refused(self, mock_cosign, mock_which, failure):
+        """RuntimeError is what the caller answers with a normal scan."""
+        mock_cosign.side_effect = failure
+        with pytest.raises(RuntimeError):
+            fetch_chainguard_sbom(ChainguardBaseImage(image_ref="cgr.dev/chainguard/python", digest="sha256:abc"))
 
     @patch("sbomify_action._generation.chainguard.ensure_runtime")
     @patch("sbomify_action._generation.chainguard._run_cosign")

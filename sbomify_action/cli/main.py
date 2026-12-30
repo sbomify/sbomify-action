@@ -2497,7 +2497,7 @@ def run_pipeline(config: Config) -> None:
                     try:
                         spdx_sbom = fetch_chainguard_sbom(chainguard_info)
                     except RuntimeError as e:
-                        logger.warning(f"Failed to fetch Chainguard SBOM, falling back to normal generation: {e}")
+                        logger.warning(f"Not using a Chainguard SBOM, falling back to normal generation: {e}")
                         chainguard_info = None
 
                 if chainguard_info:
@@ -2520,7 +2520,7 @@ def run_pipeline(config: Config) -> None:
                             )
 
                     log_warning(
-                        "Using the SBOM published by Chainguard for this image. It covers the "
+                        "Using the SBOM signed by Chainguard for this image. It covers the "
                         "packages in the Chainguard base image only — anything your Dockerfile "
                         "adds on top (your application binary, files brought in via COPY/ADD, "
                         "artifacts from other build stages via COPY --from=..., etc.) will NOT "

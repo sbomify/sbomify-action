@@ -28,6 +28,13 @@ from sbomify_action.logging_config import logger
 from sbomify_action.runtimes import ensure_runtime
 from sbomify_action.serialization import serialize_cyclonedx_bom
 
+_SPDX_PREDICATE_TYPE = "https://spdx.dev/Document"
+
+# Who signs the images in cgr.dev/chainguard: the release workflow of Chainguard's
+# public image repository. An image signed by another workflow is scanned instead.
+_CHAINGUARD_OIDC_ISSUER = "https://token.actions.githubusercontent.com"
+_CHAINGUARD_IDENTITY = "https://github.com/chainguard-images/images/.github/workflows/release.yaml@refs/heads/main"
+
 
 @dataclass
 class ChainguardBaseImage:
@@ -348,7 +355,11 @@ def detect_chainguard_image(docker_image: str) -> ChainguardBaseImage | None:
 
 
 def fetch_chainguard_sbom(info: ChainguardBaseImage) -> dict[str, Any]:
-    """Download the SPDX SBOM from a Chainguard image's cosign attestation.
+    """Get the SPDX SBOM that Chainguard signed for one of its images.
+
+    An attestation is stored beside the image and is only as good as its
+    signature, so cosign checks that Chainguard's release workflow signed it
+    for this digest. An SBOM that does not pass is never returned.
 
     Args:
         info: Detected Chainguard image info with per-architecture digest
@@ -357,7 +368,7 @@ def fetch_chainguard_sbom(info: ChainguardBaseImage) -> dict[str, Any]:
         SPDX document as a dict
 
     Raises:
-        RuntimeError: If SBOM cannot be fetched or parsed
+        RuntimeError: If SBOM cannot be fetched, verified or parsed
     """
     # cosign is fetched on demand rather than baked into the image: it is
     # 141MB and only this Chainguard path uses it.
@@ -370,9 +381,22 @@ def fetch_chainguard_sbom(info: ChainguardBaseImage) -> dict[str, Any]:
     logger.info(f"Fetching Chainguard SBOM for {image_with_digest}")
 
     try:
-        output = _run_cosign(["download", "attestation", image_with_digest])
+        output = _run_cosign(
+            [
+                "verify-attestation",
+                "--type",
+                _SPDX_PREDICATE_TYPE,
+                "--certificate-oidc-issuer",
+                _CHAINGUARD_OIDC_ISSUER,
+                "--certificate-identity",
+                _CHAINGUARD_IDENTITY,
+                image_with_digest,
+            ]
+        )
     except subprocess.CalledProcessError as e:
-        raise RuntimeError(f"Failed to download attestation for {image_with_digest}: {e.stderr or e}") from e
+        raise RuntimeError(f"No SBOM signed by Chainguard for {image_with_digest}: {e.stderr or e}") from e
+    except subprocess.TimeoutExpired as e:
+        raise RuntimeError(f"Verifying the SBOM of {image_with_digest} timed out") from e
 
     # Parse each line as a JSON attestation envelope
     for line in output.strip().split("\n"):
@@ -394,7 +418,7 @@ def fetch_chainguard_sbom(info: ChainguardBaseImage) -> dict[str, Any]:
         except (json.JSONDecodeError, ValueError, UnicodeDecodeError, binascii.Error):
             continue
 
-        if payload.get("predicateType") == "https://spdx.dev/Document":
+        if payload.get("predicateType") == _SPDX_PREDICATE_TYPE:
             predicate = payload.get("predicate", {})
             if predicate.get("spdxVersion"):
                 pkg_count = len(predicate.get("packages", []))
