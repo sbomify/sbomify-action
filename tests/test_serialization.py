@@ -33,6 +33,7 @@ from sbomify_action.serialization import (
     sanitize_spdx_purls,
     serialize_cyclonedx_bom,
 )
+from sbomify_action.validation import validate_sbom_data
 
 
 class TestExtractComponentInfoFromPurl:
@@ -2274,8 +2275,9 @@ class TestSanitizeCycloneDXLicenses:
         assert data["components"][0]["licenses"][0]["expression"] == "MIT"
         assert "license" not in data["components"][0]["licenses"][0]
 
-    def test_mixed_metadata_licenses_consolidated(self):
-        """Mixed license/expression in metadata.licenses should be consolidated."""
+    def test_mixed_metadata_licenses_are_listed(self):
+        """An expression next to a listed licence is listed by name: the document
+        gives no operator between the two."""
         data = {
             "metadata": {
                 "licenses": [
@@ -2287,11 +2289,10 @@ class TestSanitizeCycloneDXLicenses:
         }
         count = sanitize_cyclonedx_licenses(data)
         assert count >= 2
-        licenses = data["metadata"]["licenses"]
-        assert len(licenses) == 1
-        assert "expression" in licenses[0]
-        assert "MIT" in licenses[0]["expression"]
-        assert "GPL-2.0-only" in licenses[0]["expression"]
+        assert data["metadata"]["licenses"] == [
+            {"license": {"id": "MIT"}},
+            {"license": {"name": "GPL-2.0-only OR Apache-2.0"}},
+        ]
 
     def test_nested_compound_with_parentheses(self):
         """Nested compound like (MIT OR BSD) AND Apache should move to expression."""
@@ -2307,44 +2308,71 @@ class TestSanitizeCycloneDXLicenses:
         assert count == 1
         assert data["components"][0]["licenses"][0]["expression"] == "(MIT OR BSD-2-Clause) AND Apache-2.0"
 
-    def test_mixed_valid_and_compound_consolidated(self):
-        """Component with valid ID + compound expression should consolidate."""
+    @pytest.mark.parametrize("version", ["1.4", "1.6"])
+    def test_mixed_licenses_keep_all_they_say(self, version):
+        """A listed licence, an expression, a compound id with a text, and a custom one."""
+        text = {"content": "The text"}
         data = {
+            "bomFormat": "CycloneDX",
+            "specVersion": version,
+            "version": 1,
             "components": [
                 {
+                    "type": "library",
                     "name": "pkg",
+                    "version": "1",
                     "licenses": [
-                        {"license": {"id": "MIT"}},
-                        {"license": {"id": "GPL-2.0-only OR LGPL-2.1-only"}},
-                    ],
-                }
-            ]
-        }
-        sanitize_cyclonedx_licenses(data)
-        licenses = data["components"][0]["licenses"]
-        assert len(licenses) == 1
-        assert "expression" in licenses[0]
-        assert "MIT" in licenses[0]["expression"]
-        assert "GPL-2.0-only" in licenses[0]["expression"]
-
-    def test_mixed_valid_compound_and_invalid_consolidated(self):
-        """Three-way mix: valid ID + compound + invalid should all consolidate."""
-        data = {
-            "components": [
-                {
-                    "name": "pkg",
-                    "licenses": [
-                        {"license": {"id": "MIT"}},
-                        {"license": {"id": "GPL-3.0-only OR LGPL-3.0-only"}},
+                        {"license": {"id": "MIT", "url": "https://mit.test"}},
+                        {"expression": "GPL-3.0-only AND LGPL-3.0-only"},
+                        {"license": {"id": "Zlib OR ISC", "text": text}},
                         {"license": {"id": "Custom License XYZ"}},
                     ],
                 }
+            ],
+        }
+        written = json.loads(serialize_cyclonedx_bom(load_cyclonedx_bom(data), version))
+        assert written["components"][0]["licenses"] == [
+            {"license": {"id": "MIT", "url": "https://mit.test"}},
+            {"license": {"name": "GPL-3.0-only AND LGPL-3.0-only"}},
+            {"license": {"name": "Zlib OR ISC", "text": text}},
+            {"license": {"name": "Custom License XYZ"}},
+        ]
+        assert validate_sbom_data(written, "cyclonedx", version).valid
+
+    def test_a_listed_expression_keeps_the_names_in_it(self):
+        data = {
+            "components": [
+                {"name": "pkg", "licenses": [{"license": {"id": "MIT"}}, {"expression": "GPLv2+ AND ISC"}]},
             ]
         }
         sanitize_cyclonedx_licenses(data)
-        licenses = data["components"][0]["licenses"]
-        assert len(licenses) == 1
-        assert "expression" in licenses[0]
+        assert data["components"] == [
+            {"name": "pkg", "licenses": [{"license": {"id": "MIT"}}, {"license": {"name": "GPLv2+ AND ISC"}}]}
+        ]
+
+    def test_two_expressions_are_listed_too(self):
+        data = {"components": [{"name": "pkg", "licenses": [{"expression": "MIT OR ISC"}, {"expression": "Zlib"}]}]}
+        sanitize_cyclonedx_licenses(data)
+        assert data["components"][0]["licenses"] == [{"license": {"name": "MIT OR ISC"}}, {"license": {"name": "Zlib"}}]
+
+    def test_mixed_licenses_stay_as_they_are_in_1_7(self):
+        """1.7 allows an expression next to a listed licence."""
+        licenses = [{"license": {"id": "MIT"}}, {"expression": "Zlib OR ISC"}]
+        data = {
+            "bomFormat": "CycloneDX",
+            "specVersion": "1.7",
+            "version": 1,
+            "components": [{"type": "library", "name": "pkg", "licenses": copy.deepcopy(licenses)}],
+        }
+        written = json.loads(serialize_cyclonedx_bom(load_cyclonedx_bom(data), "1.7"))
+        assert written["components"][0]["licenses"] == licenses
+        assert validate_sbom_data(written, "cyclonedx", "1.7").valid
+
+    def test_a_compound_id_keeps_its_ref_and_acknowledgement(self):
+        rest = {"bom-ref": "lic", "acknowledgement": "declared"}
+        data = {"components": [{"name": "pkg", "licenses": [{"license": {"id": "MIT OR ISC", **rest}}]}]}
+        sanitize_cyclonedx_licenses(data)
+        assert data["components"][0]["licenses"] == [{"expression": "MIT OR ISC", **rest}]
 
     def test_multiple_valid_ids_not_consolidated(self):
         """Multiple valid single IDs should NOT be consolidated (no mixing)."""

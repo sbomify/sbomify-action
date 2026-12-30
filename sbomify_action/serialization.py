@@ -1253,54 +1253,24 @@ def sanitize_cyclonedx_licenses(data: dict[str, Any]) -> int:
     tracker = get_transformation_tracker()
     defined: LicenseRefs = {}
 
-    def _consolidate_mixed_license_types(license_choices: list[Any], component: str | None = None) -> int:
-        """Consolidate mixed license/expression entries into a single expression.
+    def _separate_mixed_license_types(license_choices: list[Any], component: str | None = None) -> int:
+        """List every expression by name where it stands next to a listed licence.
 
-        cyclonedx-python-lib cannot serialize a component that has both
-        LicenseExpression and DisjunctiveLicense objects. When sanitization
-        produces a mix, consolidate all entries into one OR expression.
+        Before 1.7 a component states either a list of licences or one
+        expression. Joining them into one expression would need an operator the
+        document does not give, and leaves no room for their texts and URLs.
         """
-        has_expression = any("expression" in c for c in license_choices if isinstance(c, dict))
-        has_license = any("license" in c for c in license_choices if isinstance(c, dict))
-        if not (has_expression and has_license):
+        if data.get("specVersion") == "1.7":
             return 0
-
-        # Collect all license identifiers and expressions
-        parts: list[str] = []
-        for choice in license_choices:
-            if not isinstance(choice, dict):
-                continue
-            expr = choice.get("expression")
-            if isinstance(expr, str) and expr:
-                # Wrap in parens if it contains AND to preserve precedence in OR join
-                parts.append(f"({expr})" if " AND " in expr else expr)
-            elif "license" in choice:
-                lic = choice["license"]
-                if isinstance(lic, dict):
-                    part = lic.get("id") or lic.get("name")
-                    if isinstance(part, str) and part:
-                        parts.append(part)
-
-        if not parts:
+        expressions = [c for c in license_choices if isinstance(c, dict) and "expression" in c]
+        if not expressions or len(license_choices) == 1:
             return 0
-
-        # Replace all entries with a single expression. This asserts a dual
-        # licence the source document did not state, so it is recorded rather
-        # than only logged: since the walk reaches sub-components, it can now
-        # apply to every package under a container image, not just the top
-        # level. The alternative is worse -- cyclonedx-python-lib refuses to
-        # serialize a mixed set at all.
-        combined = " OR ".join(parts)
-        original = " , ".join(parts)
-        license_choices.clear()
-        license_choices.append({"expression": combined})
-        logger.debug(
-            "Consolidated mixed license/expression entries into single expression for %s: %r",
-            component or "unknown",
-            combined,
-        )
-        tracker.record_license_sanitized(original, f"expression:{combined}", component=component)
-        return 1
+        for choice in expressions:
+            expression = choice["expression"]
+            _name_instead_of_expression(choice)
+            logger.debug("Listing license expression by name for %s: %r", component or "unknown", expression)
+            tracker.record_license_sanitized(expression, f"name:{expression}", component=component)
+        return len(expressions)
 
     def _sanitize_license_choices(
         license_choices: list[Any], owner: dict[str, Any], component: str | None = None
@@ -1327,12 +1297,20 @@ def sanitize_cyclonedx_licenses(data: dict[str, Any]) -> int:
                 license_id = license_obj.get("id")
                 if license_id:
                     # Compound expressions (containing OR/AND) belong in expression, not id
-                    if _is_compound_expression(license_id):
+                    if license_obj.keys() - {"id", "bom-ref", "acknowledgement"} and _is_compound_expression(
+                        license_id
+                    ):
+                        # An expression has no room for the text and the URL
+                        license_obj["name"] = license_obj.pop("id")
+                        tracker.record_license_sanitized(license_id, f"name:{license_id}", component=component)
+                        count += 1
+                    elif _is_compound_expression(license_id):
                         # Remove the license wrapper — expression is a peer of license, not nested
                         existing_expr = choice.get("expression")
                         choice.pop("license", None)
                         if not existing_expr:
                             choice["expression"] = license_id
+                            choice.update({key: value for key, value in license_obj.items() if key != "id"})
                             logger.debug("Moving compound expression from license.id to expression: %r", license_id)
                             tracker.record_license_sanitized(
                                 license_id, f"expression:{license_id}", component=component
@@ -1417,8 +1395,11 @@ def sanitize_cyclonedx_licenses(data: dict[str, Any]) -> int:
             licenses = holder.get("licenses")
             if not isinstance(licenses, list):
                 continue
+            # Before the names in an expression are replaced, and again for the
+            # ids that turn out to be one
+            count += _separate_mixed_license_types(licenses, component=name)
             count += _sanitize_license_choices(licenses, entry, component=name)
-            count += _consolidate_mixed_license_types(licenses, component=name)
+            count += _separate_mixed_license_types(licenses, component=name)
         return count
 
     # Process metadata licenses, and those of the root component it describes
