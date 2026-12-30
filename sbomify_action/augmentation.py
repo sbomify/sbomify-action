@@ -70,13 +70,18 @@ from .console import get_audit_trail
 from .exceptions import SBOMValidationError
 from .logging_config import logger
 from .serialization import (
+    LicenseRefs,
+    _canonical_spdx_license_id,
     get_spdx_root_package,
     is_unset,
+    license_ref_properties,
+    license_refs,
     link_root_dependencies,
     load_cyclonedx_bom,
     load_spdx_document,
     purl_at_version,
     sanitize_dependency_graph,
+    sanitize_license_expression,
     serialize_cyclonedx_bom,
     write_spdx_document,
 )
@@ -415,6 +420,43 @@ def _is_cdx_version_at_least(spec_version: Optional[str], min_major: int, min_mi
     return (major > min_major) or (major == min_major and minor >= min_minor)
 
 
+def _add_licenses_to_cyclonedx(bom: Bom, licenses: list[Any], override_sbom_metadata: bool) -> None:
+    """State the configured licenses in ``metadata.licenses``.
+
+    CycloneDX takes either one expression or a list, and only a listed license has
+    room for a text and a URL. So custom licenses make it a list, unless there is
+    an expression among the licenses. Then it is one expression, and what it refers
+    to is written as properties.
+    """
+    has_expression = any(isinstance(lic, str) and any(op in lic for op in SPDX_LOGICAL_OPERATORS) for lic in licenses)
+    all_spdx = all(isinstance(lic, str) and _canonical_spdx_license_id(lic) for lic in licenses)
+    added: list[Any]
+    if has_expression or (all_spdx and len(licenses) > 1):
+        expression, extracted = _convert_backend_licenses_to_spdx_expression(licenses)
+        added = [LicenseExpression(value=expression)]
+        for name, value in license_ref_properties(license_refs(extracted)).items():
+            bom.metadata.properties.add(Property(name=name, value=value))
+    else:
+        added = [license_obj for lic in licenses if (license_obj := _process_license_data(lic))]
+
+    if added and override_sbom_metadata:
+        bom.metadata.licenses.clear()
+    added = [lic for lic in added if lic not in bom.metadata.licenses]
+    for license_obj in added:
+        value = license_obj.value if isinstance(license_obj, LicenseExpression) else license_obj.id or license_obj.name
+        get_audit_trail().record_license_added(value)
+    if added and bom.metadata.licenses:
+        # What the document states stays, and an expression cannot stand next to it.
+        added = [
+            DisjunctiveLicense(name=lic.value, bom_ref=lic.bom_ref, acknowledgement=lic.acknowledgement)
+            if isinstance(lic, LicenseExpression)
+            else lic
+            for lic in [*bom.metadata.licenses, *added]
+        ]
+        bom.metadata.licenses.clear()
+    bom.metadata.licenses.update(added)
+
+
 def _process_license_data(license_data: Any) -> Optional[Any]:
     """
     Process license data from backend into CycloneDX license objects.
@@ -438,6 +480,8 @@ def _process_license_data(license_data: Any) -> Optional[Any]:
             except Exception:
                 # If expression parsing fails, treat as simple name
                 return DisjunctiveLicense(name=license_data)
+        elif spdx_id := _canonical_spdx_license_id(license_data):
+            return DisjunctiveLicense(id=spdx_id)
         else:
             # Simple license name
             return DisjunctiveLicense(name=license_data)
@@ -721,45 +765,8 @@ def augment_cyclonedx_sbom(
             audit_trail.record_author_added(author_data.get("name", "Unknown"), author_data.get("email"))
 
     # Add licenses if present
-    # Note: CycloneDX spec requires that if LicenseExpression is used, there can be ONLY ONE license
-    # See: https://github.com/CycloneDX/specification/pull/205
-    if "licenses" in augmentation_data:
-        license_count = len(augmentation_data["licenses"])
-
-        # Check if any license contains operators (is an expression)
-        has_expressions = any(
-            isinstance(lic, str) and any(op in lic for op in SPDX_LOGICAL_OPERATORS)
-            for lic in augmentation_data["licenses"]
-        )
-
-        if license_count == 0:
-            # No licenses to add
-            pass
-        elif has_expressions or license_count > 1:
-            # Combine all licenses into a single LicenseExpression
-            # This is required when: (a) any license has operators, or (b) we have multiple licenses
-            license_parts = []
-            for license_data in augmentation_data["licenses"]:
-                if isinstance(license_data, str):
-                    license_parts.append(license_data)
-                elif isinstance(license_data, dict):
-                    license_name = license_data.get("name", "")
-                    if license_name:
-                        license_parts.append(license_name)
-
-            if license_parts:
-                # Combine all licenses with OR (common pattern for dual/multi-licensing)
-                combined_expression = " OR ".join(license_parts)
-                bom.metadata.licenses.add(LicenseExpression(value=combined_expression))
-                audit_trail.record_license_added(combined_expression)
-        else:
-            # Single license, no operators - safe to use DisjunctiveLicense
-            license_data = augmentation_data["licenses"][0]
-            license_obj = _process_license_data(license_data)
-            if license_obj:
-                bom.metadata.licenses.add(license_obj)
-                license_str = license_data if isinstance(license_data, str) else license_data.get("name", "Unknown")
-                audit_trail.record_license_added(license_str)
+    if augmentation_data.get("licenses"):
+        _add_licenses_to_cyclonedx(bom, augmentation_data["licenses"], override_sbom_metadata)
 
     # Apply component name override if specified
     if component_name:
@@ -1026,7 +1033,9 @@ def _sanitize_license_ref_id(name: str) -> str:
     return sanitized
 
 
-def _convert_backend_licenses_to_spdx_expression(licenses: list[Any]) -> Tuple[str, List[ExtractedLicensingInfo]]:
+def _convert_backend_licenses_to_spdx_expression(
+    licenses: list[Any], defined: LicenseRefs | None = None
+) -> Tuple[str, List[ExtractedLicensingInfo]]:
     """
     Convert backend license data to SPDX license expression and ExtractedLicensingInfo objects.
 
@@ -1035,57 +1044,52 @@ def _convert_backend_licenses_to_spdx_expression(licenses: list[Any]) -> Tuple[s
 
     Args:
         licenses: List of license data from backend (strings or dicts)
+        defined: The LicenseRefs the document defines already
 
     Returns:
-        Tuple of (SPDX license expression string, list of ExtractedLicensingInfo objects for custom licenses)
+        Tuple of (SPDX license expression string, list of ExtractedLicensingInfo objects for the
+        licenses that have no SPDX id and that the document does not define already)
     """
     spdx_parts = []
-    extracted_licensing_infos = []
-    seen_refs = set()  # Track custom license refs to avoid duplicates
+    refs: LicenseRefs = dict(defined or {})
 
     for license_item in licenses:
-        if isinstance(license_item, str):
-            # Already SPDX expression or simple license name
-            spdx_parts.append(license_item)
+        if isinstance(license_item, dict) and license_item.get("spdx_id"):
+            license_item = license_item["spdx_id"]
+        if isinstance(license_item, str) and license_item.strip():
+            # SPDX expression, or the name of a license
+            spdx_parts.append(sanitize_license_expression(license_item.strip(), refs))
         elif isinstance(license_item, dict) and license_item.get("name"):
             # Custom license - create LicenseRef with proper sanitization
             original_name = license_item["name"]
             try:
-                sanitized_id = _sanitize_license_ref_id(original_name)
-                license_ref = f"LicenseRef-{sanitized_id}"
-
-                # Handle collisions by appending counter
-                if license_ref in seen_refs:
-                    counter = 2
-                    while f"{license_ref}-{counter}" in seen_refs:
-                        counter += 1
-                    license_ref = f"{license_ref}-{counter}"
-
-                seen_refs.add(license_ref)
-                spdx_parts.append(license_ref)
-                logger.debug(f"Created SPDX license reference: {license_ref} for '{original_name}'")
-
-                # Create ExtractedLicensingInfo object for this custom license
-                extracted_info = ExtractedLicensingInfo(
-                    license_id=license_ref,
-                    extracted_text=license_item.get("text", "License text not provided"),
-                    license_name=original_name,
-                    cross_references=[license_item["url"]] if license_item.get("url") else [],
-                    comment=license_item.get("comment"),
-                )
-                extracted_licensing_infos.append(extracted_info)
-                logger.debug(f"Created ExtractedLicensingInfo for {license_ref}")
-
+                license_ref = base_ref = f"LicenseRef-{_sanitize_license_ref_id(original_name)}"
             except ValueError as e:
                 logger.warning(f"Skipping invalid license name '{original_name}': {e}")
                 continue
+
+            info = ExtractedLicensingInfo(
+                license_id=license_ref,
+                extracted_text=license_item.get("text") or "License text not provided",
+                license_name=original_name,
+                cross_references=[license_item["url"]] if license_item.get("url") else [],
+                comment=license_item.get("comment"),
+            )
+            # Handle collisions by appending counter
+            counter = 2
+            while license_ref in refs and refs[license_ref] != info:
+                license_ref = info.license_id = f"{base_ref}-{counter}"
+                counter += 1
+
+            refs[license_ref] = info
+            spdx_parts.append(license_ref)
+            logger.debug(f"Created SPDX license reference: {license_ref} for '{original_name}'")
 
     if not spdx_parts:
         return "NOASSERTION", []
 
     # Join with OR (common pattern for multi-licensing - user can choose any)
-    expression = " OR ".join(spdx_parts) if len(spdx_parts) > 1 else spdx_parts[0]
-    return expression, extracted_licensing_infos
+    return " OR ".join(spdx_parts), [info for ref, info in refs.items() if ref not in (defined or {})]
 
 
 def augment_spdx_sbom(
@@ -1251,7 +1255,9 @@ def augment_spdx_sbom(
         logger.info(f"Adding {len(licenses_data)} license(s) to SPDX main package")
 
         # Convert backend licenses to SPDX format and get ExtractedLicensingInfo objects
-        spdx_license_expression, extracted_licensing_infos = _convert_backend_licenses_to_spdx_expression(licenses_data)
+        spdx_license_expression, extracted_licensing_infos = _convert_backend_licenses_to_spdx_expression(
+            licenses_data, license_refs(document.extracted_licensing_info)
+        )
 
         # Add extracted licensing info for custom licenses to document
         if extracted_licensing_infos:
@@ -1707,8 +1713,8 @@ def augment_spdx3_sbom(
         make_spdx3_creation_info,
         make_spdx3_spdx_id,
         parse_spdx3_file,
+        spdx3_license_from_string,
         spdx3_license_relationships,
-        spdx3_licenses_from_list,
         write_spdx3_file,
     )
 
@@ -1766,21 +1772,13 @@ def augment_spdx3_sbom(
 
     # Apply licenses
     if "licenses" in augmentation_data and augmentation_data["licenses"] and root_pkg:
-        licenses_data = augmentation_data["licenses"]
-        license_ids = []
-        for lic_data in licenses_data:
-            if isinstance(lic_data, dict):
-                spdx_id = lic_data.get("spdx_id") or lic_data.get("name", "")
-                if spdx_id:
-                    license_ids.append(spdx_id)
-            elif isinstance(lic_data, str):
-                license_ids.append(lic_data)
+        expression, extracted = _convert_backend_licenses_to_spdx_expression(augmentation_data["licenses"])
 
         # A package whose author stated a licence the 3.0.1 way, as a
         # relationship, has declared_license unset, so that field alone cannot
         # tell a declared package from an undeclared one.
         stated = spdx3_license_relationships(payload, root_pkg.spdx_id)
-        if license_ids and (not (root_pkg.declared_license or stated) or override_sbom_metadata):
+        if not is_unset(expression) and (not (root_pkg.declared_license or stated) or override_sbom_metadata):
             # Overriding means one declared licence, not two that disagree.
             for relationship in stated:
                 payload.get_full_map().pop(relationship.spdx_id, None)
@@ -1791,8 +1789,9 @@ def augment_spdx3_sbom(
                 # catches: JSON Schema cannot follow a cross-reference.
                 if doc and relationship.spdx_id in doc.element:
                     doc.element.remove(relationship.spdx_id)
-            root_pkg.declared_license = spdx3_licenses_from_list(license_ids)
-            logger.info(f"Set license(s): {', '.join(license_ids)}")
+            root_pkg.declared_license = spdx3_license_from_string(expression)
+            payload.license_refs.update(license_refs(extracted))
+            logger.info(f"Set license(s): {expression}")
 
     # Apply component name override
     if component_name:

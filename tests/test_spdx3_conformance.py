@@ -25,6 +25,7 @@ from pathlib import Path
 
 import jsonschema
 import pytest
+from spdx_tools.spdx3.model.licensing import DisjunctiveLicenseSet
 
 from sbomify_action.spdx3 import (
     _ACTION_AGENT_ID,
@@ -34,7 +35,6 @@ from sbomify_action.spdx3 import (
     parse_spdx3_data,
     parse_spdx3_file,
     spdx3_license_from_string,
-    spdx3_licenses_from_list,
     write_spdx3_file,
 )
 
@@ -490,7 +490,8 @@ class TestLicencesAreRelationshipsNotProperties:
         assert self._licence_of(written, "hasDeclaredLicense") == "MIT OR Apache-2.0"
 
     def test_a_licence_set_composes_back_into_one_expression(self, tmp_path):
-        written = self._write_with_licence(spdx3_licenses_from_list(["MIT", "Apache-2.0"]), tmp_path)
+        members = [spdx3_license_from_string("MIT"), spdx3_license_from_string("Apache-2.0")]
+        written = self._write_with_licence(DisjunctiveLicenseSet(member=members), tmp_path)
 
         assert self._licence_of(written, "hasDeclaredLicense") == "MIT OR Apache-2.0"
 

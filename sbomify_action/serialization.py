@@ -1451,6 +1451,11 @@ def _to_license_ref(name: str, defined: LicenseRefs) -> str:
     return ref
 
 
+def license_refs(infos: Iterable[ExtractedLicensingInfo]) -> LicenseRefs:
+    """*infos* by the reference each of them explains."""
+    return {info.license_id: info for info in infos if info.license_id}
+
+
 def license_refs_in(expression: str, defined: LicenseRefs) -> LicenseRefs:
     """The references *expression* makes, as far as they are among *defined*."""
     return {ref: defined[ref] for ref in re.findall(r"LicenseRef-[a-zA-Z0-9.-]+", expression) if ref in defined}

@@ -100,12 +100,19 @@ class TestLicenseHandling:
         expression = licenses[0]["expression"]
         assert "MIT" in expression
         assert "Apache-2.0 OR GPL-3.0" in expression
-        assert "Custom Proprietary License" in expression
+        assert "LicenseRef-Custom-Proprietary-License" in expression
         assert " OR " in expression
 
+        # What the reference stands for is written as well
+        assert {p["name"]: p["value"] for p in bom_json["metadata"]["properties"]} == {
+            "sbomify:license:LicenseRef-Custom-Proprietary-License:text": "Custom license text here",
+            "sbomify:license:LicenseRef-Custom-Proprietary-License:name": "Custom Proprietary License",
+            "sbomify:license:LicenseRef-Custom-Proprietary-License:url": "https://test.com/license",
+        }
+
         # Verify the licenses are alternatives, not all required
-        # Should be: "MIT OR Apache-2.0 OR GPL-3.0 OR Custom Proprietary License"
-        # NOT: "MIT AND (Apache-2.0 OR GPL-3.0) AND Custom Proprietary License"
+        # Should be: "MIT OR Apache-2.0 OR GPL-3.0 OR LicenseRef-Custom-Proprietary-License"
+        # NOT: "MIT AND (Apache-2.0 OR GPL-3.0) AND LicenseRef-Custom-Proprietary-License"
 
         # Verify it's a valid LicenseExpression object
         license_obj = list(enriched_bom.metadata.licenses)[0]

@@ -17,7 +17,6 @@ from sbomify_action.spdx3 import (
     parse_spdx3_data,
     parse_spdx3_file,
     spdx3_license_from_string,
-    spdx3_licenses_from_list,
     write_spdx3_file,
 )
 
@@ -269,24 +268,6 @@ class TestHelpers(unittest.TestCase):
         # Should not contain spaces or parentheses
         self.assertNotIn(" ", lic.license_id)
         self.assertTrue(lic.license_id.startswith("LicenseRef-"))
-
-    def test_licenses_from_list_single(self):
-        from spdx_tools.spdx3.model.licensing import ListedLicense
-
-        lic = spdx3_licenses_from_list(["Apache-2.0"])
-        self.assertIsInstance(lic, ListedLicense)
-
-    def test_licenses_from_list_multiple(self):
-        from spdx_tools.spdx3.model.licensing import DisjunctiveLicenseSet
-
-        lic = spdx3_licenses_from_list(["MIT", "Apache-2.0"])
-        self.assertIsInstance(lic, DisjunctiveLicenseSet)
-
-    def test_licenses_from_list_empty(self):
-        from spdx_tools.spdx3.model.licensing import NoAssertionLicense
-
-        lic = spdx3_licenses_from_list([])
-        self.assertIsInstance(lic, NoAssertionLicense)
 
 
 class TestValidationIntegration(unittest.TestCase):

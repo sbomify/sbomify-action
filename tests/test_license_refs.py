@@ -8,9 +8,11 @@ end up behind the same one.
 import copy
 import json
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
+from sbomify_action.augmentation import augment_sbom_from_file
 from sbomify_action.serialization import load_cyclonedx_bom, sanitize_cyclonedx_licenses, sanitize_spdx_licenses
 from sbomify_action.spdx3 import parse_spdx3_file, write_spdx3_file
 from sbomify_action.validation import validate_sbom_data
@@ -200,3 +202,125 @@ def test_a_reference_already_in_a_cyclonedx_expression_stays():
     sanitize_cyclonedx_licenses(document)
 
     assert document["components"][1]["licenses"] == [{"expression": "LicenseRef-Acme"}]
+
+
+# --- the licences somebody configured for the component --------------------
+
+ACME = {"name": "Acme License 1.0", "url": "https://acme.test/license", "text": "All rights reserved."}
+
+
+def _augment(path: Path, document: dict, licenses: list, override: bool = False) -> dict:
+    path.write_text(json.dumps(document), encoding="utf-8")
+    with patch("sbomify_action.augmentation.fetch_augmentation_metadata", return_value={"licenses": licenses}):
+        augment_sbom_from_file(str(path), str(path), override_sbom_metadata=override)
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _app(version: str = "1.6", **metadata) -> dict:
+    component = {"type": "application", "name": "app", "version": "1", "bom-ref": "app"}
+    return {
+        "bomFormat": "CycloneDX",
+        "specVersion": version,
+        "version": 1,
+        "metadata": {"component": component, **metadata},
+    }
+
+
+@pytest.mark.parametrize("version", ["1.3", "1.4", "1.5", "1.6", "1.7"])
+def test_a_configured_custom_licence_is_listed_with_its_text_and_url(version, tmp_path):
+    metadata = _augment(tmp_path / "sbom.json", _app(version), ["Apache-2.0", ACME, "Some Other License"])["metadata"]
+
+    assert sorted(metadata["licenses"], key=json.dumps) == [
+        {"license": {"id": "Apache-2.0"}},
+        {
+            "license": {
+                "name": ACME["name"],
+                "text": {"content": ACME["text"], "contentType": "text/plain"},
+                "url": ACME["url"],
+            }
+        },
+        {"license": {"name": "Some Other License"}},
+    ]
+
+
+def test_a_configured_licence_without_a_name_removes_nothing(tmp_path):
+    theirs = [{"license": {"id": "Zlib"}}]
+
+    assert (
+        _augment(tmp_path / "sbom.json", _app(licenses=theirs), [{"name": ""}], True)["metadata"]["licenses"] == theirs
+    )
+
+
+def test_configured_spdx_licences_are_alternatives(tmp_path):
+    metadata = _augment(tmp_path / "sbom.json", _app(), ["Apache-2.0", "MIT"])["metadata"]
+
+    assert metadata["licenses"] == [{"expression": "Apache-2.0 OR MIT"}]
+
+
+@pytest.mark.parametrize("override", [False, True])
+@pytest.mark.parametrize(
+    "theirs", [[{"license": {"id": "Zlib", "url": "https://zlib.test"}}], [{"expression": "Zlib", "bom-ref": "z"}]]
+)
+def test_configured_licences_do_not_push_out_the_ones_the_document_states(theirs, override, tmp_path):
+    path = tmp_path / "sbom.json"
+
+    first = _augment(path, _app(licenses=theirs), ["Apache-2.0", "MIT"], override)["metadata"]["licenses"]
+    again = _augment(path, _app(licenses=first), ["Apache-2.0", "MIT"], override)["metadata"]["licenses"]
+
+    if override:
+        assert first == [{"expression": "Apache-2.0 OR MIT"}]
+    else:
+        listed = theirs if "license" in theirs[0] else [{"license": {"name": "Zlib", "bom-ref": "z"}}]
+        assert len(first) == 2
+        assert all(licence in first for licence in [*listed, {"license": {"name": "Apache-2.0 OR MIT"}}])
+    assert again == first
+
+
+@pytest.mark.parametrize("version", ["2.2", "2.3"])
+def test_a_configured_custom_licence_is_defined_once_in_spdx2(version, tmp_path):
+    describes = {
+        "spdxElementId": "SPDXRef-DOCUMENT",
+        "relationshipType": "DESCRIBES",
+        "relatedSpdxElement": "SPDXRef-0",
+    }
+    document = _spdx2("NOASSERTION", version=version, relationships=[describes])
+
+    once = _augment(tmp_path / "sbom.json", document, ["GPLv2+ AND MIT", ACME])
+    twice = _augment(tmp_path / "sbom.json", once, ["GPLv2+ AND MIT", ACME], override=True)
+
+    for result in (once, twice):
+        [declared], texts = _stated_in_spdx2(result)
+        assert declared == "(LicenseRef-GPLv2-plus AND MIT) OR LicenseRef-Acme-License-1.0"
+        assert texts == {"LicenseRef-GPLv2-plus": "GPLv2+", "LicenseRef-Acme-License-1.0": ACME["text"]}
+        assert len(result["hasExtractedLicensingInfos"]) == 2
+
+
+def test_a_reference_the_document_defines_otherwise_is_not_taken_by_a_configured_one(tmp_path):
+    theirs = {"licenseId": "LicenseRef-Acme-License-1.0", "extractedText": "Another licence"}
+    describes = {
+        "spdxElementId": "SPDXRef-DOCUMENT",
+        "relationshipType": "DESCRIBES",
+        "relatedSpdxElement": "SPDXRef-0",
+    }
+    document = _spdx2("NOASSERTION", relationships=[describes], hasExtractedLicensingInfos=[theirs])
+
+    [declared], texts = _stated_in_spdx2(_augment(tmp_path / "sbom.json", document, [ACME]))
+
+    assert declared == "LicenseRef-Acme-License-1.0-2"
+    assert texts == {theirs["licenseId"]: theirs["extractedText"], declared: ACME["text"]}
+
+
+def test_a_configured_custom_licence_has_its_text_in_spdx3(tmp_path):
+    document = json.loads((TEST_DATA / "spdx3_minimal.json").read_text(encoding="utf-8"))
+
+    result = _augment(tmp_path / "sbom.json", document, ["Apache-2.0", ACME], override=True)
+
+    elements = {e.get("spdxId"): e for e in result["@graph"]}
+    [declared] = [e for e in result["@graph"] if e.get("relationshipType") == "hasDeclaredLicense"]
+    expression = elements[declared["to"][0]]
+    assert expression["simplelicensing_licenseExpression"] == "Apache-2.0 OR LicenseRef-Acme-License-1.0"
+    [entry] = expression["simplelicensing_customIdToUri"]
+    assert entry["key"] == "LicenseRef-Acme-License-1.0"
+    text = elements[entry["value"]]
+    assert (text["name"], text["simplelicensing_licenseText"]) == (ACME["name"], ACME["text"])
+    assert text["externalRef"] == [{"type": "ExternalRef", "externalRefType": "license", "locator": [ACME["url"]]}]

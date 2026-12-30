@@ -42,7 +42,6 @@ from spdx_tools.spdx3.model import (
 )
 from spdx_tools.spdx3.model.licensing import (
     CustomLicense,
-    DisjunctiveLicenseSet,
     ListedLicense,
     NoAssertionLicense,
     NoneLicense,
@@ -97,6 +96,8 @@ class Spdx3Payload(Payload):  # type: ignore[misc]
         # by spdxId. 37 of 59 are not in its enum, both licence relationships
         # included, and read as `other`.
         self.raw_relationship_types: dict[str, str] = {}
+        # What each LicenseRef stands for that the action uses in a licence.
+        self.license_refs: dict[str, ExtractedLicensingInfo] = {}
         # The graph as it arrived, and as the model writes it when nothing has
         # been edited. What differs between the second and what the model writes
         # later is what the action changed; everything else is written back from
@@ -1461,6 +1462,8 @@ def write_spdx3_file(
             if elem.get("type") == "SpdxDocument" and elem.get("spdxId") not in listing:
                 elem.pop("element", None)
     _licenses_as_relationships(element_list)
+    if isinstance(payload, Spdx3Payload):
+        define_spdx3_license_refs(element_list, payload.license_refs)
     _add_the_action_agent(element_list)
     # After the agent, so the one it mints for itself is aligned too.
     declared = _align_minted_spec_versions(element_list, context_url)
@@ -1621,28 +1624,3 @@ def spdx3_license_from_string(license_str: str) -> ListedLicense | CustomLicense
         license_name=license_str,
         license_text=license_str,
     )
-
-
-def spdx3_licenses_from_list(
-    license_ids: list[str],
-) -> DisjunctiveLicenseSet | ListedLicense | CustomLicense | NoAssertionLicense | NoneLicense:
-    """Convert a list of license ID strings to an SPDX 3 license field.
-
-    Single license → :class:`ListedLicense`.
-    Multiple → :class:`DisjunctiveLicenseSet`.
-    """
-    if not license_ids:
-        return NoAssertionLicense()
-
-    members = [spdx3_license_from_string(lid) for lid in license_ids]
-    if len(members) == 1:
-        return members[0]
-
-    # Filter out NoAssertion/None for the set
-    valid = [m for m in members if not isinstance(m, (NoAssertionLicense, NoneLicense))]
-    if not valid:
-        return NoAssertionLicense()
-    if len(valid) == 1:
-        return valid[0]
-
-    return DisjunctiveLicenseSet(member=valid)
