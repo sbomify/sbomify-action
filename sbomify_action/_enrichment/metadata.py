@@ -67,6 +67,12 @@ class NormalizedMetadata:
     source: str = ""  # Primary source (first source with data)
     field_sources: Dict[str, str] = field(default_factory=dict)  # field_name -> source_name
 
+    # True when the source has no record of the requested version and answered
+    # with package-level data instead. The registry uses such a result for the
+    # current run but does not persist it, so the version is asked for again
+    # and a later release of it is not hidden behind the stand-in.
+    version_fallback: bool = False
+
     def merge(self, other: "NormalizedMetadata") -> "NormalizedMetadata":
         """
         Merge another metadata object, filling in missing fields.

@@ -185,6 +185,50 @@ class TestRegistryIntegration:
         registry.fetch_metadata(PURL, session)
         assert len(source.calls) == 2
 
+    def test_a_version_fallback_is_not_persisted_as_the_versioned_record(self):
+        """Package-level data standing in for a version the source lacks is
+        used for this run, then asked for again. Stored under the versioned
+        PURL it would be served as that version's record for the hit TTL."""
+        source = RecordingSource(result=_metadata(version_fallback=True))
+        registry = SourceRegistry()
+        registry.register(source)
+        session = requests.Session()
+
+        assert registry.fetch_metadata(PURL, session).supplier == "Acme"
+        assert cache.get(source.name, PURL.to_string()) == (False, None)
+
+        registry.fetch_metadata(PURL, session)
+        assert len(source.calls) == 2
+
+    def test_pypi_fallback_gives_way_once_the_version_is_published(self):
+        from unittest.mock import Mock
+
+        from sbomify_action._enrichment.sources import pypi
+
+        def record(version: str, sha256: str) -> Mock:
+            response = Mock(status_code=200)
+            response.json.return_value = {
+                "info": {"version": version, "summary": "Example"},
+                "urls": [{"filename": f"example-{version}-py3-none-any.whl", "digests": {"sha256": sha256}}],
+            }
+            return response
+
+        registry = SourceRegistry()
+        registry.register(pypi.PyPISource())
+        session = Mock(spec=requests.Session)
+        session.get.side_effect = [Mock(status_code=404), record("1.0.0", "a" * 64), record("2.0.0", "b" * 64)]
+        purl = PackageURL.from_string("pkg:pypi/example@2.0.0")
+
+        pypi.clear_cache()
+        before = registry.fetch_metadata(purl, session)
+        pypi.clear_cache()  # a later run: only the on-disk cache survives
+        after = registry.fetch_metadata(purl, session)
+        pypi.clear_cache()
+
+        assert before.description == "Example"
+        assert before.hashes == {}
+        assert after.hashes == {"sha256": "b" * 64}
+
 
 class TestTransientFailuresAreNotPersisted:
     """A transient failure must never be remembered as "this package has no data".
@@ -225,6 +269,24 @@ class TestTransientFailuresAreNotPersisted:
 
         with pytest.raises(TransientSourceError):
             ClearlyDefinedSource().fetch(PackageURL.from_string("pkg:pypi/requests@2.32.3"), session)
+
+    @pytest.mark.parametrize("statuses", [[503], [404, 429]], ids=["versioned request", "latest fallback"])
+    def test_a_throttled_pypi_answer_is_not_stored_as_a_miss(self, statuses):
+        """The PyPI source returned None for these, which the registry
+        stored as "PyPI has no such package" for the miss TTL."""
+        from unittest.mock import Mock
+
+        from sbomify_action._enrichment.sources import pypi
+
+        pypi.clear_cache()
+        registry = SourceRegistry()
+        registry.register(pypi.PyPISource())
+        session = Mock(spec=requests.Session)
+        session.get.side_effect = [Mock(status_code=status) for status in statuses]
+        purl = PackageURL.from_string("pkg:pypi/example@2.0.0")
+
+        assert registry.fetch_metadata(purl, session) is None
+        assert cache.get("pypi.org", purl.to_string()) == (False, None)
 
     def test_a_404_is_still_a_cacheable_miss(self):
         """Only transient failures are exempt; a genuine absence still caches."""
@@ -290,3 +352,33 @@ class TestStats:
         cache.set("src", "a", _metadata())
         cache.clear()
         assert cache.stats()["entries"] == 0
+
+
+class TestEntriesFromOlderBuilds:
+    """Builds before the PyPI fallback fix cached another release's hashes
+    under the versioned PURL, and one that shares this cache file still does."""
+
+    KEY = "pkg:pypi/torch@2.1.0+cu118"
+
+    def _store_as_an_older_build(self, source: str) -> None:
+        conn = cache._connect()
+        conn.execute(
+            "INSERT INTO entries (source, key, payload, fetched_at) VALUES (?, ?, ?, ?)",
+            (source, self.KEY, cache._serialize(_metadata(hashes={"sha256": "a" * 64})), time.time()),
+        )
+        conn.commit()
+
+    def test_pypi_rows_an_older_build_stored_are_never_read(self):
+        """Whichever build ran first: here the older one writes after this
+        one has opened the file, which a one-time purge would not catch."""
+        self._store_as_an_older_build("pypi.org")
+        self._store_as_an_older_build("deps.dev")
+
+        assert cache.get("pypi.org", self.KEY) == (False, None)
+        assert cache.get("deps.dev", self.KEY)[0] is True
+
+    def test_rows_this_build_stores_survive_a_reopen(self):
+        cache.set("pypi.org", self.KEY, _metadata())
+        cache.close()
+
+        assert cache.get("pypi.org", self.KEY) == (True, _metadata())

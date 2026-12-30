@@ -56,6 +56,15 @@ CREATE TABLE IF NOT EXISTS entries (
 )
 """
 
+# A source listed here has its rows stored under "<source>#<n>". Bump the
+# number when rows an older build stored for it can no longer be trusted: they
+# are then never read again, and neither are the ones an older build that
+# shares this file goes on writing. Nothing is deleted, so there is no
+# migration to run once, to race on, or to fail on a read-only file.
+#   pypi.org 1: rows could hold the latest release's filename, hashes and
+#               dates under another version's PURL (the versioned-404 fallback).
+_ROW_EPOCH = {"pypi.org": 1}
+
 _lock = threading.Lock()
 _conn: Optional[sqlite3.Connection] = None
 _disabled: Optional[bool] = None
@@ -115,6 +124,11 @@ def _connect() -> Optional[sqlite3.Connection]:
     return _conn
 
 
+def _stored_source(source: str) -> str:
+    epoch = _ROW_EPOCH.get(source)
+    return f"{source}#{epoch}" if epoch else source
+
+
 def _serialize(metadata: Optional[NormalizedMetadata]) -> Optional[str]:
     if metadata is None:
         return None
@@ -146,7 +160,7 @@ def get(source: str, key: str) -> Tuple[bool, Optional[NormalizedMetadata]]:
         try:
             row = conn.execute(
                 "SELECT payload, fetched_at FROM entries WHERE source = ? AND key = ?",
-                (source, key),
+                (_stored_source(source), key),
             ).fetchone()
         except Exception as e:  # pragma: no cover - corrupt db
             logger.debug(f"Enrichment cache read failed for {source}/{key}: {e}")
@@ -186,7 +200,7 @@ def set(source: str, key: str, metadata: Optional[NormalizedMetadata]) -> None:
         try:
             conn.execute(
                 "INSERT OR REPLACE INTO entries (source, key, payload, fetched_at) VALUES (?, ?, ?, ?)",
-                (source, key, _serialize(metadata), time.time()),
+                (_stored_source(source), key, _serialize(metadata), time.time()),
             )
             conn.commit()
         except Exception as e:  # pragma: no cover - disk full, readonly fs

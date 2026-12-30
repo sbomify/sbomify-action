@@ -991,7 +991,8 @@ class TestPyPISource:
 
         metadata = source.fetch(purl, mock_session)
 
-        assert metadata is pre_cached
+        assert metadata.description == "cached foo"
+        assert metadata.version_fallback is True
         assert mock_session.get.call_count == 1, "versioned 404 with a warm latest cache must NOT issue a second GET"
 
     def test_versioned_404_transient_error_not_cached(self, mock_session):
@@ -1012,16 +1013,200 @@ class TestPyPISource:
         transient.status_code = 503
         mock_session.get.side_effect = [versioned, transient]
 
-        metadata = source.fetch(purl, mock_session)
-
-        assert metadata is None
+        with pytest.raises(TransientSourceError):
+            source.fetch(purl, mock_session)
         assert f"pypi:foo{pypi_module._LATEST_CACHE_SUFFIX}" not in pypi_module._cache, (
             "transient 5xx must not be cached — retries can still succeed later"
         )
 
+    # --- The unversioned record describes the latest release only -------------
+
+    @staticmethod
+    def _missing() -> Mock:
+        response = Mock()
+        response.status_code = 404
+        return response
+
+    @staticmethod
+    def _torch_record(version: str) -> Mock:
+        """A PyPI record for torch whose release files belong to `version`."""
+        response = Mock()
+        response.status_code = 200
+        response.json.return_value = {
+            "info": {
+                "version": version,
+                "summary": "Tensors and dynamic neural networks",
+                "license": "BSD-3-Clause",
+                "author": "PyTorch Team",
+                "project_urls": {"Source": "https://github.com/pytorch/pytorch"},
+                "yanked": True,
+            },
+            "urls": [
+                {
+                    "filename": f"torch-{version}-cp311-none-any.whl",
+                    "digests": {"sha256": "a" * 64},
+                    "upload_time_iso_8601": "2024-01-30T00:00:00Z",
+                    "yanked": True,
+                }
+            ],
+        }
+        return response
+
+    @staticmethod
+    def _assert_package_fields_only(metadata):
+        """Package-level fields are filled, nothing describes a release."""
+        assert metadata.description == "Tensors and dynamic neural networks"
+        assert metadata.licenses == ["BSD-3-Clause"]
+        assert metadata.maintainer_name == "PyTorch Team"
+        assert metadata.repository_url == "git+https://github.com/pytorch/pytorch"
+        assert metadata.hashes == {}
+        assert metadata.distribution_filename is None
+        assert metadata.cle_release_date is None
+        assert metadata.cle_eol is None
+        assert not {"hashes", "distribution_filename", "cle_release_date", "cle_eol"} & set(metadata.field_sources)
+
+    def test_versioned_404_fallback_does_not_borrow_latest_release_data(self, mock_session):
+        """PyPI has no record of a `+local` build, so the lookup falls back to
+        the unversioned record, which describes the latest release. That
+        release's filename, digests, upload date and yanked state are not
+        this component's, and must not be written onto it."""
+        source = PyPISource()
+        purl = PackageURL.from_string("pkg:pypi/torch@2.1.0%2Bcu118")
+        assert purl.version == "2.1.0+cu118"
+        mock_session.get.side_effect = [self._missing(), self._torch_record("2.2.0")]
+
+        metadata = source.fetch(purl, mock_session)
+
+        self._assert_package_fields_only(metadata)
+        assert metadata.version_fallback is True
+
+        component = Component(name="torch", version="2.1.0+cu118", type=ComponentType.LIBRARY)
+        _apply_metadata_to_cyclonedx_component(component, metadata)
+        assert component.description == "Tensors and dynamic neural networks"
+        assert len(component.licenses) > 0
+        assert not component.hashes
+        assert not {p.name for p in component.properties} & {
+            "bsi:component:filename",
+            "cdx:lifecycle:milestone:generalAvailability",
+            "cdx:lifecycle:milestone:endOfLife",
+        }
+
+        package = Package(spdx_id="SPDXRef-torch", name="torch", download_location="NOASSERTION")
+        _apply_metadata_to_spdx_package(package, metadata)
+        assert package.description == "Tensors and dynamic neural networks"
+        assert not package.checksums
+
+    def test_versionless_purl_gets_no_release_data(self, mock_session):
+        """A PURL without a version names no release, so the latest release's
+        artifact is not its artifact either."""
+        source = PyPISource()
+        mock_session.get.return_value = self._torch_record("2.2.0")
+
+        metadata = source.fetch(PackageURL.from_string("pkg:pypi/torch"), mock_session)
+
+        self._assert_package_fields_only(metadata)
+        assert metadata.version_fallback is False
+
+    def test_exact_version_record_still_carries_its_hashes(self, mock_session):
+        """The versioned endpoint answers for the release that was asked for,
+        so its artifact data still reaches the component."""
+        source = PyPISource()
+        mock_session.get.return_value = self._torch_record("2.2.0")
+
+        metadata = source.fetch(PackageURL.from_string("pkg:pypi/torch@2.2.0"), mock_session)
+
+        assert metadata.hashes == {"sha256": "a" * 64}
+        assert metadata.distribution_filename == "torch-2.2.0-cp311-none-any.whl"
+        assert metadata.cle_release_date == "2024-01-30"
+        assert metadata.cle_eol == "2024-01-30"
+
+        component = Component(name="torch", version="2.2.0", type=ComponentType.LIBRARY)
+        _apply_metadata_to_cyclonedx_component(component, metadata)
+        assert [h.content for h in component.hashes] == ["a" * 64]
+
+    GIT_CHECKOUT = "vcs_url=git%2Bhttps://github.com/acme/torch%40deadbeef"
+
+    @pytest.mark.parametrize(
+        "qualifier",
+        [
+            GIT_CHECKOUT,
+            "download_url=https://internal.example/torch-2.2.0-py3-none-any.whl",
+            "repository_url=https://download.pytorch.org/whl/cpu",
+            "download_url=https://[not-a-url/torch-2.2.0-py3-none-any.whl",
+        ],
+    )
+    def test_purl_naming_another_origin_gets_no_pypi_release_data(self, mock_session, qualifier):
+        """A PURL that says the artifact is a git checkout, a direct download
+        or a build from another index does not name PyPI's file, even when
+        PyPI has a release with the same name and version."""
+        source = PyPISource()
+        mock_session.get.return_value = self._torch_record("2.2.0")
+
+        metadata = source.fetch(PackageURL.from_string(f"pkg:pypi/torch@2.2.0?{qualifier}"), mock_session)
+
+        self._assert_package_fields_only(metadata)
+        assert metadata.version_fallback is False
+
+    @pytest.mark.parametrize(
+        "qualifier",
+        [
+            "repository_url=https://pypi.org/simple",
+            "download_url=https://files.pythonhosted.org/packages/ab/cd/torch-2.2.0-cp311-none-any.whl",
+        ],
+    )
+    def test_purl_naming_pypi_itself_keeps_release_data(self, mock_session, qualifier):
+        source = PyPISource()
+        mock_session.get.return_value = self._torch_record("2.2.0")
+
+        metadata = source.fetch(PackageURL.from_string(f"pkg:pypi/torch@2.2.0?{qualifier}"), mock_session)
+
+        assert metadata.hashes == {"sha256": "a" * 64}
+
+    def test_same_version_from_pypi_and_from_elsewhere_do_not_share_an_answer(self, mock_session):
+        """Both PURLs name torch 2.2.0, so the per-run cache must tell them
+        apart, whichever is enriched first."""
+        from sbomify_action._enrichment.sources import pypi as pypi_module
+
+        source = PyPISource()
+        mock_session.get.return_value = self._torch_record("2.2.0")
+        from_pypi = PackageURL.from_string("pkg:pypi/torch@2.2.0")
+        from_git = PackageURL.from_string(f"pkg:pypi/torch@2.2.0?{self.GIT_CHECKOUT}")
+
+        for first, second in ((from_pypi, from_git), (from_git, from_pypi)):
+            pypi_module._cache.clear()
+            source.fetch(first, mock_session)
+            source.fetch(second, mock_session)
+
+            assert source.fetch(from_pypi, mock_session).hashes == {"sha256": "a" * 64}
+            self._assert_package_fields_only(source.fetch(from_git, mock_session))
+
+    def test_versioned_404_fallback_does_not_depend_on_component_order(self, mock_session):
+        """A 404 for a version that the unversioned record then names as the
+        latest is a race with a release being published. Every version that
+        404s shares the name-only cache slot, so trusting that match would
+        give the component hashes only when it is the first of them."""
+        from sbomify_action._enrichment.sources import pypi as pypi_module
+
+        source = PyPISource()
+        latest = PackageURL.from_string("pkg:pypi/torch@2.2.0")
+        other = PackageURL.from_string("pkg:pypi/torch@2.1.0%2Bcu118")
+
+        mock_session.get.side_effect = [self._missing(), self._torch_record("2.2.0")]
+        asked_first = source.fetch(latest, mock_session)
+
+        pypi_module._cache.clear()
+        mock_session.get.side_effect = [self._missing(), self._torch_record("2.2.0"), self._missing()]
+        source.fetch(other, mock_session)
+        asked_second = source.fetch(latest, mock_session)
+
+        assert asked_first == asked_second
+        self._assert_package_fields_only(asked_first)
+        assert asked_first.version_fallback is True
+
     @pytest.mark.parametrize(
         "status_code",
         [
+            403,  # blocked before reaching PyPI, says nothing about the package
             429,  # rate limit — always transient
             500,  # internal server error
             502,  # bad gateway
@@ -1044,9 +1229,8 @@ class TestPyPISource:
         failed.status_code = status_code
         mock_session.get.return_value = failed
 
-        metadata = source.fetch(purl, mock_session)
-
-        assert metadata is None
+        with pytest.raises(TransientSourceError):
+            source.fetch(purl, mock_session)
         assert "pypi:foo:1.0" not in pypi_module._cache, (
             f"transient HTTP {status_code} on the primary URL must not be cached"
         )

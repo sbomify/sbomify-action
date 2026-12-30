@@ -8,8 +8,9 @@ key and the `::latest` sentinel key in two separate statements.
 """
 
 import json
+from dataclasses import replace
 from typing import Any, Dict, Optional
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import requests
 from packageurl import PackageURL
@@ -31,6 +32,31 @@ _LATEST_CACHE_SUFFIX = "::latest"
 
 # Simple in-memory cache; see module docstring for thread-safety contract.
 _cache: Dict[str, Optional[NormalizedMetadata]] = {}
+
+# Hosts that serve PyPI's own index and files.
+_PYPI_HOSTS = {"pypi.org", "files.pythonhosted.org"}
+
+
+def _names_another_origin(purl: PackageURL) -> bool:
+    """True when the PURL's qualifiers say the artifact is not PyPI's file.
+
+    cyclonedx-py sets ``vcs_url`` for a git checkout, ``download_url`` for a
+    direct download and ``repository_url`` for another index, and leaves all
+    three out when the file came from PyPI. A same-named release on pypi.org
+    is then a different artifact, with its own hashes and dates.
+    """
+    qualifiers = purl.qualifiers
+    if qualifiers.get("vcs_url"):
+        return True
+    try:
+        return any(
+            urlsplit(url).hostname not in _PYPI_HOSTS
+            for url in (qualifiers.get("download_url"), qualifiers.get("repository_url"))
+            if url
+        )
+    except ValueError:
+        # Not a URL at all, so not one of PyPI's.
+        return True
 
 
 def is_pep691_yanked(value: Any) -> bool:
@@ -153,6 +179,15 @@ class PyPISource:
         else:
             cache_key = f"pypi:{raw_name}{_LATEST_CACHE_SUFFIX}"
 
+        # pypi.org's release files describe the component only when the PURL
+        # names a version and does not say the artifact came from elsewhere.
+        # A PURL that does say so is answered without them, in a slot of its
+        # own: the plain PURL for the same version carries hashes it must
+        # not pick up, and must not lose them to it either.
+        release_data = bool(raw_version) and not _names_another_origin(purl)
+        if raw_version and not release_data:
+            cache_key += "::elsewhere"
+
         # Check cache
         if cache_key in _cache:
             logger.debug(f"Cache hit (PyPI): {purl.name}")
@@ -184,6 +219,8 @@ class PyPISource:
                 if latest_cache_key in _cache:
                     logger.debug(f"Cache hit (PyPI latest) for 404 fallback: {purl.name}")
                     metadata = _cache[latest_cache_key]
+                    if metadata is not None:
+                        metadata = replace(metadata, version_fallback=True)
                     _cache[cache_key] = metadata
                     return metadata
                 logger.debug(
@@ -193,8 +230,15 @@ class PyPISource:
                 response = session.get(latest_url, timeout=DEFAULT_TIMEOUT)
                 metadata = None
                 if response.status_code == 200:
-                    metadata = self._normalize_response(purl.name, response.json())
+                    # The unversioned record describes PyPI's latest release.
+                    # Its release files are never taken, not even when it
+                    # names the version asked for: every version that 404s
+                    # shares the name-only slot, so honouring that match
+                    # would depend on which component came first. The
+                    # versioned endpoint supplies them on a later run.
+                    metadata = self._normalize_response(purl.name, response.json(), version_specific=False)
                     _cache[latest_cache_key] = metadata
+                    metadata = replace(metadata, version_fallback=True)
                     _cache[cache_key] = metadata
                 elif response.status_code == 404:
                     # Genuine "package gone" — permanent, safe to cache.
@@ -206,11 +250,14 @@ class PyPISource:
                     logger.warning(
                         f"Transient PyPI error on latest fallback for {purl.name}: HTTP {response.status_code}"
                     )
+                    raise TransientSourceError(f"HTTP {response.status_code} from {self.name}")
                 return metadata
 
             metadata = None
             if response.status_code == 200:
-                metadata = self._normalize_response(purl.name, response.json())
+                # A PURL without a version was answered by the unversioned
+                # endpoint, whose release files are the latest release's.
+                metadata = self._normalize_response(purl.name, response.json(), version_specific=release_data)
                 _cache[cache_key] = metadata
             elif response.status_code == 404:
                 # Package genuinely missing — permanent, safe to cache so
@@ -227,6 +274,9 @@ class PyPISource:
                     f"Transient PyPI error for {purl.name}@{purl.version or 'latest'}: "
                     f"HTTP {response.status_code} (not caching — later components will retry)"
                 )
+                # Returning None here would reach the registry as "PyPI has
+                # no such package" and be stored as a miss.
+                raise TransientSourceError(f"HTTP {response.status_code} from {self.name}")
             return metadata
 
         except requests.exceptions.Timeout:
@@ -256,13 +306,19 @@ class PyPISource:
             _cache[cache_key] = None
             return None
 
-    def _normalize_response(self, package_name: str, data: Dict[str, Any]) -> NormalizedMetadata:
+    def _normalize_response(
+        self, package_name: str, data: Dict[str, Any], version_specific: bool = True
+    ) -> NormalizedMetadata:
         """
         Normalize PyPI API response to NormalizedMetadata.
 
         Args:
             package_name: Name of the package
             data: Raw PyPI JSON API response
+            version_specific: False when `data` is not known to describe the
+                release being enriched. The fields read from its release
+                files (filename, hashes, release date, yanked state) are
+                then left out, because they belong to another release.
 
         Returns:
             NormalizedMetadata with extracted fields
@@ -325,7 +381,7 @@ class PyPISource:
         # the same artifact.
         distribution_filename = None
         distribution_hashes: Dict[str, str] = {}
-        urls = data.get("urls", [])
+        urls = data.get("urls", []) if version_specific else []
         selected_dist: Optional[Dict[str, Any]] = None
         for dist in urls:
             fn = dist.get("filename", "")
@@ -363,7 +419,7 @@ class PyPISource:
                 upload_date = upload_time.strip().split("T", 1)[0]
                 cle_release_date = upload_date
 
-        is_yanked = is_pep691_yanked(info.get("yanked"))
+        is_yanked = version_specific and is_pep691_yanked(info.get("yanked"))
         if not is_yanked and selected_dist is not None:
             is_yanked = is_pep691_yanked(selected_dist.get("yanked"))
         if is_yanked and upload_date:
