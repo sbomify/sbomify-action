@@ -23,6 +23,7 @@ from sentry_sdk.integrations.logging import LoggingIntegration
 # Add cyclonedx imports for proper SBOM handling
 from .. import format_display_name
 from .._runtime import CIPlatform, get_platform, legacy_workspaces, workspace_candidates
+from .._runtime.output_guard import guard_output
 from .._upload import VALID_BOM_TYPES, VALID_DESTINATIONS
 from ..additional_packages import inject_additional_packages
 from ..augmentation import augment_sbom_from_file
@@ -4626,6 +4627,7 @@ def main() -> None:
     When called without arguments, it will use environment variables for configuration.
     When called with CLI arguments, those take precedence over environment variables.
     """
+    guard_output()
     cli(standalone_mode=True)
 
 
