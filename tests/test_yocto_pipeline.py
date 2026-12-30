@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+import requests
 
 from sbomify_action._upload.result import UploadResult
 from sbomify_action._yocto.models import YoctoConfig, YoctoPipelineResult
@@ -229,6 +230,35 @@ class TestRunYoctoPipeline:
         assert result.sboms_skipped == 3
         assert result.sboms_uploaded == 0
         assert result.errors == 0
+
+    @pytest.mark.parametrize(("status", "errors", "skipped"), [(503, 1, 0), (429, 0, 1)])
+    @patch("sbomify_action._yocto.pipeline.tag_sbom_with_release")
+    @patch("sbomify_action._yocto.pipeline.create_release", return_value="rel-1")
+    @patch("sbomify_action._yocto.pipeline.get_or_create_component", return_value=("c1", False))
+    @patch("sbomify_action._yocto.pipeline.list_components", return_value={})
+    @patch("sbomify_action.sbomify_api.time.sleep")
+    def test_a_duplicate_after_a_503_is_not_a_skip(
+        self, _sleep, _list, _goc, _release, mock_tag, status, errors, skipped, tmp_path
+    ):
+        """The try that got the 503 may have stored the SBOM, and then the release lacks it. A 429 stores nothing."""
+        answers = []
+        for code, body in [
+            (status, {"detail": "busy"}),
+            (409, {"error_code": "DUPLICATE_ARTIFACT", "detail": "already exists"}),
+            (201, {"id": "s2"}),
+            (201, {"id": "s3"}),
+        ]:
+            answer = requests.Response()
+            answer.status_code = code
+            answer._content = json.dumps(body).encode()
+            answers.append(answer)
+
+        with patch.object(requests.Session, "request", side_effect=answers):
+            result = run_yocto_pipeline(_make_config(_make_tar_gz(tmp_path)))
+
+        assert (result.sboms_uploaded, result.sboms_skipped, result.errors) == (2, skipped, errors)
+        assert ["may have stored it" in message for message in result.error_messages] == [True] * errors
+        assert [call.args[2] for call in mock_tag.call_args_list] == ["s2", "s3"]
 
     @patch("sbomify_action._yocto.pipeline.upload_sbom")
     @patch("sbomify_action._yocto.pipeline.list_components")

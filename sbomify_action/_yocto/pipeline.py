@@ -82,8 +82,14 @@ def _process_single_package(
     if result.success and result.sbom_id:
         return result.sbom_id
 
-    # 409 DUPLICATE_ARTIFACT is a benign skip
+    # 409 DUPLICATE_ARTIFACT is a benign skip, unless this run may have stored
+    # the SBOM itself: then it is missing from the release.
     if result.error_code == "DUPLICATE_ARTIFACT":
+        if result.metadata.get("after_503"):
+            raise APIError(
+                f"An SBOM for '{pkg_name}' already exists, but an earlier try in this run got HTTP 503 and may have "
+                "stored it. It was not added to the release."
+            )
         logger.info(f"SBOM for '{pkg_name}' already exists, skipping")
         return None
 

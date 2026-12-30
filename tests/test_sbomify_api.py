@@ -41,6 +41,7 @@ class _FakeResponse:
         self._json = json_data
         self.text = text
         self.headers = headers or {}
+        self.history: list[Any] = []
 
     @property
     def ok(self) -> bool:

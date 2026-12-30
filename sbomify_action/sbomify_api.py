@@ -178,8 +178,9 @@ def send_with_busy_retry(send: Callable[[], requests.Response], *, upload: bool 
 
     ``send`` must issue the whole request each time. The last answer is
     returned whatever it is, so a server that stays busy is reported by the
-    caller like any other error. An exception from ``send`` is not retried: a
-    connection lost partway says nothing about what the server did.
+    caller like any other error. The busy answers before it are its
+    ``history``. An exception from ``send`` is not retried: a connection lost
+    partway says nothing about what the server did.
 
     Each wait is what ``Retry-After`` asks for, or a doubling backoff without
     one, plus up to one backoff of jitter: jobs refused together are told to
@@ -195,7 +196,7 @@ def send_with_busy_retry(send: Callable[[], requests.Response], *, upload: bool 
     """
     waited = _busy_waited.seconds
     kind = "upload" if upload else "other"
-    seen_503 = False
+    refused: list[requests.Response] = []
     response = send()
     for retry in range(BUSY_RETRIES):
         if response.status_code not in BUSY_STATUSES:
@@ -215,11 +216,13 @@ def send_with_busy_retry(send: Callable[[], requests.Response], *, upload: bool 
         )
         time.sleep(delay)
         waited[kind] += delay
-        seen_503 = seen_503 or response.status_code == 503
+        refused.append(response)
         response = send()
+    if refused:
+        response.history = refused
     if response.status_code not in BUSY_STATUSES:
         waited[kind] = 0.0
-    if upload and seen_503 and response.status_code == 409:
+    if upload and response.status_code == 409 and any(r.status_code == 503 for r in refused):
         logger.warning(
             "sbomify says this already exists, after an earlier try in this run got HTTP 503. "
             "That try may have stored it, or it was there before. Check in sbomify before you delete it "
