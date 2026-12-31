@@ -606,6 +606,8 @@ def run_command(
             shell=False,
             timeout=timeout,
             cwd=cwd,
+            # What a tool asks is captured with its output, so nobody could answer.
+            stdin=subprocess.DEVNULL,
             # The caller's own overrides win over the safe.directory default,
             # so a generator that deliberately configures git keeps control.
             env={
