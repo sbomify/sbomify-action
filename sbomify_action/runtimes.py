@@ -1011,6 +1011,8 @@ def _materialize_bundle(bundle: Bundle, arch: str) -> Path:
         with tarfile.open(archive) as tar:
             for member in tar.getmembers():
                 _reject_traversal(member.name)
+            # As in _extract. It is the default from Python 3.14 on.
+            tar.extraction_filter = getattr(tarfile, "data_filter", None)
             tar.extractall(unpacked)  # noqa: S202 - every member checked above
         archive.unlink()
         (unpacked / _READY).write_text(f"{bundle.name} {bundle.release} {arch}\n", encoding="utf-8")

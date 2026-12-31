@@ -1090,6 +1090,23 @@ class TestBundleReleaseFallback:
         assert bin_dir.parent.name == f"bundle-syft-v26.10.3-{current_arch()}"
         assert any("/v26.10.3/" in url for url in fetched)
 
+    def test_a_bundle_cannot_write_or_link_outside_its_prefix(self, monkeypatch):
+        """Its members are named harmlessly here; the link they go through is not."""
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
+            link = tarfile.TarInfo("bin")
+            link.type, link.linkname = tarfile.SYMTYPE, "../../../outside"
+            tar.addfile(link)
+            tar.addfile(tarfile.TarInfo("bin/tool"))
+        monkeypatch.setattr(self, "_archive", buffer.getvalue)
+        bundle, _ = self._setup(monkeypatch, [], missing=())
+        outside = cache_root().parent / "outside"
+        outside.mkdir()
+
+        with pytest.raises(tarfile.FilterError):
+            runtimes.ensure_bundle(bundle)
+        assert not list(outside.iterdir())
+
     def test_the_pinned_release_is_used_when_it_has_the_bundle(self, monkeypatch):
         bundle, fetched = self._setup(monkeypatch, [], missing=())
 
