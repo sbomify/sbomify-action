@@ -36,7 +36,9 @@ from packageurl import PackageURL
 from sbomify_action.logging_config import logger
 from sbomify_action.tool_manifest import tools_release
 
+from ..exceptions import OutOfTimeError, TransientSourceError, UnansweredError
 from ..metadata import NormalizedMetadata
+from ..session import pause_after
 
 # Where the license databases are published, under the sbom-tools release tag.
 SBOM_TOOLS_DOWNLOAD = "https://github.com/sbomify/sbom-tools/releases/download"
@@ -51,8 +53,11 @@ GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases"
 MAX_RELEASES_TO_CHECK = 5
 
 # Default timeout for downloads
-DEFAULT_TIMEOUT = 30
-DOWNLOAD_TIMEOUT = 120
+DEFAULT_TIMEOUT = (10, 30)
+DOWNLOAD_TIMEOUT = (10, 120)
+
+# How often to try to get a database. All packages of an image depend on it.
+DOWNLOAD_ATTEMPTS = 3
 
 # Cache directory (XDG compliant)
 DEFAULT_CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "sbomify" / "license-db"
@@ -117,8 +122,12 @@ SUPPORTED_DISTROS: Dict[str, Dict[str, Any]] = {
 }
 
 # In-memory cache of loaded databases
-# Key: (distro, version) -> Dict of PURL -> license data
+# Key: (distro, version) -> Dict of PURL -> license data, empty if none is published
 _db_cache: Dict[Tuple[str, str], Dict[str, Any]] = {}
+
+# Databases that could not be downloaded. Every package of an image asks for the
+# same one, so it is given up once in a run and not once for each package.
+_db_failures: Dict[Tuple[str, str], TransientSourceError] = {}
 
 # Cache for release assets across multiple releases
 # Key: filename -> download_url (from the first release that has it)
@@ -131,6 +140,7 @@ _db_lock = threading.Lock()
 def clear_cache() -> None:
     """Clear the license database cache."""
     _db_cache.clear()
+    _db_failures.clear()
     global _release_assets_cache
     _release_assets_cache = None
 
@@ -420,7 +430,11 @@ class LicenseDBSource:
             session: requests.Session
 
         Returns:
-            Loaded database dict or None
+            Loaded database dict, or None if none is published
+
+        Raises:
+            UnansweredError: If it could not be downloaded, now or earlier in this run. The
+                source is still worth asking about packages of another distribution
         """
         cache_key = (distro, version)
 
@@ -433,6 +447,8 @@ class LicenseDBSource:
             # Double-check cache after acquiring lock (another thread may have loaded it)
             if cache_key in _db_cache:
                 return _db_cache[cache_key]
+            if cache_key in _db_failures:
+                raise _db_failures[cache_key].with_traceback(None)
 
             # Check local file cache
             cache_file = self._cache_dir / f"{distro}-{version}.json.gz"
@@ -447,7 +463,20 @@ class LicenseDBSource:
                     cache_file.unlink(missing_ok=True)
 
             # Try to download from GitHub Releases
-            downloaded_db = self._download_from_release(distro, version, session)
+            failures = 0
+            while True:
+                try:
+                    downloaded_db = self._download_from_release(distro, version, session)
+                    break
+                except OutOfTimeError as e:
+                    _db_failures[cache_key] = e
+                    raise
+                except TransientSourceError as e:
+                    failures += 1
+                    if failures == DOWNLOAD_ATTEMPTS:
+                        _db_failures[cache_key] = UnansweredError(str(e))
+                        raise _db_failures[cache_key] from None
+                pause_after(failures)
             if downloaded_db:
                 _db_cache[cache_key] = downloaded_db
                 # Save to local cache
@@ -459,6 +488,7 @@ class LicenseDBSource:
                 return downloaded_db
 
             logger.debug(f"No license database available for {distro}-{version}")
+            _db_cache[cache_key] = {}
             return None
 
     def _load_from_file(self, path: Path) -> Dict[str, Any]:
@@ -483,28 +513,31 @@ class LicenseDBSource:
             session: requests.Session
 
         Returns:
-            Loaded database dict or None
+            Loaded database dict, or None if neither release has one
+
+        Raises:
+            TransientSourceError: If that could not be found out, or the download failed
         """
         filename = f"{distro}-{version}.json.gz"
 
         # A direct download, not an API call, so it is not rate limited.
-        db = self._download_asset(f"{SBOM_TOOLS_DOWNLOAD}/{tools_release()}/{filename}", session)
-        if db:
-            return db
+        failure: Optional[TransientSourceError] = None
+        try:
+            db = self._download_asset(f"{SBOM_TOOLS_DOWNLOAD}/{tools_release()}/{filename}", session)
+            if db:
+                return db
+        except TransientSourceError as e:
+            logger.warning(f"Failed to download license database: {e}")
+            failure = e
 
-        # Get assets from recent releases
-        assets = self._get_release_assets(session)
-        if not assets:
-            logger.debug("No license database assets found in any recent release")
-            return None
-
-        # Check if our file exists in any release
-        download_url = assets.get(filename)
-        if not download_url:
-            logger.debug(f"License database not found in recent releases: {filename}")
-            return None
-
-        return self._download_asset(download_url, session)
+        # Check if our file exists in any recent release
+        download_url = self._get_release_assets(session).get(filename)
+        if download_url:
+            return self._download_asset(download_url, session)
+        logger.debug(f"License database not found in recent releases: {filename}")
+        if failure:
+            raise failure
+        return None
 
     def _get_release_assets(self, session: requests.Session) -> Dict[str, str]:
         """
@@ -516,6 +549,9 @@ class LicenseDBSource:
 
         Returns:
             Dict mapping filename -> download_url
+
+        Raises:
+            TransientSourceError: If the releases could not be listed
         """
         global _release_assets_cache
         if _release_assets_cache is not None:
@@ -561,18 +597,17 @@ class LicenseDBSource:
         except requests.exceptions.HTTPError as e:
             if e.response is not None and e.response.status_code == 404:
                 logger.debug("No releases found yet")
-            else:
-                logger.warning(f"Failed to fetch releases: {e}")
-            _release_assets_cache = {}
-            return {}
+                _release_assets_cache = {}
+                return {}
+            raise TransientSourceError(f"Failed to fetch releases: {e}") from None
 
+        except TransientSourceError:
+            raise
         except Exception as e:
-            logger.warning(f"Failed to fetch releases: {e}")
-            _release_assets_cache = {}
-            return {}
+            raise TransientSourceError(f"Failed to fetch releases: {e}") from None
 
     def _download_asset(self, url: str, session: requests.Session) -> Optional[Dict[str, Any]]:
-        """Download and parse a release asset."""
+        """Download and parse a release asset. None if there is no such asset."""
         try:
             logger.info(f"Downloading license database: {url}")
             response = session.get(url, timeout=DOWNLOAD_TIMEOUT)
@@ -586,9 +621,10 @@ class LicenseDBSource:
                 result: Dict[str, Any] = json.load(gz)
                 return result
 
+        except TransientSourceError:
+            raise
         except Exception as e:
-            logger.warning(f"Failed to download license database: {e}")
-            return None
+            raise TransientSourceError(f"License database not downloaded: {e}") from None
 
     def _build_arch_agnostic_index(self, db: Dict[str, Any]) -> Dict[Tuple[str, str, str, str], list[Any]]:
         """
@@ -680,7 +716,8 @@ class LicenseDBSource:
         """
         Look up package by name when exact PURL match fails.
 
-        Searches through all packages to find a name match.
+        A name that several packages have gives the first of them, and the name
+        a package states goes before the one in its PURL.
 
         Args:
             db: Loaded database
@@ -689,23 +726,14 @@ class LicenseDBSource:
         Returns:
             Package data dict or None
         """
-        packages: Dict[str, Any] = db.get("packages", {})
+        if "_name_index" not in db:
+            names: Dict[str, Any] = {}
+            for pkg_data in db.get("packages", {}).values():
+                names.setdefault(pkg_data.get("name"), pkg_data)
+            # Both indexes keep the order of the database, so the first is the first there too.
+            for key, candidates in self._build_arch_agnostic_index(db).items():
+                names.setdefault(key[2], candidates[0][1])
+            db["_name_index"] = names
 
-        # First pass: look for exact name match in the data
-        for purl_str, pkg_data in packages.items():
-            if pkg_data.get("name") == name:
-                result: Dict[str, Any] = pkg_data
-                return result
-
-        # Second pass: try to extract name from PURL keys
-        for purl_str, pkg_data in packages.items():
-            try:
-                purl = PackageURL.from_string(purl_str)
-                if purl.name == name:
-                    result2: Dict[str, Any] = pkg_data
-                    return result2
-            except Exception as e:
-                logger.debug(f"Failed to parse PURL during name lookup: {purl_str}: {e}")
-                continue
-
-        return None
+        result: Optional[Dict[str, Any]] = db["_name_index"].get(name)
+        return result

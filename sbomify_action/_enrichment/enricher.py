@@ -14,11 +14,11 @@ from typing import Any, Dict, List, Optional
 import requests
 from packageurl import PackageURL
 
-from sbomify_action.http_client import USER_AGENT
 from sbomify_action.logging_config import logger
 
 from .metadata import NormalizedMetadata
-from .registry import SourceRegistry
+from .registry import SourceRegistry, clear_failures
+from .session import SourceSession, reset_time
 from .sources import (
     ClearlyDefinedSource,
     ConanSource,
@@ -127,8 +127,7 @@ class Enricher:
     def _get_session(self) -> requests.Session:
         """Get or create a requests session."""
         if self._session is None:
-            self._session = requests.Session()
-            self._session.headers.update({"User-Agent": USER_AGENT})
+            self._session = SourceSession()
         return self._session
 
     def close(self) -> None:
@@ -181,22 +180,11 @@ class Enricher:
         Returns:
             Dictionary mapping PURL string to NormalizedMetadata (or None)
         """
-        results: Dict[str, Optional[NormalizedMetadata]] = {}
-        session = self._get_session()
-
-        for purl_str in purl_strs:
-            purl = self._parse_purl(purl_str)
-            if purl:
-                try:
-                    metadata = self._registry.fetch_metadata(purl, session, merge_results)
-                    results[purl_str] = metadata
-                except Exception as e:
-                    logger.error(f"Unexpected error fetching metadata for {purl_str}: {e}")
-                    results[purl_str] = None
-            else:
-                results[purl_str] = None
-
-        return results
+        parsed = {purl_str: purl for purl_str in purl_strs if (purl := self._parse_purl(purl_str))}
+        # Two spellings of one PURL are one package to look up.
+        purls = {purl.to_string(): purl for purl in parsed.values()}
+        found = dict(zip(purls, self._registry.fetch_all(list(purls.values()), self._get_session(), merge_results)))
+        return {purl_str: found[parsed[purl_str].to_string()] if purl_str in parsed else None for purl_str in purl_strs}
 
     def get_enrichment_stats(self, metadata_map: Dict[str, Optional[NormalizedMetadata]]) -> Dict[str, Any]:
         """
@@ -259,7 +247,7 @@ class Enricher:
 
 
 def clear_all_caches() -> None:
-    """Clear all data source caches."""
+    """Clear all data source caches, and what is remembered of failures and time used."""
     from .sources.clearlydefined import clear_cache as clear_clearlydefined
     from .sources.conan import clear_cache as clear_conan
     from .sources.cratesio import clear_cache as clear_cratesio
@@ -272,6 +260,8 @@ def clear_all_caches() -> None:
     from .sources.pypi import clear_cache as clear_pypi
     from .sources.repology import clear_cache as clear_repology
 
+    clear_failures()
+    reset_time()
     clear_license_db()
     clear_lifecycle()
     clear_pypi()

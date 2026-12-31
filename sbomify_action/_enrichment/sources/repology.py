@@ -1,6 +1,5 @@
 """Repology data source for OS package metadata."""
 
-import json
 from typing import Any, Dict, List, Optional
 
 import requests
@@ -8,9 +7,9 @@ from packageurl import PackageURL
 
 from sbomify_action.logging_config import logger
 
-from ..exceptions import TransientSourceError
 from ..license_utils import normalize_license_list
 from ..metadata import NormalizedMetadata
+from ..utils import get_json
 
 REPOLOGY_API_BASE = "https://repology.org/api/v1"
 DEFAULT_TIMEOUT = 10  # seconds
@@ -130,44 +129,20 @@ class RepologySource:
             logger.debug(f"Cache hit (Repology): {purl.name}")
             return _cache[cache_key]
 
-        try:
-            # Repology project endpoint
-            url = f"{REPOLOGY_API_BASE}/project/{purl.name}"
-            logger.debug(f"Fetching Repology metadata for: {purl.name}")
-            response = session.get(url, timeout=DEFAULT_TIMEOUT)
+        # Repology project endpoint
+        url = f"{REPOLOGY_API_BASE}/project/{purl.name}"
+        logger.debug(f"Fetching Repology metadata for: {purl.name}")
+        data = get_json(session, url, self.name, timeout=DEFAULT_TIMEOUT)
 
-            metadata = None
-            if response.status_code == 200:
-                data = response.json()
-                metadata = self._normalize_response(purl, data, repo_name)
-            elif response.status_code == 404:
-                logger.debug(f"Package not found in Repology: {purl.name}")
-            elif response.status_code == 429 or response.status_code >= 500:
-                # Transient: must not be persisted as "no metadata".
-                if response.status_code == 429:
-                    logger.warning(
-                        f"Repology rate limit exceeded for {purl.name}. Consider reducing request frequency."
-                    )
-                else:
-                    logger.warning(f"Repology upstream error for {purl.name}: HTTP {response.status_code}")
-                raise TransientSourceError(f"HTTP {response.status_code} from {self.name}")
-            else:
-                logger.warning(f"Failed to fetch Repology metadata for {purl.name}: HTTP {response.status_code}")
+        metadata = None
+        if data is None:
+            logger.debug(f"Package not found in Repology: {purl.name}")
+        else:
+            metadata = self._normalize_response(purl, data, repo_name)
 
-            # Cache result
-            _cache[cache_key] = metadata
-            return metadata
-
-        except requests.exceptions.Timeout:
-            logger.warning(f"Timeout fetching Repology metadata for {purl.name}")
-            raise TransientSourceError(f"Timeout from {self.name}") from None
-        except requests.exceptions.RequestException as e:
-            logger.warning(f"Error fetching Repology metadata for {purl.name}: {e}")
-            raise TransientSourceError(f"RequestException from {self.name}") from None
-        except json.JSONDecodeError as e:
-            logger.warning(f"JSON decode error for Repology {purl.name}: {e}")
-            _cache[cache_key] = None
-            return None
+        # Cache result
+        _cache[cache_key] = metadata
+        return metadata
 
     def _normalize_response(
         self, purl: PackageURL, data: List[Dict[str, Any]], preferred_repo: Optional[str]

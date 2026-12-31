@@ -20,10 +20,11 @@ from packageurl import PackageURL
 from sbomify_action.http_client import get_default_headers
 from sbomify_action.logging_config import logger
 
-from ..exceptions import TransientSourceError
+from ..exceptions import TransientSourceError, UnansweredError
 from ..license_utils import normalize_license_list
 from ..metadata import NormalizedMetadata
-from ..sanitization import normalize_vcs_url
+from ..session import PARALLEL_REQUESTS
+from ..utils import get_json
 
 DEFAULT_API_BASE = "https://clearly-cached.sbomify.com"
 API_BASE_ENV_VAR = "SBOMIFY_CLEARLY_CACHED_URL"
@@ -51,45 +52,13 @@ PURL_TYPE_TO_CD_TYPE: Dict[str, str] = {
     # "rpm": Timeouts, not properly indexed
 }
 
-# Consecutive transient failures before this source stops being consulted for
-# the rest of the process. A cold coordinate can cost the full upstream deadline
-# and yield nothing, so a run against a struggling service would otherwise spend
-# ~25s per package on a source that is only a fallback. The fetch continues
-# server-side after we hang up, so what is skipped here is picked up cheaply by
-# the next run rather than lost.
-TRANSIENT_FAILURE_LIMIT = 5
-
 # Simple in-memory cache
 _cache: Dict[str, Optional[NormalizedMetadata]] = {}
-_consecutive_failures = 0
-_circuit_open = False
 
 
 def clear_cache() -> None:
-    """Clear the ClearlyDefined metadata cache and re-arm the circuit breaker."""
-    global _consecutive_failures, _circuit_open
+    """Clear the ClearlyDefined metadata cache."""
     _cache.clear()
-    _consecutive_failures = 0
-    _circuit_open = False
-
-
-def _record_transient_failure(purl: PackageURL) -> None:
-    """Count a transient failure and trip the breaker once the limit is reached."""
-    global _consecutive_failures, _circuit_open
-    _consecutive_failures += 1
-    if _consecutive_failures >= TRANSIENT_FAILURE_LIMIT and not _circuit_open:
-        _circuit_open = True
-        logger.warning(
-            f"Skipping ClearlyDefined for the rest of this run: "
-            f"{_consecutive_failures} consecutive failures (last: {purl}). "
-            f"Other enrichment sources are unaffected."
-        )
-
-
-def _record_success() -> None:
-    """A definite answer - including a 404 - clears the failure streak."""
-    global _consecutive_failures
-    _consecutive_failures = 0
 
 
 def get_api_base() -> str:
@@ -135,7 +104,7 @@ def _reject_malformed(purl: PackageURL, data: Any) -> None:
     # way the others are: null there is a body we cannot read, not a field with
     # nothing in it. It is checked here rather than in _is_harvested so a bad
     # value is classified as what it is -- calling it "not yet harvested" would
-    # exempt it from the breaker, now that unharvested coordinates do not
+    # exempt it from the failure limit, now that unharvested coordinates do not
     # count, and would report a garbled response as a coverage gap.
     harvested = data.get("harvested", True)
     if not isinstance(harvested, bool):
@@ -190,6 +159,8 @@ class ClearlyDefinedSource:
     does not reliably index these package types.
     """
 
+    max_parallel = PARALLEL_REQUESTS
+
     @property
     def name(self) -> str:
         return "clearlydefined.io"
@@ -241,17 +212,13 @@ class ClearlyDefinedSource:
 
         Raises:
             TransientSourceError: the service said nothing about this package -
-                it stalled, refused, or has not harvested the coordinate yet.
-                Never a definitive answer, so the registry does not persist it.
+                it stalled, refused, or has not harvested the coordinate yet
+                (UnansweredError). Never a definitive answer, so the registry
+                does not persist it.
         """
         cd_type = PURL_TYPE_TO_CD_TYPE.get(purl.type)
         if not cd_type:
             return None
-
-        if _circuit_open:
-            # Transient, not a miss: the packages skipped here are unexamined,
-            # not empty, and returning None would persist them as empty.
-            raise TransientSourceError(f"{self.name} skipped after {TRANSIENT_FAILURE_LIMIT} consecutive failures")
 
         # Build the coordinate for the definitions endpoint
         # Format: type/provider/namespace/name/revision ("-" for an absent namespace)
@@ -265,95 +232,48 @@ class ClearlyDefinedSource:
             logger.debug(f"Cache hit (ClearlyDefined): {purl.name}")
             return _cache[cache_key]
 
-        try:
-            # Each of namespace/name/revision is one path segment, so anything
-            # inside them must be escaped - a Go namespace like
-            # "github.com/gorilla" would otherwise split into two segments and
-            # miss the coordinate entirely.
-            coordinate = "/".join(quote(part, safe="") for part in (namespace, purl.name, version))
-            url = f"{get_api_base()}/v1/definitions/{cd_type}/{coordinate}"
+        # Each of namespace/name/revision is one path segment, so anything
+        # inside them must be escaped - a Go namespace like
+        # "github.com/gorilla" would otherwise split into two segments and
+        # miss the coordinate entirely.
+        coordinate = "/".join(quote(part, safe="") for part in (namespace, purl.name, version))
+        url = f"{get_api_base()}/v1/definitions/{cd_type}/{coordinate}"
 
-            logger.debug(f"Fetching ClearlyDefined metadata for: {purl}")
-            # Send the User-Agent explicitly rather than relying on the caller's
-            # session: clearly-cached is ours, and its logs should say who is
-            # asking even when a bare session is passed in.
-            response = session.get(url, timeout=DEFAULT_TIMEOUT, headers=get_default_headers())
+        logger.debug(f"Fetching ClearlyDefined metadata for: {purl}")
+        # Send the User-Agent explicitly rather than relying on the caller's
+        # session: clearly-cached is ours, and its logs should say who is
+        # asking even when a bare session is passed in.
+        data = get_json(session, url, self.name, timeout=DEFAULT_TIMEOUT, headers=get_default_headers())
+        if data is not None:
+            _reject_malformed(purl, data)
 
-            if response.status_code == 429 or response.status_code >= 500:
-                # Throttled, or the upstream stalled past the service's
-                # deadline. Neither is evidence the package has no metadata.
-                _record_transient_failure(purl)
-                raise TransientSourceError(f"HTTP {response.status_code} from {self.name}")
+        metadata = None
+        if data is None:
+            logger.debug(f"Package not found in ClearlyDefined: {purl}")
+        elif not self._is_harvested(purl, data):
+            # Not examined yet, so there is nothing to record. This is
+            # the distinction clearly-cached exists to expose:
+            # ClearlyDefined never 404s, and an unharvested coordinate
+            # returns an empty definition that is indistinguishable
+            # from a package with genuinely no licence. Caching it as a
+            # miss would hold that answer past the point it changes.
+            #
+            # It does not count against the source either. An
+            # unharvested coordinate is a definite answer about one
+            # package; the limit is for the service being unwell.
+            # Counting it meant five sparsely-covered packages in a row
+            # disabled the source for the rest of the run -- measured on
+            # dotnet/runtime, 278 "skipped after 5 consecutive" and no
+            # contribution at all, while clearly-cached was answering
+            # Newtonsoft.Json with a declared MIT licence in under a
+            # second throughout.
+            raise UnansweredError(f"{purl} not yet harvested by {self.name}")
+        else:
+            metadata = self._normalize_response(purl, data)
 
-            # Deliberately not _record_success() here. A status code we can
-            # read is not yet an answer: the body still has to be a projection
-            # we understand. Resetting the streak this early meant a run of
-            # malformed 200s never accumulated -- each one incremented the
-            # counter and the next request's reset wiped it, so the breaker
-            # could not trip on the case its own comment said it would.
-            metadata = None
-            if response.status_code == 200:
-                data = response.json()
-                try:
-                    _reject_malformed(purl, data)
-                except TransientSourceError:
-                    # A service returning bodies we cannot read is worth
-                    # backing off from, so this counts.
-                    _record_transient_failure(purl)
-                    raise
-
-                # A projection we can read is evidence the service is working,
-                # whether or not the coordinate happens to be harvested. Both
-                # paths below clear the streak: not doing so would leave an
-                # earlier run of real failures armed while the service was
-                # demonstrably answering again.
-                _record_success()
-
-                if not self._is_harvested(purl, data):
-                    # Not examined yet, so there is nothing to record. This is
-                    # the distinction clearly-cached exists to expose:
-                    # ClearlyDefined never 404s, and an unharvested coordinate
-                    # returns an empty definition that is indistinguishable
-                    # from a package with genuinely no licence. Caching it as a
-                    # miss would hold that answer past the point it changes.
-                    #
-                    # It does not count towards the breaker either. An
-                    # unharvested coordinate is a definite answer about one
-                    # package; the breaker is for the service being unwell.
-                    # Counting it meant five sparsely-covered packages in a row
-                    # disabled the source for the rest of the run -- measured on
-                    # dotnet/runtime, 278 "skipped after 5 consecutive" and no
-                    # contribution at all, while clearly-cached was answering
-                    # Newtonsoft.Json with a declared MIT licence in under a
-                    # second throughout.
-                    raise TransientSourceError(f"{purl} not yet harvested by {self.name}")
-
-                metadata = self._normalize_response(purl, data)
-            elif response.status_code == 404:
-                # A definite answer, so it clears the streak like any other.
-                _record_success()
-                logger.debug(f"Package not found in ClearlyDefined: {purl}")
-            else:
-                logger.warning(f"Failed to fetch ClearlyDefined metadata for {purl}: HTTP {response.status_code}")
-
-            # Cache result
-            _cache[cache_key] = metadata
-            return metadata
-
-        except requests.exceptions.Timeout:
-            logger.warning(f"Timeout fetching ClearlyDefined metadata for {purl}")
-            _record_transient_failure(purl)
-            raise TransientSourceError(f"Timeout from {self.name}") from None
-        except ValueError as e:
-            # A body that is not JSON is a CDN error page, not an answer about
-            # the package.
-            logger.warning(f"JSON decode error for ClearlyDefined {purl}: {e}")
-            _record_transient_failure(purl)
-            raise TransientSourceError(f"Malformed response from {self.name}") from None
-        except requests.exceptions.RequestException as e:
-            logger.warning(f"Error fetching ClearlyDefined metadata for {purl}: {e}")
-            _record_transient_failure(purl)
-            raise TransientSourceError(f"RequestException from {self.name}") from None
+        # Cache result
+        _cache[cache_key] = metadata
+        return metadata
 
     def _is_harvested(self, purl: PackageURL, data: Any) -> bool:
         """False when the coordinate has not been examined by ClearlyDefined yet.
@@ -409,7 +329,7 @@ class ClearlyDefinedSource:
         source_url = _as_str(data.get("source_url"))
         repository_url = None
         if source_url and _is_vcs_url(source_url):
-            repository_url = normalize_vcs_url(source_url)
+            repository_url = source_url
 
         # `parties` is deliberately not read. It is every copyright line the
         # scanners found across the package's files, so a notice from vendored

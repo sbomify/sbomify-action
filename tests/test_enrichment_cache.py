@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import sqlite3
 import time
+from contextlib import closing
 from typing import List, Optional
 
 import pytest
@@ -24,6 +26,19 @@ def isolated_cache(tmp_path, monkeypatch):
     cache.close()
     yield
     cache.close()
+
+
+@pytest.mark.parametrize("name", ["metadata.sqlite", "metadata-2.sqlite"])
+def test_answers_an_older_build_stored_are_not_read(name):
+    """They have lost the operator between the licences, or are failures stored as "no metadata"."""
+    cache.cache_dir().mkdir(parents=True)
+    with closing(sqlite3.connect(cache.cache_dir() / name)) as conn:
+        conn.execute(cache._SCHEMA)
+        payload = cache._serialize(NormalizedMetadata(licenses=["GPL-2.0-only", "MIT"]))
+        conn.execute("INSERT INTO entries VALUES (?, ?, ?, ?)", ("deps.dev", "pkg:pypi/lib@1", payload, time.time()))
+        conn.commit()
+
+    assert cache.get("deps.dev", "pkg:pypi/lib@1") == (False, None)
 
 
 class RecordingSource:
@@ -206,8 +221,9 @@ class TestTransientFailuresAreNotPersisted:
         assert registry.fetch_metadata(PURL, session) is None
         assert cache.get(source.name, PURL.to_string()) == (False, None)
 
+        asked = len(source.calls)
         registry.fetch_metadata(PURL, session)
-        assert len(source.calls) == 2, "a transient failure must not stop the next run retrying"
+        assert len(source.calls) > asked, "a transient failure must not stop the next run retrying"
 
     @pytest.mark.parametrize("status", [429, 500, 503])
     def test_clearlydefined_raises_rather_than_returning_none(self, status):

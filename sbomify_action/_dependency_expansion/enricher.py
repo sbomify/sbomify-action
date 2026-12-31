@@ -10,7 +10,7 @@ from packageurl import PackageURL
 
 from ..console import get_audit_trail
 from ..logging_config import logger
-from ..serialization import load_cyclonedx_bom, serialize_cyclonedx_bom
+from ..serialization import bom_refs, give_bom_ref, load_cyclonedx_bom, serialize_cyclonedx_bom
 from ..spdx3 import is_spdx3
 from .expanders.pipdeptree import PipdeptreeExpander
 from .models import DiscoveredDependency, ExpansionResult, normalize_python_package_name
@@ -165,6 +165,7 @@ class DependencyEnricher:
         # Add new components
         added_count = 0
         audit = get_audit_trail()
+        taken_refs = bom_refs(bom)
 
         for dep in discovered:
             # Skip if already exists
@@ -185,6 +186,7 @@ class DependencyEnricher:
                 purl=purl_obj,
             )
 
+            give_bom_ref(component, taken_refs)
             bom.components.add(component)
             added_count += 1
 

@@ -76,15 +76,17 @@ class DataSource(Protocol):
         Implementations should:
         1. Make API calls to fetch raw metadata
         2. Normalize the response into NormalizedMetadata
-        3. Handle errors gracefully (return None on failure)
+        3. Raise TransientSourceError when there was no answer (utils.get_json does),
+           because None is stored as "no metadata" for a day
         4. Set the 'source' field on the returned metadata
+        5. Leave repository_url as the source gives it; the registry normalizes it
 
         Args:
             purl: Parsed PackageURL object
             session: requests.Session with configured headers (User-Agent, etc.)
 
         Returns:
-            NormalizedMetadata if successful, None if fetch fails or no data
+            NormalizedMetadata if successful, None if the source has no data for the package
         """
         ...
 

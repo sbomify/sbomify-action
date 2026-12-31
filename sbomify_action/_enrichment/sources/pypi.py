@@ -1,10 +1,8 @@
 """PyPI data source for Python package metadata.
 
-The module-level `_cache` is intentionally a plain dict: enrichment runs
-single-threaded today (one call per component, sequentially). If this ever
-moves behind a ThreadPoolExecutor, wrap the cache in a `threading.Lock`
-before doing so — the 404-fallback path writes both the version-specific
-key and the `::latest` sentinel key in two separate statements.
+The module-level `_cache` is intentionally a plain dict, although several
+threads use it: each entry is complete when it is written, and one that is not
+there yet only costs a second request for the same record.
 """
 
 import json
@@ -19,7 +17,7 @@ from sbomify_action.logging_config import logger
 from ..exceptions import TransientSourceError
 from ..license_utils import normalize_license_list
 from ..metadata import NormalizedMetadata
-from ..sanitization import normalize_vcs_url
+from ..session import PARALLEL_REQUESTS
 from ..utils import parse_author_string
 from .purl import PURL_TYPE_TO_SUPPLIER
 
@@ -72,6 +70,8 @@ class PyPISource:
     Priority: 10 (high - native source)
     Supports: pkg:pypi/* packages
     """
+
+    max_parallel = PARALLEL_REQUESTS
 
     @property
     def name(self) -> str:
@@ -203,9 +203,10 @@ class PyPISource:
                 else:
                     # Transient failure (5xx / rate limit). Do NOT cache:
                     # a retry on a later component may succeed.
-                    logger.warning(
+                    logger.debug(
                         f"Transient PyPI error on latest fallback for {purl.name}: HTTP {response.status_code}"
                     )
+                    raise TransientSourceError(f"HTTP {response.status_code} from {self.name}")
                 return metadata
 
             metadata = None
@@ -223,38 +224,27 @@ class PyPISource:
                 # a retry on a later component may succeed once PyPI
                 # recovers. Include package + HTTP status so ops logs
                 # show what to correlate against PyPI status pages.
-                logger.warning(
+                logger.debug(
                     f"Transient PyPI error for {purl.name}@{purl.version or 'latest'}: "
-                    f"HTTP {response.status_code} (not caching — later components will retry)"
+                    f"HTTP {response.status_code} (not cached)"
                 )
+                # Returning None here would reach the registry as "PyPI has
+                # no such package" and be stored as a miss.
+                raise TransientSourceError(f"HTTP {response.status_code} from {self.name}")
             return metadata
 
         except requests.exceptions.Timeout:
             # Timeout is always transient — network / slow-server.
             # Do not cache so a later component can re-try.
-            logger.warning(
-                f"Timeout fetching PyPI metadata for {purl.name}@{purl.version or 'latest'} "
-                f"(not caching — later components will retry)"
-            )
             raise TransientSourceError(f"Timeout from {self.name}") from None
         except requests.exceptions.RequestException as e:
             # Network-layer exceptions (ConnectionError, SSLError,
             # TooManyRedirects, etc.) are almost always transient.
-            logger.warning(
-                f"Network error fetching PyPI metadata for {purl.name}@{purl.version or 'latest'}: "
-                f"{e.__class__.__name__}: {e} (not caching — later components will retry)"
-            )
-            raise TransientSourceError(f"RequestException from {self.name}") from None
-        except json.JSONDecodeError as e:
-            # Malformed response is almost always a deterministic
-            # upstream issue (HTML error page, corrupt encoding) — cache
-            # None so we don't re-hit it N times in the same run.
-            logger.warning(
-                f"JSON decode error for PyPI {purl.name}@{purl.version or 'latest'}: {e} "
-                f"(caching None to avoid repeated failures)"
-            )
-            _cache[cache_key] = None
-            return None
+            raise TransientSourceError(f"{type(e).__name__} from {self.name}") from None
+        except json.JSONDecodeError:
+            # An HTML error page or a corrupt encoding says nothing about the
+            # package either.
+            raise TransientSourceError(f"Unreadable answer from {self.name}") from None
 
     def _normalize_response(self, package_name: str, data: Dict[str, Any]) -> NormalizedMetadata:
         """
@@ -310,7 +300,7 @@ class PyPISource:
         for key, url_value in project_urls.items():
             key_lower = key.lower()
             if "source" in key_lower or "repository" in key_lower or "github" in key_lower:
-                repository_url = normalize_vcs_url(url_value)
+                repository_url = url_value
             elif "issue" in key_lower or "bug" in key_lower or "tracker" in key_lower:
                 issue_tracker_url = url_value
             elif "documentation" in key_lower or "docs" in key_lower:

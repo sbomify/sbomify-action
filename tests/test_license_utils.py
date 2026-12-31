@@ -1,9 +1,8 @@
-"""Tests for license_utils split and normalize functions."""
+"""Tests for license_utils normalize functions."""
 
 import pytest
 
 from sbomify_action._enrichment.license_utils import (
-    _split_license_string,
     get_spdx_license_info,
     is_license_text,
     is_spdx_identifier,
@@ -13,61 +12,64 @@ from sbomify_action._enrichment.license_utils import (
 )
 
 
-class TestSplitLicenseString:
-    """Tests for _split_license_string."""
-
-    def test_single_license(self):
-        assert _split_license_string("MIT") == ["MIT"]
-
-    def test_comma_separated(self):
-        assert _split_license_string("Apache-2.0, MIT") == ["Apache-2.0", "MIT"]
-
-    def test_and_separated(self):
-        result = _split_license_string("GPL-2 and LGPL-2.1")
-        assert result == ["GPL-2", "LGPL-2.1"]
-
-    def test_comma_and_mixed(self):
-        result = _split_license_string("MPL-1.1, GPL-2 and LGPL-2.1")
-        assert result == ["MPL-1.1", "GPL-2", "LGPL-2.1"]
-
-    def test_uppercase_and_not_split(self):
-        """Uppercase AND is a valid SPDX operator and should not be split."""
-        result = _split_license_string("GPL-2.0-only AND MIT")
-        assert result == ["GPL-2.0-only AND MIT"]
-
-    def test_empty_string(self):
-        assert _split_license_string("") == []
-
-    def test_whitespace_stripped(self):
-        result = _split_license_string("  MIT ,  Apache-2.0  ")
-        assert result == ["MIT", "Apache-2.0"]
-
-    def test_or_separated(self):
-        result = _split_license_string("GPLv2+ or LGPLv3+")
-        assert result == ["GPLv2+", "LGPLv3+"]
-
-    def test_uppercase_or_not_split(self):
-        """Uppercase OR is a valid SPDX operator and should not be split."""
-        result = _split_license_string("MIT OR Apache-2.0")
-        assert result == ["MIT OR Apache-2.0"]
-
-    def test_no_false_split_on_standard(self):
-        """'and' inside words like 'Standard' should not cause splits."""
-        result = _split_license_string("StandardLicense")
-        assert result == ["StandardLicense"]
-
-
 class TestNormalizeLicenseListSplitting:
-    """Tests for normalize_license_list with comma/and-separated inputs."""
+    """Tests for normalize_license_list with strings that name several licenses."""
 
-    def test_splits_and_normalizes(self):
-        """Comma/and-separated string should be split and each part normalized."""
-        licenses, _texts = normalize_license_list(["MPL-1.1, GPL-2 and LGPL-2.1"])
-        assert "MPL-1.1" in licenses
-        assert "GPL-2.0-only" in licenses
-        # LGPL-2.1 is a valid (deprecated) SPDX ID, recognized by the parser as-is
-        assert any(lic.startswith("LGPL-2.1") for lic in licenses)
-        assert len(licenses) == 3
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            # The operator the source states is the operator we pass on
+            ("GPL-2.0-only and MIT", ["GPL-2.0-only AND MIT"]),
+            ("GPLv2+ or LGPLv3+", ["GPL-2.0-or-later OR LGPL-3.0-or-later"]),
+            ("GPL-2.0-only AND MIT", ["GPL-2.0-only AND MIT"]),
+            ("MIT OR Apache-2.0", ["MIT OR Apache-2.0"]),
+            ("GPL-2.0-only AND MIT OR ISC", ["GPL-2.0-only AND MIT OR ISC"]),
+            ("(GPL-2 and MIT) or ISC", ["(GPL-2.0-only AND MIT) OR ISC"]),
+            (
+                "GPL-2.0-only WITH Classpath-exception-2.0 and MIT",
+                ["GPL-2.0-only WITH Classpath-exception-2.0 AND MIT"],
+            ),
+            # A comma stands for the operator that ends the list
+            ("MPL-1.1, GPL-2 and LGPL-2.1", ["MPL-1.1 AND GPL-2.0-only AND LGPL-2.1"]),
+            ("MPL-1.1, GPL-2, or LGPL-2.1", ["MPL-1.1 OR GPL-2.0-only OR LGPL-2.1"]),
+            # and for none if there is no other
+            ("Apache-2.0, MIT", ["Apache-2.0", "MIT"]),
+            ("  MIT ,  Apache-2.0  ", ["MIT", "Apache-2.0"]),
+            # Parentheses group, or describe
+            ("GPLv2+ and (MIT or BSD)", ["GPL-2.0-or-later AND (MIT OR BSD-3-Clause)"]),
+            ("LGPL2.1+ (the library) and GPL2 (the rest)", ["LGPL-2.1-or-later AND GPL-2.0-only"]),
+            ("Expat (MIT) and ISC", ["MIT AND ISC"]),
+        ],
+    )
+    def test_how_licenses_combine_is_kept(self, raw, expected):
+        assert normalize_license_list([raw]) == (expected, {})
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            "GPL-2.0-only and Some Weird License",
+            "GNU General Public License v2 or later (GPLv2+)",
+            "GPL v2 or any later version",
+            "GPL-2.0-only and MIT or ISC",
+            "MIT, ISC and Zlib or BSD",
+            "Acme License, Version 3",
+            "NOASSERTION and MIT",
+            "MIT and and ISC",
+            "MIT AND (ISC",
+            "StandardLicense",
+            "MIT,",
+        ],
+    )
+    def test_what_we_cannot_read_is_passed_on_whole(self, raw):
+        """Any part of it alone would be another statement than the one the source made."""
+        assert normalize_license_list([raw]) == ([raw], {})
+
+    def test_a_comma_in_a_known_name_does_not_split_it(self):
+        assert normalize_license_list(["Apache License, Version 2.0"]) == (["Apache-2.0"], {})
+
+    @pytest.mark.parametrize("nothing", ["", "   ", "NOASSERTION", "NONE", None])
+    def test_no_value_is_no_license(self, nothing):
+        assert normalize_license_list([nothing, "MIT"]) == (["MIT"], {})
 
     def test_single_license_unchanged(self):
         licenses, _texts = normalize_license_list(["MIT"])
@@ -88,9 +90,8 @@ class TestNormalizeLicenseListSplitting:
 
     def test_rpm_style_aliases(self):
         """RPM-style license identifiers should be normalized."""
-        licenses, _texts = normalize_license_list(["GPLv2+ or LGPLv3+"])
-        assert "GPL-2.0-or-later" in licenses
-        assert "LGPL-3.0-or-later" in licenses
+        licenses, _texts = normalize_license_list(["GPLv2+", "LGPLv3+"])
+        assert licenses == ["GPL-2.0-or-later", "LGPL-3.0-or-later"]
 
     def test_expat_alias(self):
         """Expat (Debian convention for MIT) should normalize to MIT."""
@@ -106,7 +107,7 @@ class TestNormalizeLicenseListSplitting:
         )
         licenses, texts = normalize_license_list([long_text])
         assert len(licenses) == 1
-        assert licenses[0] == "LicenseRef-Custom"
+        assert licenses[0].startswith("LicenseRef-Custom-")
         assert long_text.strip() in texts.values()
 
     def test_multiple_full_license_texts_unique_keys(self):
@@ -218,8 +219,7 @@ class TestNormalizeLicenseListTexts:
     def test_a_full_text_is_not_split_on_its_commas(self):
         body = "Copyright notice, with commas, and the word and inside it. " + ("x" * 120)
         normalized, texts = normalize_license_list([body])
-        assert normalized == ["LicenseRef-Custom"]
-        assert texts["LicenseRef-Custom"] == body.strip()
+        assert texts == {normalized[0]: body.strip()}
 
     def test_two_distinct_bodies_get_distinct_keys(self):
         first = "First licence body. " + ("a" * 120)
@@ -229,11 +229,17 @@ class TestNormalizeLicenseListTexts:
         assert len(texts) == 2
         assert sorted(texts) == sorted(normalized)
 
-    def test_three_bodies_keep_incrementing_the_suffix(self):
+    def test_a_body_has_the_same_key_wherever_it_is_found(self):
+        """Packages of one document share its references, so another body may not have it."""
         bodies = [f"Body number {n}. " + ("z" * 120) for n in range(3)]
-        normalized, texts = normalize_license_list(bodies)
-        assert len(set(normalized)) == 3
-        assert len(texts) == 3
+        together, _ = normalize_license_list([*bodies, bodies[0]])
+        apart = [normalize_license_list([body])[0][0] for body in bodies]
+        assert together == apart
+        assert len(set(apart)) == 3
+
+    def test_a_long_expression_is_not_a_text(self):
+        expression = " AND ".join(["GPL-2.0-or-later", "LGPL-2.1-or-later", "BSD-3-Clause"] * 4)
+        assert normalize_license_list([expression]) == ([expression], {})
 
 
 class TestGetSpdxLicenseInfo:

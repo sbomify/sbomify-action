@@ -1,6 +1,5 @@
 """crates.io data source for Rust/Cargo package metadata."""
 
-import json
 from typing import Any, Dict, Optional
 
 import requests
@@ -8,10 +7,9 @@ from packageurl import PackageURL
 
 from sbomify_action.logging_config import logger
 
-from ..exceptions import TransientSourceError
 from ..license_utils import normalize_license_list
 from ..metadata import NormalizedMetadata
-from ..sanitization import normalize_vcs_url
+from ..utils import get_json
 from .purl import PURL_TYPE_TO_SUPPLIER
 
 CRATESIO_API_BASE = "https://crates.io/api/v1/crates"
@@ -73,40 +71,25 @@ class CratesIOSource:
             logger.debug(f"Cache hit (crates.io): {purl.name}")
             return _cache[cache_key]
 
-        try:
-            # Use version-specific endpoint if version is available (has license info)
-            if purl.version:
-                url = f"{CRATESIO_API_BASE}/{purl.name}/{purl.version}"
-                logger.debug(f"Fetching crates.io metadata for: {purl.name}@{purl.version}")
-            else:
-                url = f"{CRATESIO_API_BASE}/{purl.name}"
-                logger.debug(f"Fetching crates.io metadata for: {purl.name}")
+        # Use version-specific endpoint if version is available (has license info)
+        if purl.version:
+            url = f"{CRATESIO_API_BASE}/{purl.name}/{purl.version}"
+            logger.debug(f"Fetching crates.io metadata for: {purl.name}@{purl.version}")
+        else:
+            url = f"{CRATESIO_API_BASE}/{purl.name}"
+            logger.debug(f"Fetching crates.io metadata for: {purl.name}")
 
-            response = session.get(url, timeout=DEFAULT_TIMEOUT)
+        data = get_json(session, url, self.name, timeout=DEFAULT_TIMEOUT)
 
-            metadata = None
-            if response.status_code == 200:
-                data = response.json()
-                metadata = self._normalize_response(purl.name, purl.version, data)
-            elif response.status_code == 404:
-                logger.debug(f"Package not found on crates.io: {purl.name}")
-            else:
-                logger.warning(f"Failed to fetch crates.io metadata for {purl.name}: HTTP {response.status_code}")
+        metadata = None
+        if data is None:
+            logger.debug(f"Package not found on crates.io: {purl.name}")
+        else:
+            metadata = self._normalize_response(purl.name, purl.version, data)
 
-            # Cache result
-            _cache[cache_key] = metadata
-            return metadata
-
-        except requests.exceptions.Timeout:
-            logger.warning(f"Timeout fetching crates.io metadata for {purl.name}")
-            raise TransientSourceError(f"Timeout from {self.name}") from None
-        except requests.exceptions.RequestException as e:
-            logger.warning(f"Error fetching crates.io metadata for {purl.name}: {e}")
-            raise TransientSourceError(f"RequestException from {self.name}") from None
-        except json.JSONDecodeError as e:
-            logger.warning(f"JSON decode error for crates.io {purl.name}: {e}")
-            _cache[cache_key] = None
-            return None
+        # Cache result
+        _cache[cache_key] = metadata
+        return metadata
 
     def _normalize_response(
         self, package_name: str, version: Optional[str], data: Dict[str, Any]
@@ -147,11 +130,8 @@ class CratesIOSource:
 
         # URLs - available in both version and crate data
         homepage = version_data.get("homepage") or crate_data.get("homepage")
-        repository = version_data.get("repository") or crate_data.get("repository")
+        repository_url = version_data.get("repository") or crate_data.get("repository")
         documentation = version_data.get("documentation") or crate_data.get("documentation")
-
-        # Normalize repository URL
-        repository_url = normalize_vcs_url(repository) if repository else None
 
         logger.debug(f"Successfully fetched crates.io metadata for: {package_name}")
 

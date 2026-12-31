@@ -380,7 +380,7 @@ class TestPyPISource:
         # Supplier is the distribution platform, not the author
         assert metadata.supplier == "Python Package Index (PyPI)"
         assert metadata.maintainer_name == "Django Software Foundation"
-        assert metadata.repository_url == "git+https://github.com/django/django"
+        assert metadata.repository_url == "https://github.com/django/django"
 
     def test_fetch_not_found(self, mock_session):
         """Test handling of 404 response."""
@@ -1012,9 +1012,8 @@ class TestPyPISource:
         transient.status_code = 503
         mock_session.get.side_effect = [versioned, transient]
 
-        metadata = source.fetch(purl, mock_session)
-
-        assert metadata is None
+        with pytest.raises(TransientSourceError):
+            source.fetch(purl, mock_session)
         assert f"pypi:foo{pypi_module._LATEST_CACHE_SUFFIX}" not in pypi_module._cache, (
             "transient 5xx must not be cached — retries can still succeed later"
         )
@@ -1044,9 +1043,8 @@ class TestPyPISource:
         failed.status_code = status_code
         mock_session.get.return_value = failed
 
-        metadata = source.fetch(purl, mock_session)
-
-        assert metadata is None
+        with pytest.raises(TransientSourceError):
+            source.fetch(purl, mock_session)
         assert "pypi:foo:1.0" not in pypi_module._cache, (
             f"transient HTTP {status_code} on the primary URL must not be cached"
         )
@@ -1198,7 +1196,7 @@ class TestPubDevSource:
         assert metadata is not None
         assert metadata.description == "A composable, Future-based library for making HTTP requests."
         assert metadata.homepage == "https://github.com/dart-lang/http"
-        assert metadata.repository_url == "git+https://github.com/dart-lang/http"
+        assert metadata.repository_url == "https://github.com/dart-lang/http"
         assert metadata.issue_tracker_url == "https://github.com/dart-lang/http/issues"
         # Supplier is the distribution platform
         assert metadata.supplier == "pub.dev"
@@ -1949,7 +1947,7 @@ class TestSPDXLicenseHandling:
         assert "license_declared" in " ".join(added_fields)
 
     def test_spdx_license_declared_with_multiple_licenses(self):
-        """Test that license_declared handles multiple licenses with OR operator."""
+        """Licenses from a source that does not say how they combine all apply."""
         metadata = NormalizedMetadata(licenses=["MIT", "Apache-2.0"], source="test")
         package = Package(
             spdx_id="SPDXRef-test",
@@ -1961,10 +1959,7 @@ class TestSPDXLicenseHandling:
         _apply_metadata_to_spdx_package(package, metadata)
 
         assert package.license_declared is not None
-        license_str = str(package.license_declared)
-        assert "MIT" in license_str
-        assert "Apache-2.0" in license_str
-        assert "OR" in license_str
+        assert str(package.license_declared) == "MIT AND Apache-2.0"
 
     def test_spdx_license_declared_not_override_existing(self):
         """Test that existing license_declared is not overridden."""
@@ -2195,7 +2190,7 @@ class TestCacheAndAPIBehavior:
 
         assert metadata is None
 
-    def test_api_429_rate_limit(self, mock_session, caplog):
+    def test_api_429_rate_limit(self, mock_session):
         """Test handling of rate limit responses."""
         source = RepologySource()
         purl = PackageURL.from_string("pkg:deb/debian/bash@5.2")
@@ -2204,9 +2199,8 @@ class TestCacheAndAPIBehavior:
         mock_response.status_code = 429
         mock_session.get.return_value = mock_response
 
-        with pytest.raises(TransientSourceError):
+        with pytest.raises(TransientSourceError, match="HTTP 429"):
             source.fetch(purl, mock_session)
-        assert "rate limit" in caplog.text.lower()
 
     def test_api_timeout(self, mock_session):
         """Test handling of API timeouts."""
@@ -3124,67 +3118,6 @@ class TestClearlyDefinedSource:
 
         assert metadata is None
 
-    def test_circuit_breaker_stops_asking_a_broken_service(self, mock_session):
-        """After a run of transient failures the source stops being consulted."""
-        from sbomify_action._enrichment.exceptions import TransientSourceError
-        from sbomify_action._enrichment.sources.clearlydefined import (
-            TRANSIENT_FAILURE_LIMIT,
-            ClearlyDefinedSource,
-            clear_cache,
-        )
-
-        clear_cache()
-        source = ClearlyDefinedSource()
-
-        error_response = Mock()
-        error_response.status_code = 503
-        mock_session.get.return_value = error_response
-
-        for i in range(TRANSIENT_FAILURE_LIMIT):
-            with pytest.raises(TransientSourceError):
-                source.fetch(PackageURL.from_string(f"pkg:pypi/pkg-{i}@1.0"), mock_session)
-        assert mock_session.get.call_count == TRANSIENT_FAILURE_LIMIT
-
-        # Breaker is open: further packages cost no requests at all, and still
-        # raise rather than return None, so nothing is persisted as a miss.
-        for i in range(10):
-            with pytest.raises(TransientSourceError):
-                source.fetch(PackageURL.from_string(f"pkg:pypi/later-{i}@1.0"), mock_session)
-        assert mock_session.get.call_count == TRANSIENT_FAILURE_LIMIT
-
-        clear_cache()  # re-arms for the next run
-        mock_session.get.return_value = Mock(status_code=404)
-        source.fetch(PackageURL.from_string("pkg:pypi/after-reset@1.0"), mock_session)
-        assert mock_session.get.call_count == TRANSIENT_FAILURE_LIMIT + 1
-
-    def test_a_definite_answer_clears_the_failure_streak(self, mock_session):
-        """Intermittent failures must not accumulate into an open circuit."""
-        from sbomify_action._enrichment.exceptions import TransientSourceError
-        from sbomify_action._enrichment.sources.clearlydefined import (
-            TRANSIENT_FAILURE_LIMIT,
-            ClearlyDefinedSource,
-            clear_cache,
-        )
-
-        clear_cache()
-        source = ClearlyDefinedSource()
-
-        error_response = Mock()
-        error_response.status_code = 503
-        ok_response = Mock()
-        ok_response.status_code = 404
-
-        for i in range(TRANSIENT_FAILURE_LIMIT * 3):
-            # Fail a few times, then get an answer, repeatedly.
-            failing = i % (TRANSIENT_FAILURE_LIMIT - 1) != 0
-            mock_session.get.return_value = error_response if failing else ok_response
-            try:
-                source.fetch(PackageURL.from_string(f"pkg:pypi/pkg-{i}@1.0"), mock_session)
-            except TransientSourceError:
-                pass
-
-        assert mock_session.get.call_count == TRANSIENT_FAILURE_LIMIT * 3
-
     @pytest.mark.parametrize("status", [429, 500, 502, 503, 504])
     def test_transient_error_is_not_cached(self, mock_session, status):
         """Throttling and upstream failures must not be remembered as 'no metadata'.
@@ -3920,6 +3853,40 @@ class TestLicenseDBSourceArchAgnostic:
         assert "arch" not in qualifiers
         assert "distro" in qualifiers
         assert qualifiers["distro"] == "debian-12"
+
+    def test_name_lookup_gives_the_first_match_of_the_database(self, license_db_source):
+        """The name a package states goes before the one in its PURL, whichever comes first."""
+        packages = {
+            "pkg:deb/debian/zlib@1": {"name": "zlib-source", "spdx": "in the PURL only"},
+            "pkg:deb/debian/zlib1g@1": {"name": "zlib", "spdx": "stated"},
+            "pkg:deb/debian/zlib1g@2": {"name": "zlib", "spdx": "stated, but later"},
+            "pkg:deb/debian/curl@2": {"spdx": "first"},
+            "pkg:deb/debian/openssl@1": {"spdx": "between"},
+            "pkg:deb/debian/curl@1": {"spdx": "second"},
+            "pkg:deb/debian/curl@2?arch=arm64": {"spdx": "third"},
+            "not a purl": {"name": "odd", "spdx": "no PURL"},
+        }
+        db = {"packages": packages}
+
+        def spdx(name):
+            found = license_db_source._lookup_by_name(db, name)
+            return found and found["spdx"]
+
+        assert spdx("zlib") == "stated"
+        assert spdx("zlib-source") == "in the PURL only"
+        assert spdx("zlib1g") == "stated"
+        assert spdx("curl") == "first"
+        assert spdx("odd") == "no PURL"
+        assert spdx("missing") is None
+
+    def test_name_lookups_read_the_database_once(self, license_db_source, sample_db):
+        """A name that is not there cost a parse of every PURL in the database, for each package."""
+        with patch(
+            "sbomify_action._enrichment.sources.license_db.PackageURL.from_string", side_effect=PackageURL.from_string
+        ) as parse:
+            for i in range(5):
+                assert license_db_source._lookup_by_name(sample_db, f"missing-{i}") is None
+        assert parse.call_count == len(sample_db["packages"])
 
 
 class TestBSIEnrichmentFields:

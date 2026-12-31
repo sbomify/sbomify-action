@@ -15,6 +15,7 @@ were also spending the budget that should have been there when licences
 really were missing.
 """
 
+import pytest
 import requests
 from packageurl import PackageURL
 
@@ -115,3 +116,44 @@ def test_can_contribute_is_permissive_without_a_declaration():
 
     assert _can_contribute(Bare(), {"licenses"})
     assert _can_contribute(Bare(), set())
+
+
+@pytest.fixture
+def no_cache(monkeypatch):
+    monkeypatch.setattr("sbomify_action._enrichment.registry.cache.get", lambda *_a: (False, None))
+    monkeypatch.setattr("sbomify_action._enrichment.registry.cache.set", lambda *_a: None)
+
+
+#: What PyPI has for a package that states its licence as the full text: everything but its id.
+FULL_TEXT = NormalizedMetadata(
+    description="a thing",
+    supplier="PyPI",
+    licenses=["LicenseRef-Custom-1"],
+    license_texts={"LicenseRef-Custom-1": "Permission is granted"},
+    source="pypi.org",
+)
+
+
+def test_a_licence_text_does_not_keep_the_next_source_from_naming_it(no_cache):
+    pypi = _Source("pypi.org", 10, FULL_TEXT)
+    silent = _Source("ecosyste.ms", 20, NormalizedMetadata(licenses=["non-standard"], source="ecosyste.ms"))
+    depsdev = _Source("deps.dev", 40, NormalizedMetadata(licenses=["MIT"], source="deps.dev"))
+    last = _Source("clearlydefined.io", 75, NormalizedMetadata(licenses=["ISC"], source="clearlydefined.io"))
+
+    result = _registry(pypi, silent, depsdev, last).fetch_metadata(PURL, requests.Session())
+
+    assert result.licenses == ["MIT"]
+    assert result.field_sources["licenses"] == "deps.dev"
+    assert not last.called, "the licence is known by now"
+
+
+@pytest.mark.parametrize("others", [[], ["non-standard"], ["LicenseRef-scancode-x"]])
+def test_a_licence_text_stays_when_no_source_can_name_it(others, no_cache):
+    pypi = _Source("pypi.org", 10, FULL_TEXT)
+    depsdev = _Source("deps.dev", 40, NormalizedMetadata(licenses=others, homepage="https://a.test", source="deps.dev"))
+
+    result = _registry(pypi, depsdev).fetch_metadata(PURL, requests.Session())
+
+    assert result.licenses == FULL_TEXT.licenses
+    assert result.license_texts == FULL_TEXT.license_texts
+    assert result.homepage == "https://a.test"
