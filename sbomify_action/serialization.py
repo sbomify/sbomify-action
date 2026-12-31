@@ -1301,12 +1301,12 @@ def _sanitize_spdx_license_expression(expression: str) -> tuple[str, bool]:
     Returns:
         Tuple of (sanitized expression, was_modified)
     """
-    from license_expression import ExpressionError, LicenseWithExceptionSymbol, get_spdx_licensing
+    from license_expression import ExpressionError, LicenseWithExceptionSymbol
 
     if not expression or expression in ("NOASSERTION", "NONE"):
         return expression, False
 
-    spdx_licensing = get_spdx_licensing()
+    spdx_licensing = _spdx_licensing_singleton()
 
     try:
         parsed = spdx_licensing.parse(expression, validate=False)

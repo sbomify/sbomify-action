@@ -18,6 +18,7 @@ Usage:
 """
 
 import json
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -220,6 +221,89 @@ def get_schema_for_format(sbom_format: SBOMFormat, spec_version: str) -> dict[st
     return _load_schema(schema_path)
 
 
+def _hashable(value: Any) -> Any:
+    """A hashable copy of a JSON value. Values jsonschema calls equal have equal copies."""
+    if isinstance(value, dict):
+        return frozenset((key, _hashable(item)) for key, item in value.items())
+    if isinstance(value, list):
+        return tuple(_hashable(item) for item in value)
+    return value
+
+
+def _unique_items(validator: Any, unique: Any, instance: Any, schema: Any) -> Iterator[jsonschema.ValidationError]:
+    """The "uniqueItems" keyword, without comparing every pair of items.
+
+    jsonschema compares every pair when it cannot sort the items, and it can
+    never sort objects, so the time grew with the square of the component count.
+
+    Distinct copies prove the items unique. Everything else goes to jsonschema,
+    which keeps its verdict and its message: Python calls 1 and True equal, for
+    instance, and jsonschema does not.
+    """
+    if unique and isinstance(instance, list):
+        try:
+            if len({_hashable(item) for item in instance}) == len(instance):
+                return
+        except (TypeError, RecursionError):
+            pass  # not hashable, or nested too deep to copy
+    yield from jsonschema.Draft7Validator.VALIDATORS["uniqueItems"](validator, unique, instance, schema)
+
+
+_Draft7Validator = jsonschema.validators.extend(jsonschema.Draft7Validator, {"uniqueItems": _unique_items})
+
+
+def _spdx3_validator(schema: dict[str, Any], registry: Registry) -> Any:
+    """A Draft 2020-12 validator for one SPDX 3 document, with fewer repeated checks.
+
+    The schema allows an element to be any of about 80 classes. jsonschema tries
+    each in turn, for the element and for every reference to one, though a
+    reference is only an IRI. Then "unevaluatedProperties" checks the element
+    again at each level of the class hierarchy.
+
+    The keywords below only skip work for a value the schema accepts. For
+    anything else jsonschema runs as usual, so the errors are its own.
+    """
+    stock = jsonschema.Draft202012Validator
+    classes = schema["$defs"]["AnyClass"]["anyOf"]
+    # By id(), which is safe while the document is alive: one validator, one document.
+    accepted: set[tuple[int, str]] = set()
+
+    def ref(validator: Any, target: str, instance: Any, parent: Any) -> Iterator[jsonschema.ValidationError]:
+        if (id(instance), target) in accepted:
+            return
+        valid = True
+        for error in stock.VALIDATORS["$ref"](validator, target, instance, parent):
+            valid = False
+            yield error
+        if valid:
+            accepted.add((id(instance), target))
+
+    def accepts(validator: Any, subschema: dict[str, Any], instance: Any) -> bool:
+        return next(validator.descend(instance, subschema), None) is None
+
+    def items(validator: Any, subschema: Any, instance: Any, parent: Any) -> Iterator[jsonschema.ValidationError]:
+        if subschema.get("$ref") != "#/$defs/AnyClass" or not isinstance(instance, list):
+            yield from stock.VALIDATORS["items"](validator, subschema, instance, parent)
+            return
+        # An element its own class accepts passes AnyClass too: the class is one
+        # of its branches, and what a branch evaluates counts for the whole.
+        for index, element in enumerate(instance):
+            own_class = {"$ref": f"#/$defs/{element.get('type')}"} if isinstance(element, dict) else {}
+            if own_class in classes and accepts(validator, {**subschema, **own_class}, element):
+                continue
+            yield from validator.descend(element, subschema, path=index)
+
+    def any_of(validator: Any, branches: Any, instance: Any, parent: Any) -> Iterator[jsonschema.ValidationError]:
+        if isinstance(instance, str):
+            for branch in branches:
+                if branch.get("type") != "object" and accepts(validator, branch, instance):
+                    return
+        yield from stock.VALIDATORS["anyOf"](validator, branches, instance, parent)
+
+    keywords = {"$ref": ref, "items": items, "anyOf": any_of}
+    return jsonschema.validators.extend(stock, keywords)(schema, registry=registry)
+
+
 def validate_sbom_data(
     sbom_data: dict[str, Any],
     sbom_format: SBOMFormat,
@@ -266,9 +350,9 @@ def validate_sbom_data(
         # Create a validator with the registry for local schema resolution
         # SPDX 3.x schemas use Draft 2020-12; others use Draft 7
         if sbom_format == "spdx" and spec_version and spec_version.startswith("3"):
-            validator = jsonschema.Draft202012Validator(schema, registry=registry)
+            validator = _spdx3_validator(schema, registry)
         else:
-            validator = jsonschema.Draft7Validator(schema, registry=registry)
+            validator = _Draft7Validator(schema, registry=registry)
 
         # Validate and collect errors
         errors = list(validator.iter_errors(sbom_data))
