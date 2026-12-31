@@ -6,6 +6,7 @@ Steps are taken from the workflow files and run with stand-ins for ``gh`` and
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import zipfile
@@ -127,3 +128,10 @@ def test_ci_jobs_get_a_read_only_token_and_do_not_leave_it_on_disk():
         for step in job["steps"]:
             if step.get("uses", "").startswith("actions/checkout@"):
                 assert step["with"]["persist-credentials"] is False, name
+
+
+def test_the_suite_runs_on_the_python_that_the_image_ships():
+    image = re.findall(r"^FROM python:(\d+\.\d+)-", (REPO_ROOT / "Dockerfile").read_text(), re.MULTILINE)
+    tested = _jobs("sbomify.yaml")["integration-tests"]["strategy"]["matrix"]["python-version"]
+    assert image
+    assert set(image) <= set(tested)
