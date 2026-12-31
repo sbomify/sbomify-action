@@ -38,6 +38,9 @@ dependencies = [
     "defusedxml>=0.7.1",
     "jsonschema>=4.25.1",
     "referencing>=0.28.4",
+    "license-expression>=30",
+    "pyyaml>=6.0",
+    "semantic-version>=2.10",
 ]
 
 [project.urls]

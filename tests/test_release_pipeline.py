@@ -4,12 +4,16 @@ Steps are taken from the workflow files and run with stand-ins for ``gh`` and
 ``docker``, so what is tested is the script that will run.
 """
 
+import ast
 import json
 import os
 import re
 import shutil
 import subprocess
+import sys
+import tomllib
 import zipfile
+from importlib.metadata import packages_distributions
 from pathlib import Path
 
 import pytest
@@ -189,3 +193,26 @@ def test_the_monthly_check_fails_when_a_newer_cosign_is_out(tmp_path):
     behind = check("v99.0.0")
     assert behind.returncode == 1
     assert f"cosign v99.0.0 is out, sbomify_action/tools.toml pins {pinned}." in behind.stdout
+
+
+def test_every_package_we_import_is_declared():
+    """uv.lock hides a missing one: it only protects the image, not ``pip install``."""
+    requirements = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["project"]["dependencies"]
+    declared = {re.match(r"[\w.-]+", requirement)[0] for requirement in requirements}
+    providers = packages_distributions()
+
+    undeclared = set()
+    for path in (REPO_ROOT / "sbomify_action").rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.level == 0:
+                names = [node.module]
+            else:
+                continue
+            for package in {name.partition(".")[0] for name in names} - sys.stdlib_module_names:
+                # toml is an optional fallback that is not installed
+                if package not in ("sbomify_action", "toml"):
+                    if not declared & {name.lower().replace("_", "-") for name in providers[package]}:
+                        undeclared.add(package)
+    assert undeclared == set()
