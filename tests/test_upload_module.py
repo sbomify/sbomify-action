@@ -13,12 +13,15 @@ Tests cover:
 
 import json
 import os
+import socket
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
+import requests
 
 from sbomify_action._upload import (
     DependencyTrackConfig,
@@ -1613,6 +1616,40 @@ def test_a_malformed_credential_is_never_shown(tmp_path, caplog, monkeypatch, cr
     assert "can\\nary" not in shown
     # With nothing but a line break after it, the credential is used.
     assert ("Failed to connect" in shown) == (credential.strip() == "canary")
+
+
+def test_a_failed_connection_says_why(tmp_path, monkeypatch):
+    """A certificate that is not trusted looked like a server that is down."""
+    sbom = tmp_path / "sbom.json"
+    sbom.write_text("{}")
+
+    def answer_without_tls() -> None:
+        for _ in range(2):
+            connection, _ = server.accept()
+            connection.recv(4096)
+            connection.sendall(b"HTTP/1.0 400 Bad Request\r\n\r\n")
+            connection.close()
+
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        threading.Thread(target=answer_without_tls, daemon=True).start()
+        url = f"https://127.0.0.1:{server.getsockname()[1]}"
+        monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+        dtrack = DependencyTrackConfig(api_key="canary", api_url=url, project_id="project")
+        for destination in SbomifyDestination("canary", "comp-1", url), DependencyTrackDestination(dtrack):
+            message = destination.upload(UploadInput(sbom_file=str(sbom), sbom_format="cyclonedx")).error_message
+            assert "Failed to connect to" in message
+            assert "SSL" in message
+            assert "canary" not in message
+            assert "comp-1" not in message
+
+
+def test_any_other_failed_request_is_a_failed_upload(tmp_path, monkeypatch):
+    """The text stays out, because requests quotes a header it refuses."""
+    sbom = tmp_path / "sbom.json"
+    sbom.write_text("{}")
+    monkeypatch.setattr(requests.Session, "request", Mock(side_effect=requests.exceptions.InvalidHeader("canary")))
+    result = SbomifyDestination("token", "comp-1").upload(UploadInput(sbom_file=str(sbom), sbom_format="cyclonedx"))
+    assert result.error_message == "API request failed: InvalidHeader"
 
 
 def test_a_token_in_an_unexpected_error_is_masked(tmp_path, caplog):

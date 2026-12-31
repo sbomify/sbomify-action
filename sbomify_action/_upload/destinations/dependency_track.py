@@ -31,6 +31,7 @@ import requests
 
 from sbomify_action.http_client import check_api_url, clean_credential
 from sbomify_action.logging_config import logger
+from sbomify_action.sbomify_api import connection_failure
 
 from ..protocol import DestinationConfig, UploadInput
 from ..result import UploadResult
@@ -266,10 +267,10 @@ class DependencyTrackDestination:
                 hooks={"response": _report_redirect},
                 **body,
             )
-        except requests.exceptions.ConnectionError:
+        except requests.exceptions.ConnectionError as e:
             return UploadResult.failure_result(
                 destination_name=self.name,
-                error_message=f"Failed to connect to Dependency Track at {self._config.api_url}",
+                error_message=f"Failed to connect to Dependency Track at {self._config.api_url}: {connection_failure(e)}",
             )
         except requests.exceptions.Timeout:
             return UploadResult.failure_result(

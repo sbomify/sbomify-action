@@ -80,6 +80,11 @@ VALID_DOCUMENT_TYPES = frozenset(
 VALID_COMPLIANCE_SUBCATEGORIES = frozenset({"nda", "soc2", "iso27001"})
 
 
+def connection_failure(error: Exception) -> str:
+    """Why a connection failed, such as a certificate or a proxy, without the request around it."""
+    return str(getattr(error.args[0] if error.args else None, "reason", None) or error)
+
+
 def clean_validation_error(detail: Any) -> str | None:
     """Render an API error ``detail`` into human-readable text.
 
@@ -208,10 +213,13 @@ class SbomifyApiClient:
                 files=files,
                 timeout=timeout if timeout is not None else self.timeout,
             )
-        except requests.exceptions.ConnectionError:
-            raise APIError("Failed to connect to sbomify API")
+        except requests.exceptions.ConnectionError as e:
+            raise APIError(f"Failed to connect to sbomify API: {connection_failure(e)}") from e
         except requests.exceptions.Timeout:
             raise APIError("API request timed out")
+        except requests.exceptions.RequestException as e:
+            # The name alone, because the text can quote a header.
+            raise APIError(f"API request failed: {type(e).__name__}") from None
 
         if response.status_code == 401:
             raise AuthError(self._build_error("Authentication failed", response))
