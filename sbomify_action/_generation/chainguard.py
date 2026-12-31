@@ -345,13 +345,13 @@ def detect_chainguard_image(docker_image: str) -> ChainguardBaseImage | None:
         logger.debug(f"crane unavailable, skipping Chainguard detection: {e}")
         return None
 
-    # Path A: Direct Chainguard image
-    result = _detect_direct_chainguard(docker_image)
-    if result:
-        return result
-
-    # Path B: User-built image FROM Chainguard
-    return _detect_chainguard_from_provenance(docker_image)
+    try:
+        # Path A: Direct Chainguard image. Path B: User-built image FROM Chainguard
+        return _detect_direct_chainguard(docker_image) or _detect_chainguard_from_provenance(docker_image)
+    except (subprocess.SubprocessError, OSError) as e:
+        # A registry that stalls is not asked again: the scan reads the image anyway.
+        logger.warning(f"Could not check whether {docker_image} is a Chainguard image, scanning it instead: {e}")
+        return None
 
 
 def fetch_chainguard_sbom(info: ChainguardBaseImage) -> dict[str, Any]:
@@ -395,8 +395,8 @@ def fetch_chainguard_sbom(info: ChainguardBaseImage) -> dict[str, Any]:
         )
     except subprocess.CalledProcessError as e:
         raise RuntimeError(f"No SBOM signed by Chainguard for {image_with_digest}: {e.stderr or e}") from e
-    except subprocess.TimeoutExpired as e:
-        raise RuntimeError(f"Verifying the SBOM of {image_with_digest} timed out") from e
+    except (subprocess.TimeoutExpired, OSError) as e:
+        raise RuntimeError(f"Could not verify the SBOM of {image_with_digest}: {e}") from e
 
     # Parse each line as a JSON attestation envelope
     for line in output.strip().split("\n"):

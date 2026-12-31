@@ -464,6 +464,15 @@ class TestDetectFromProvenance:
 
         assert _detect_chainguard_from_provenance("nginx:latest") is None
 
+    @pytest.mark.parametrize("image", ["myapp:latest", "cgr.dev/chainguard/python:latest"])
+    @pytest.mark.parametrize("failure", [subprocess.TimeoutExpired("crane", 60), PermissionError("crane")])
+    @patch("sbomify_action._generation.chainguard.ensure_runtime")
+    @patch("sbomify_action._generation.chainguard._run_crane")
+    def test_a_registry_that_stalls_leaves_the_image_to_the_scan(self, mock_crane, mock_ensure, failure, image):
+        mock_crane.side_effect = failure
+        assert detect_chainguard_image(image) is None
+        mock_crane.assert_called_once()
+
 
 class TestFetchChainguardSbom:
     @patch("sbomify_action._generation.chainguard.ensure_runtime")
@@ -504,6 +513,7 @@ class TestFetchChainguardSbom:
         [
             subprocess.CalledProcessError(1, "cosign", stderr="Error: no matching attestations"),
             subprocess.TimeoutExpired("cosign", 120),
+            PermissionError("cosign"),
         ],
     )
     @patch("sbomify_action._generation.chainguard.ensure_runtime")
