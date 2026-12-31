@@ -53,6 +53,7 @@ Plugin architecture is in sbomify_action/_enrichment/:
 import json
 import os
 import re as _re
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -406,10 +407,17 @@ def _add_enrichment_source_comment(package: Package, source: str) -> None:
         package.comment = enrichment_note
 
 
+def _with_nested(components: Iterable[Component]) -> Iterator[Component]:
+    """Each component, followed by the ones inside it."""
+    for component in components:
+        yield component
+        yield from _with_nested(component.components)
+
+
 def _extract_components_from_cyclonedx(bom: Bom) -> List[Tuple[Component, str]]:
     """Extract components from CycloneDX BOM."""
     components = []
-    for component in bom.components:
+    for component in _with_nested(bom.components):
         if component.purl:
             components.append((component, str(component.purl)))
     return components
@@ -1401,12 +1409,12 @@ def _enrich_cyclonedx_bom_with_plugin_architecture(bom: Bom, enricher: Enricher)
     found = enricher.fetch_all_metadata(
         [
             str(component.purl)
-            for component in bom.components
+            for component in _with_nested(bom.components)
             if component.purl and component.type.name.lower() != COMPONENT_TYPE_OPERATING_SYSTEM
         ]
     )
 
-    for component in bom.components:
+    for component in _with_nested(bom.components):
         added_fields: list[str] = []
         purl_str = str(component.purl) if component.purl else None
 

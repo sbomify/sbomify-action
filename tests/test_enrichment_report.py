@@ -26,6 +26,7 @@ from sbomify_action.enrichment import (
     _apply_metadata_to_spdx_package,
     _enrich_cyclonedx_bom_with_plugin_architecture,
     _enrich_spdx_document_with_plugin_architecture,
+    _extract_components_from_cyclonedx,
 )
 
 PURL = "pkg:npm/lib@1"
@@ -68,6 +69,23 @@ def test_the_summary_counts_each_field_as_what_it_is():
         "distributions_added": 1,
         "issue_trackers_added": 1,
     }
+
+
+def test_a_component_inside_another_is_enriched_too():
+    def component(name, *inside):
+        purl = PackageURL.from_string(f"pkg:npm/{name}@1")
+        return Component(name=name, version="1", purl=purl, components=inside)
+
+    image = component("image", component("lib-a", component("lib-b")), component("lib-c"))
+    bom = Bom(components=[image, component("other")])
+    metadata = NormalizedMetadata(description="a library", source="ecosyste.ms")
+
+    stats = _enrich_cyclonedx_bom_with_plugin_architecture(bom, _Enricher(metadata))
+
+    assert stats["descriptions_added"] == len(_extract_components_from_cyclonedx(bom)) == 5
+    assert {c.name: c.description for c in image.get_all_nested_components(include_self=True)} == dict.fromkeys(
+        ["image", "lib-a", "lib-b", "lib-c"], "a library"
+    )
 
 
 # --- which source a field is from -----------------------------------------
