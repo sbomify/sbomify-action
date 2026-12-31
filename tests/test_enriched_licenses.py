@@ -13,6 +13,7 @@ from license_expression import Licensing
 from sbomify_action._enrichment.license_utils import normalize_license_list
 from sbomify_action._enrichment.metadata import NormalizedMetadata
 from sbomify_action._enrichment.sources.ecosystems import EcosystemsSource
+from sbomify_action._enrichment.sources.pypi import PyPISource
 from sbomify_action.enrichment import enrich_sbom
 from sbomify_action.validation import validate_sbom_data
 
@@ -187,6 +188,20 @@ def test_an_operator_the_registry_states_is_passed_on(spdx, purl_type, licenses,
 
     written, _ = spdx(EcosystemsSource()._normalize_response(purl_type, answer), tmp_path)
     assert str(Licensing().parse(written)) == expression
+
+
+@pytest.mark.parametrize(
+    "info, licenses",
+    [
+        ({"license_expression": "MIT OR Apache-2.0", "license": None}, ["MIT OR Apache-2.0"]),
+        ({"license_expression": "MIT", "license": "see the LICENSE file"}, ["MIT"]),
+        ({"license_expression": None, "license": "BSD-3-Clause"}, ["BSD-3-Clause"]),
+        ({"license": "BSD-3-Clause"}, ["BSD-3-Clause"]),
+        ({"license_expression": None, "license": None}, []),
+    ],
+)
+def test_pypi_states_the_licence_in_one_of_two_fields(info, licenses):
+    assert PyPISource()._normalize_response("lib", {"info": info}).licenses == licenses
 
 
 def test_an_operator_nobody_can_place_does_not_become_another_one(tmp_path):

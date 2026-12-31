@@ -51,7 +51,8 @@ DEFAULT_MISS_TTL_SECONDS = 24 * 3600  # 1 day
 # build that shares the directory keeps to its own file.
 #   2: licenses keep the operator between them, and full texts their own id.
 #   3: "no metadata" is something the source said, not a failure to ask it.
-_FILE_NAME = "metadata-3.sqlite"
+#   4: PyPI packages have the license they state as an SPDX expression.
+_FILE_NAME = "metadata-4.sqlite"
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS entries (

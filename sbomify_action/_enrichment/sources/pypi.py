@@ -260,9 +260,9 @@ class PyPISource:
         info = data.get("info", {})
 
         # Extract and normalize license
-        raw_licenses = []
-        if info.get("license"):
-            raw_licenses = [info["license"]]
+        # A package that states an SPDX expression (PEP 639) has nothing in the older field.
+        raw_license = info.get("license_expression") or info.get("license")
+        raw_licenses = [raw_license] if raw_license else []
 
         # Normalize to SPDX and extract any license text
         licenses, license_texts = normalize_license_list(raw_licenses)
