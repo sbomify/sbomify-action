@@ -25,6 +25,7 @@ import base64
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Optional
+from urllib.parse import urljoin, urlsplit
 
 import requests
 
@@ -103,6 +104,16 @@ class DependencyTrackConfig(DestinationConfig):
         API credentials here. The full validation happens at upload time.
         """
         return bool(self.api_key and self.api_url)
+
+
+def _report_redirect(response: requests.Response, **_kwargs: Any) -> None:
+    """Say where the API key goes. requests only holds back Authorization from another host."""
+    if response.is_redirect:
+        target = urlsplit(urljoin(response.url, response.headers["Location"]))
+        logger.warning(
+            f"DTRACK_API_URL redirects to {target.scheme}://{target.hostname}, and the API key is sent there too. "
+            "Set DTRACK_API_URL to the final address."
+        )
 
 
 class DependencyTrackDestination:
@@ -245,6 +256,7 @@ class DependencyTrackDestination:
                 headers=headers,
                 json=payload,
                 timeout=UPLOAD_TIMEOUT,
+                hooks={"response": _report_redirect},
             )
         except requests.exceptions.ConnectionError:
             return UploadResult.failure_result(

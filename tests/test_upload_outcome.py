@@ -85,7 +85,7 @@ class Server:
 @pytest.fixture
 def server(tmp_path, monkeypatch) -> Iterator[Server]:
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
     server = Server()
     thread = threading.Thread(target=server.http.serve_forever, args=(0.01,), daemon=True)
     thread.start()
@@ -150,6 +150,19 @@ def test_an_answer_that_names_the_artifact_is_a_successful_upload(server, dtrack
     server.routes = {upload: answer(201, {key: "artifact-1"})}
 
     assert run(server, **options) == 0
+
+
+def test_a_redirect_of_a_dependency_track_upload_is_followed_and_reported(server, dtrack, caplog):
+    """The API key goes along, which nothing said."""
+    target = server.url.replace("127.0.0.1", "localhost")
+    server.routes = {
+        DTRACK_UPLOAD: answer(308, b"", Location=f"{target}/moved?key=canary"),
+        "PUT /moved": answer(200, {"token": "t"}),
+    }
+    with caplog.at_level("WARNING", logger="sbomify_action"):
+        assert run(server, upload_destinations=["dependency-track"]) == 0
+    assert "redirects to http://localhost, and the API key is sent there too" in caplog.text
+    assert "canary" not in caplog.text
 
 
 # ---------------------------------------------------------------------------
