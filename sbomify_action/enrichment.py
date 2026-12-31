@@ -1364,6 +1364,7 @@ def _enrich_cyclonedx_bom_with_plugin_architecture(bom: Bom, enricher: Enricher)
         "descriptions_added": 0,
         "licenses_added": 0,
         "publishers_added": 0,
+        "suppliers_added": 0,
         "homepages_added": 0,
         "repositories_added": 0,
         "distributions_added": 0,
@@ -1416,11 +1417,13 @@ def _enrich_cyclonedx_bom_with_plugin_architecture(bom: Bom, enricher: Enricher)
             for field_name in added_fields:
                 if "description" in field_name:
                     stats["descriptions_added"] += 1
-                elif "licenses" in field_name:
+                elif "license" in field_name:
                     stats["licenses_added"] += 1
                 elif "publisher" in field_name:
                     stats["publishers_added"] += 1
-                elif "homepage" in field_name or "tracker" in field_name:
+                elif "supplier" in field_name:
+                    stats["suppliers_added"] += 1
+                elif "homepage" in field_name:
                     stats["homepages_added"] += 1
                 elif "repository" in field_name:
                     stats["repositories_added"] += 1
