@@ -10,6 +10,7 @@ from sbomify_action.logging_config import logger
 from ..license_utils import normalize_license_list
 from ..metadata import NormalizedMetadata
 from ..sanitization import normalize_vcs_url
+from ..session import PARALLEL_REQUESTS
 from ..utils import get_json, parse_author_string
 from .purl import PURL_TYPE_TO_SUPPLIER
 
@@ -35,6 +36,8 @@ class PubDevSource:
     Priority: 10 (high - native source)
     Supports: pkg:pub/* packages
     """
+
+    max_parallel = PARALLEL_REQUESTS
 
     @property
     def name(self) -> str:

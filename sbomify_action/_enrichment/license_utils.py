@@ -22,6 +22,9 @@ logger = logging.getLogger(__name__)
 
 # Get the SPDX licensing instance (contains all official SPDX license IDs)
 _spdx_licensing = get_spdx_licensing()
+# The library builds this on first use, where another thread sees the half of it
+# that is there and reads a licence with that.
+_spdx_licensing.get_advanced_tokenizer()
 
 # SPDX special values that are always valid
 SPDX_SPECIAL_VALUES = {"NOASSERTION", "NONE"}

@@ -11,6 +11,7 @@ from sbomify_action.logging_config import logger
 from ..license_utils import normalize_license_list
 from ..metadata import NormalizedMetadata
 from ..sanitization import normalize_vcs_url
+from ..session import PARALLEL_REQUESTS
 from ..utils import get_json, get_qualified_name
 from .purl import PURL_TYPE_TO_SUPPLIER
 
@@ -47,6 +48,8 @@ class DepsDevSource:
     Priority: 40 (medium-high - reliable Google-backed source)
     Supports: pypi, npm, cargo, maven, golang, gem, nuget packages
     """
+
+    max_parallel = PARALLEL_REQUESTS
 
     @property
     def name(self) -> str:

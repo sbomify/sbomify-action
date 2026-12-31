@@ -1,6 +1,8 @@
 """The session that the sources are asked with."""
 
+import threading
 import time
+from http.cookiejar import DefaultCookiePolicy
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -12,6 +14,11 @@ from sbomify_action.http_client import USER_AGENT
 from sbomify_action.logging_config import logger
 
 from .exceptions import TransientSourceError
+
+# How many packages to ask one public service about at a time: as many as a
+# browser opens connections to one host. It is not for a source whose operator
+# allows less. crates.io and Repology want one request a second.
+PARALLEL_REQUESTS = 6
 
 # A host that wants to be left alone for longer than this is not waited for.
 LONGEST_PAUSE_SECONDS = 60
@@ -28,12 +35,15 @@ def _requested_pause(response: requests.Response) -> float | None:
 
 
 class SourceSession(requests.Session):
-    """A session that leaves a host alone for as long as it asks to be."""
+    """A session for several threads that leaves a host alone for as long as it asks to be."""
 
     def __init__(self) -> None:
         super().__init__()
         self.headers["User-Agent"] = USER_AGENT
+        # No source needs a cookie, and a jar is not safe to read while another thread fills it.
+        self.cookies.set_policy(DefaultCookiePolicy(allowed_domains=[]))
         self._not_before: dict[str, float] = {}
+        self._lock = threading.Lock()
 
     def request(self, method: str | bytes, url: str | bytes, *args: Any, **kwargs: Any) -> requests.Response:
         """Send a request, and once more after the pause if the host asks for one.
@@ -48,10 +58,11 @@ class SourceSession(requests.Session):
             pause = _requested_pause(response)
             if pause is None:
                 break
-            now = time.monotonic()
-            if self._not_before.get(host, 0) <= now:
-                logger.info(f"{host} asks to be left alone for {pause:.0f} seconds")
-            self._not_before[host] = max(self._not_before.get(host, 0), now + pause)
+            with self._lock:
+                now = time.monotonic()
+                if self._not_before.get(host, 0) <= now:
+                    logger.info(f"{host} asks to be left alone for {pause:.0f} seconds")
+                self._not_before[host] = max(self._not_before.get(host, 0), now + pause)
             if pause > LONGEST_PAUSE_SECONDS:
                 break
         return response

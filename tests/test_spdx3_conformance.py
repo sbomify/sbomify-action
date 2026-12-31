@@ -631,8 +631,8 @@ class TestEnrichAndAugmentProduceValidDocuments:
         metadata.source = "test"
 
         class _Enricher:
-            def fetch_metadata(self, purl, merge_results=True):
-                return metadata
+            def fetch_all_metadata(self, purls):
+                return dict.fromkeys(purls, metadata)
 
         source_path, out = tmp_path / "in.json", tmp_path / "out.json"
         source_path.write_text(json.dumps(source))

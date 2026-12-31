@@ -10,6 +10,7 @@ from sbomify_action.logging_config import logger
 from ..exceptions import TransientSourceError
 from ..metadata import NormalizedMetadata
 from ..sanitization import normalize_vcs_url
+from ..session import PARALLEL_REQUESTS
 from ..utils import get_json
 
 DEBIAN_SOURCES_BASE = "https://sources.debian.org"
@@ -39,6 +40,8 @@ class DebianSource:
     Priority: 10 (Tier 1 - native source for Debian packages)
     Supports: pkg:deb/debian/* packages only
     """
+
+    max_parallel = PARALLEL_REQUESTS
 
     @property
     def name(self) -> str:

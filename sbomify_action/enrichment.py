@@ -1372,13 +1372,15 @@ def _enrich_cyclonedx_bom_with_plugin_architecture(bom: Bom, enricher: Enricher)
         "sources": sources,
     }
 
-    total_components = len(bom.components)
-    progress_interval = max(1, total_components // 4)  # Report progress at 25%, 50%, 75%
+    found = enricher.fetch_all_metadata(
+        [
+            str(component.purl)
+            for component in bom.components
+            if component.purl and component.type.name.lower() != COMPONENT_TYPE_OPERATING_SYSTEM
+        ]
+    )
 
-    for idx, component in enumerate(bom.components):
-        # Log progress at intervals (CI-friendly, no progress bars)
-        if idx > 0 and idx % progress_interval == 0:
-            logger.info(f"  Processed {idx}/{total_components} components...")
+    for component in bom.components:
         added_fields: list[str] = []
         enrichment_source = None
         purl_str = str(component.purl) if component.purl else None
@@ -1398,7 +1400,7 @@ def _enrich_cyclonedx_bom_with_plugin_architecture(bom: Bom, enricher: Enricher)
 
         # Use plugin architecture for components with PURLs
         if purl_str:
-            metadata = enricher.fetch_metadata(purl_str, merge_results=True)
+            metadata = found[purl_str]
             if metadata and metadata.has_data():
                 primary_source = metadata.source.split(", ")[0] if metadata.source else "unknown"
                 added_fields = _apply_metadata_to_cyclonedx_component(component, metadata, source=primary_source)
@@ -1456,25 +1458,19 @@ def _enrich_spdx_document_with_plugin_architecture(document: Document, enricher:
 
     theirs = license_refs_of(document)
     defined = dict(theirs)
-    total_packages = len(document.packages)
-    progress_interval = max(1, total_packages // 4)  # Report progress at 25%, 50%, 75%
+    # Find PURL in external references
+    purls = [
+        next((ref.locator for ref in package.external_references if ref.reference_type == "purl"), None)
+        for package in document.packages
+    ]
+    found = enricher.fetch_all_metadata([purl_str for purl_str in purls if purl_str])
 
-    for idx, package in enumerate(document.packages):
-        # Log progress at intervals (CI-friendly, no progress bars)
-        if idx > 0 and idx % progress_interval == 0:
-            logger.info(f"  Processed {idx}/{total_packages} packages...")
+    for package, purl_str in zip(document.packages, purls):
         added_fields: list[str] = []
         enrichment_source = None
 
-        # Find PURL in external references
-        purl_str = None
-        for ref in package.external_references:
-            if ref.reference_type == "purl":
-                purl_str = ref.locator
-                break
-
         if purl_str:
-            metadata = enricher.fetch_metadata(purl_str, merge_results=True)
+            metadata = found[purl_str]
             if metadata and metadata.has_data():
                 primary_source = metadata.source.split(", ")[0] if metadata.source else "unknown"
                 added_fields = _apply_metadata_to_spdx_package(
@@ -1569,13 +1565,14 @@ def _enrich_spdx3_sbom(input_path: Path, output_path: Path, enricher: Enricher) 
     }
 
     doc = get_spdx3_document(payload)
+    found = enricher.fetch_all_metadata([package.package_url for package in packages if package.package_url])
 
     for package in packages:
         purl_str = package.package_url
         if not purl_str:
             continue
 
-        metadata = enricher.fetch_metadata(purl_str, merge_results=True)
+        metadata = found[purl_str]
         if not metadata or not metadata.has_data():
             continue
 

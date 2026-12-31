@@ -1,10 +1,8 @@
 """PyPI data source for Python package metadata.
 
-The module-level `_cache` is intentionally a plain dict: enrichment runs
-single-threaded today (one call per component, sequentially). If this ever
-moves behind a ThreadPoolExecutor, wrap the cache in a `threading.Lock`
-before doing so — the 404-fallback path writes both the version-specific
-key and the `::latest` sentinel key in two separate statements.
+The module-level `_cache` is intentionally a plain dict, although several
+threads use it: each entry is complete when it is written, and one that is not
+there yet only costs a second request for the same record.
 """
 
 import json
@@ -20,6 +18,7 @@ from ..exceptions import TransientSourceError
 from ..license_utils import normalize_license_list
 from ..metadata import NormalizedMetadata
 from ..sanitization import normalize_vcs_url
+from ..session import PARALLEL_REQUESTS
 from ..utils import parse_author_string
 from .purl import PURL_TYPE_TO_SUPPLIER
 
@@ -72,6 +71,8 @@ class PyPISource:
     Priority: 10 (high - native source)
     Supports: pkg:pypi/* packages
     """
+
+    max_parallel = PARALLEL_REQUESTS
 
     @property
     def name(self) -> str:

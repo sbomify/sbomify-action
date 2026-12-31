@@ -11,6 +11,7 @@ from sbomify_action.logging_config import logger
 from ..license_utils import _OPERATOR, normalize_license_list
 from ..metadata import NormalizedMetadata
 from ..sanitization import normalize_vcs_url
+from ..session import PARALLEL_REQUESTS
 from ..utils import get_json, purl_to_string
 from .purl import PURL_TYPE_TO_SUPPLIER
 
@@ -62,6 +63,8 @@ class EcosystemsSource:
     Priority: 45 (medium - generic source)
     Supports: Most package types except OS packages
     """
+
+    max_parallel = PARALLEL_REQUESTS
 
     @property
     def name(self) -> str:

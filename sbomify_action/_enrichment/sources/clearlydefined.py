@@ -24,6 +24,7 @@ from ..exceptions import TransientSourceError, UnansweredError
 from ..license_utils import normalize_license_list
 from ..metadata import NormalizedMetadata
 from ..sanitization import normalize_vcs_url
+from ..session import PARALLEL_REQUESTS
 from ..utils import get_json
 
 DEFAULT_API_BASE = "https://clearly-cached.sbomify.com"
@@ -158,6 +159,8 @@ class ClearlyDefinedSource:
     NOTE: OS packages (deb, apk, rpm) are NOT supported - ClearlyDefined
     does not reliably index these package types.
     """
+
+    max_parallel = PARALLEL_REQUESTS
 
     @property
     def name(self) -> str:

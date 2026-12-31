@@ -120,7 +120,7 @@ def test_a_source_that_is_down_is_not_asked_about_every_package(source, purl, ca
         registry.fetch_metadata(package, session)
 
     assert session.get.call_count == FAILURE_LIMIT
-    assert caplog.text.count(f"Skipping {source().name} for the rest of this run") == 1
+    assert f"{source().name} is skipped for the rest of this run after 5 failures in a row: 1 of 1" in caplog.text
     assert [cache.get(source().name, package.to_string()) for package in packages] == [(False, None)] * len(packages)
 
 

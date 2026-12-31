@@ -1,6 +1,10 @@
 """Source registry for managing data source plugins."""
 
-from collections import Counter
+import time
+from collections import Counter, deque
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from typing import Any, Dict, List, Optional
 
 import requests
@@ -22,6 +26,9 @@ _CORE_FIELDS = ("description", "licenses", "supplier")
 #: What is skipped is not stored, so the next run asks for it.
 FAILURE_LIMIT = 5
 
+#: How often to say how far a source is. One that answers quickly says nothing.
+PROGRESS_SECONDS = 30
+
 # Failures in a row of each source. They last as long as the process and not the
 # registry: a Yocto build makes a registry for every package it enriches.
 _failures: Counter[str] = Counter()
@@ -30,6 +37,12 @@ _failures: Counter[str] = Counter()
 def clear_failures() -> None:
     """Ask every source again, whatever it did before."""
     _failures.clear()
+
+
+def _works(source: DataSource) -> None:
+    """An answer ends a run of failures, unless there were enough to give the source up."""
+    if _failures[source.name] < FAILURE_LIMIT:
+        _failures[source.name] = 0
 
 
 def _still_missing(result: Optional[NormalizedMetadata]) -> set[str]:
@@ -128,96 +141,150 @@ class SourceRegistry:
         Returns:
             NormalizedMetadata if any source returned data, None otherwise
         """
-        sources = self.get_sources_for(purl)
-        if not sources:
-            logger.debug(f"No sources available for PURL type: {purl.type}")
-            return None
+        return self.fetch_all([purl], session, merge_results)[0]
 
-        result: Optional[NormalizedMetadata] = None
+    def fetch_all(
+        self,
+        purls: List[PackageURL],
+        session: requests.Session,
+        merge_results: bool = True,
+    ) -> List[Optional[NormalizedMetadata]]:
+        """
+        Fetch metadata for several packages, each as fetch_metadata does.
 
-        for source in sources:
-            # Stop early if we already have all core NTIA fields
-            if not _still_missing(result).intersection(_CORE_FIELDS):
-                logger.debug(f"Skipping {source.name} - already have sufficient data for {purl.name}")
-                break
+        One source is asked about all the packages before the next one is, so
+        that it can be asked about several at a time.
 
-            # And skip a source whose whole contribution is already present.
-            # The stop above needs *all three* core fields, so a source that
-            # fills only one of them was consulted whenever any of the others
-            # was missing, and what it returned arrived redundant. A source
-            # that declares nothing is unaffected: it is assumed to be able to
-            # fill anything, which is how every source behaved before
-            # `provides` existed.
-            #
-            # A skipped call is not merely a saved round trip. Sources cost
-            # real time on a cold coordinate and several give up on
-            # themselves after consecutive failures, so consulting one that
-            # cannot help spends a budget that should still be there when it
-            # can -- see ProvidesFields for the case this was measured on.
-            if not _can_contribute(source, _still_missing(result)):
-                logger.debug(f"Skipping {source.name} for {purl.name}: it supplies only fields we already have")
-                continue
+        Args:
+            purls: Parsed PackageURL objects
+            session: requests.Session with configured headers
+            merge_results: If True, merge results from multiple sources
 
-            try:
-                # Persistent cache sits here rather than in each source: this is
-                # the one place every source is called, and it keys on the same
-                # (source, coordinate) pair they all cache on in memory.
-                #
-                # Only a completed fetch is stored. Anything that raises falls
-                # through to the handlers below and is never persisted, which
-                # is why sources signal a timeout, connection error, 429 or 5xx
-                # with TransientSourceError rather than returning None: a None
-                # reaching this line is a definitive "upstream has no data for
-                # this package" and is cached as such. Blurring the two would
-                # let one throttled run suppress a package's enrichment until
-                # the entry expired.
-                cache_key = purl.to_string()
-                hit, metadata = cache.get(source.name, cache_key)
-                if hit:
-                    logger.debug(f"Cache hit ({source.name}) for {purl.name}")
-                elif _failures[source.name] >= FAILURE_LIMIT:
+        Returns:
+            For each package NormalizedMetadata, or None if no source returned data
+        """
+        results: List[Optional[NormalizedMetadata]] = [None] * len(purls)
+
+        for source in sorted(self._sources, key=lambda s: s.priority):
+            due = []
+            for i, purl in enumerate(purls):
+                result = results[i]
+                if not source.supports(purl) or (result and not merge_results):
                     continue
-                else:
-                    metadata = source.fetch(purl, session)
-                    _failures[source.name] = 0
-                    cache.set(source.name, cache_key, metadata)
 
+                # Stop early if we already have all core NTIA fields
+                if not _still_missing(result).intersection(_CORE_FIELDS):
+                    logger.debug(f"Skipping {source.name} - already have sufficient data for {purl.name}")
+                    continue
+
+                # And skip a source whose whole contribution is already present.
+                # The stop above needs *all three* core fields, so a source that
+                # fills only one of them was consulted whenever any of the others
+                # was missing, and what it returned arrived redundant. A source
+                # that declares nothing is unaffected: it is assumed to be able to
+                # fill anything, which is how every source behaved before
+                # `provides` existed.
+                #
+                # A skipped call is not merely a saved round trip. Sources cost
+                # real time on a cold coordinate and several give up on
+                # themselves after consecutive failures, so consulting one that
+                # cannot help spends a budget that should still be there when it
+                # can -- see ProvidesFields for the case this was measured on.
+                if not _can_contribute(source, _still_missing(result)):
+                    logger.debug(f"Skipping {source.name} for {purl.name}: it supplies only fields we already have")
+                    continue
+
+                due.append(i)
+
+            for i, metadata in zip(due, self._look_up(source, [purls[i] for i in due], session)):
                 if metadata and metadata.has_data():
-                    logger.debug(f"Fetched metadata from {source.name} for {purl.name}")
-                    if result is None:
-                        result = metadata
-                    elif merge_results:
-                        # Merge new data into existing result
-                        result = result.merge(metadata)
-                    else:
-                        # First result wins
-                        break
+                    logger.debug(f"Fetched metadata from {source.name} for {purls[i].name}")
+                    result = results[i]
+                    # Merge new data into existing result
+                    results[i] = result.merge(metadata) if result else metadata
 
-            except UnansweredError as e:
-                # Any answer shows that the source works, so an earlier run of
-                # failures ends with it. Coordinates nobody examined yet used to
-                # count, and five of them in a row cost a run the whole source.
-                _failures[source.name] = 0
-                logger.warning(f"No answer from {source.name} for {purl.name}: {e} (not cached)")
-                continue
-            except TransientSourceError as e:
-                # Deliberately not cached. A timeout or a 429 says nothing
-                # about the package, and persisting it as a miss would
-                # suppress this package's enrichment on every run until the
-                # entry expired.
-                logger.warning(f"Transient failure from {source.name} for {purl.name}: {e} (not cached)")
-                _failures[source.name] += 1
-                if _failures[source.name] == FAILURE_LIMIT:
-                    logger.warning(
-                        f"Skipping {source.name} for the rest of this run after {FAILURE_LIMIT} failures in a row. "
-                        f"Other enrichment sources are unaffected."
-                    )
-                continue
-            except Exception as e:
-                logger.warning(f"Error fetching from {source.name} for {purl.name}: {e}")
-                continue
+        return results
 
-        return result
+    def _look_up(
+        self, source: DataSource, purls: List[PackageURL], session: requests.Session
+    ) -> List[Optional[NormalizedMetadata]]:
+        """What a source has on each package, from the persistent cache or by asking it.
+
+        A source that sets ``max_parallel`` is asked about that many packages at
+        a time. Its answers are used in the order of the packages, whichever
+        comes first, so when it is given up on does not depend on their timing.
+        """
+        answers: List[Optional[NormalizedMetadata]] = []
+        unknown: deque[int] = deque()
+        for i, purl in enumerate(purls):
+            hit, metadata = cache.get(source.name, purl.to_string())
+            answers.append(metadata)
+            if hit:
+                logger.debug(f"Cache hit ({source.name}) for {purl.name}")
+            else:
+                unknown.append(i)
+
+        total = len(unknown)
+        parallel = max(1, min(getattr(source, "max_parallel", 1), total))
+        asked: deque[tuple[int, Callable[[], Optional[NormalizedMetadata]]]] = deque()
+        shown = time.monotonic()
+        with ThreadPoolExecutor(parallel) as pool:
+            while True:
+                while unknown and len(asked) < parallel and _failures[source.name] < FAILURE_LIMIT:
+                    i = unknown.popleft()
+                    fetch = partial(source.fetch, purls[i], session)
+                    asked.append((i, pool.submit(fetch).result if parallel > 1 else fetch))
+                if not asked:
+                    break
+                i, answer = asked.popleft()
+                answers[i] = self._answer(source, purls[i], answer)
+                if time.monotonic() - shown > PROGRESS_SECONDS:
+                    shown = time.monotonic()
+                    logger.info(f"  {source.name}: {total - len(unknown) - len(asked)}/{total} packages looked up...")
+
+        if unknown:
+            logger.warning(
+                f"{source.name} is skipped for the rest of this run after {FAILURE_LIMIT} failures in a row: "
+                f"{len(unknown)} of {len(purls)} package(s) not looked up there. Other enrichment sources are unaffected."
+            )
+        return answers
+
+    def _answer(
+        self, source: DataSource, purl: PackageURL, answer: Callable[[], Optional[NormalizedMetadata]]
+    ) -> Optional[NormalizedMetadata]:
+        """Take the answer about one package: store it, or note that there is none."""
+        try:
+            # Persistent cache sits here rather than in each source: this is
+            # the one place every source is called, and it keys on the same
+            # (source, coordinate) pair they all cache on in memory.
+            #
+            # Only a completed fetch is stored. Anything that raises falls
+            # through to the handlers below and is never persisted, which
+            # is why sources signal a timeout, connection error, 429 or 5xx
+            # with TransientSourceError rather than returning None: a None
+            # reaching this line is a definitive "upstream has no data for
+            # this package" and is cached as such. Blurring the two would
+            # let one throttled run suppress a package's enrichment until
+            # the entry expired.
+            metadata = answer()
+            _works(source)
+            cache.set(source.name, purl.to_string(), metadata)
+            return metadata
+        except UnansweredError as e:
+            # Coordinates nobody examined yet used to count as failures, and
+            # five of them in a row cost a run the whole source.
+            _works(source)
+            logger.warning(f"No answer from {source.name} for {purl.name}: {e} (not cached)")
+        except TransientSourceError as e:
+            # Deliberately not cached. A timeout or a 429 says nothing
+            # about the package, and persisting it as a miss would
+            # suppress this package's enrichment on every run until the
+            # entry expired.
+            _failures[source.name] += 1
+            logger.warning(f"Transient failure from {source.name} for {purl.name}: {e} (not cached)")
+        except Exception as e:
+            logger.warning(f"Error fetching from {source.name} for {purl.name}: {e}")
+        return None
 
     def list_sources(self) -> List[Dict[str, Any]]:
         """

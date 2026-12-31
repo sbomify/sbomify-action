@@ -23,7 +23,7 @@ PURL = "pkg:pypi/lib@1"
 def _enrich(document: dict, metadata: NormalizedMetadata, tmp_path: Path) -> dict:
     path = tmp_path / "sbom.json"
     path.write_text(json.dumps(document), encoding="utf-8")
-    with patch("sbomify_action.enrichment.Enricher.fetch_metadata", return_value=metadata):
+    with patch("sbomify_action.enrichment.Enricher.fetch_all_metadata", return_value={PURL: metadata}):
         enrich_sbom(str(path), str(path))
     return json.loads(path.read_text(encoding="utf-8"))
 

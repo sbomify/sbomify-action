@@ -180,22 +180,11 @@ class Enricher:
         Returns:
             Dictionary mapping PURL string to NormalizedMetadata (or None)
         """
-        results: Dict[str, Optional[NormalizedMetadata]] = {}
-        session = self._get_session()
-
-        for purl_str in purl_strs:
-            purl = self._parse_purl(purl_str)
-            if purl:
-                try:
-                    metadata = self._registry.fetch_metadata(purl, session, merge_results)
-                    results[purl_str] = metadata
-                except Exception as e:
-                    logger.error(f"Unexpected error fetching metadata for {purl_str}: {e}")
-                    results[purl_str] = None
-            else:
-                results[purl_str] = None
-
-        return results
+        parsed = {purl_str: purl for purl_str in purl_strs if (purl := self._parse_purl(purl_str))}
+        # Two spellings of one PURL are one package to look up.
+        purls = {purl.to_string(): purl for purl in parsed.values()}
+        found = dict(zip(purls, self._registry.fetch_all(list(purls.values()), self._get_session(), merge_results)))
+        return {purl_str: found[parsed[purl_str].to_string()] if purl_str in parsed else None for purl_str in purl_strs}
 
     def get_enrichment_stats(self, metadata_map: Dict[str, Optional[NormalizedMetadata]]) -> Dict[str, Any]:
         """
