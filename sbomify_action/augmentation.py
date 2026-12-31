@@ -1702,6 +1702,9 @@ def augment_spdx3_sbom(
         make_spdx3_creation_info,
         make_spdx3_spdx_id,
         parse_spdx3_file,
+        remove_spdx3_relationships,
+        spdx3_ids_stating_a_license,
+        spdx3_is_unset,
         spdx3_license_from_string,
         spdx3_license_relationships,
         write_spdx3_file,
@@ -1735,7 +1738,7 @@ def augment_spdx3_sbom(
     if "supplier" in augmentation_data and root_pkg:
         supplier_data = augmentation_data["supplier"]
         supplier_name = supplier_data.get("name")
-        if supplier_name and (not root_pkg.supplied_by or override_sbom_metadata):
+        if supplier_name and (spdx3_is_unset(root_pkg.supplied_by) or override_sbom_metadata):
             org_id = make_spdx3_spdx_id()
             org = Spdx3Org(spdx_id=org_id, name=supplier_name, creation_info=make_spdx3_creation_info())
             payload.add_element(org)
@@ -1766,18 +1769,11 @@ def augment_spdx3_sbom(
         # A package whose author stated a licence the 3.0.1 way, as a
         # relationship, has declared_license unset, so that field alone cannot
         # tell a declared package from an undeclared one.
-        stated = spdx3_license_relationships(payload, root_pkg.spdx_id)
-        if not is_unset(expression) and (not (root_pkg.declared_license or stated) or override_sbom_metadata):
-            # Overriding means one declared licence, not two that disagree.
-            for relationship in stated:
-                payload.get_full_map().pop(relationship.spdx_id, None)
-                # And out of the document's own inventory. A document that
-                # lists its elements is asserting what it contains, so leaving
-                # the id there would have it claim an element the graph no
-                # longer holds, which no reader can resolve and no schema
-                # catches: JSON Schema cannot follow a cross-reference.
-                if doc and relationship.spdx_id in doc.element:
-                    doc.element.remove(relationship.spdx_id)
+        relationships = spdx3_license_relationships(payload)
+        stated = root_pkg.declared_license or root_pkg.spdx_id in spdx3_ids_stating_a_license(payload, relationships)
+        if not is_unset(expression) and (not stated or override_sbom_metadata):
+            # One declared licence, not two that disagree.
+            remove_spdx3_relationships(payload, relationships.get(root_pkg.spdx_id, []))
             root_pkg.declared_license = spdx3_license_from_string(expression)
             payload.license_refs.update(license_refs(extracted))
             logger.info(f"Set license(s): {expression}")

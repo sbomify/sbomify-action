@@ -1526,8 +1526,11 @@ def _enrich_spdx3_sbom(input_path: Path, output_path: Path, enricher: Enricher) 
         make_spdx3_creation_info,
         make_spdx3_spdx_id,
         parse_spdx3_file,
+        remove_spdx3_relationships,
         spdx3_ids_stating_a_license,
+        spdx3_is_unset,
         spdx3_license_from_string,
+        spdx3_license_relationships,
         write_spdx3_file,
     )
 
@@ -1548,7 +1551,9 @@ def _enrich_spdx3_sbom(input_path: Path, output_path: Path, enricher: Enricher) 
 
     # Once, not once per package: asking per package walks the whole payload
     # each time, which over a large document is packages times elements.
-    already_declared = spdx3_ids_stating_a_license(payload)
+    declarations = spdx3_license_relationships(payload)
+    already_declared = spdx3_ids_stating_a_license(payload, declarations)
+    replaced: list[Any] = []
 
     spdx3_sources: Dict[str, int] = {}
     stats: Dict[str, Any] = {
@@ -1603,10 +1608,12 @@ def _enrich_spdx3_sbom(input_path: Path, output_path: Path, enricher: Enricher) 
         if metadata.licenses and not package.declared_license and package.spdx_id not in already_declared:
             if stated := _stated_licenses(metadata, payload.license_refs):
                 package.declared_license = spdx3_license_from_string(_all_of(stated))
+                # What is there says NOASSERTION, and the package has a licence now.
+                replaced += declarations.get(package.spdx_id, [])
                 added_fields.append("declared_license")
 
         # Supplier
-        if metadata.supplier and not package.supplied_by:
+        if metadata.supplier and spdx3_is_unset(package.supplied_by):
             supplier_name = sanitize_supplier(metadata.supplier)
             if supplier_name:
                 org_id = make_spdx3_spdx_id()
@@ -1663,6 +1670,8 @@ def _enrich_spdx3_sbom(input_path: Path, output_path: Path, enricher: Enricher) 
                     stats["suppliers_added"] += 1
                 elif "externalRef" in field_name:
                     stats["external_refs_added"] += 1
+
+    remove_spdx3_relationships(payload, replaced)
 
     # Print summary
     from .console import print_enrichment_summary

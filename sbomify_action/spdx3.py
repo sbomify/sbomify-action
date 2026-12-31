@@ -16,6 +16,7 @@ import copy
 import json
 import re
 import uuid
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -1537,51 +1538,79 @@ def get_spdx3_root_package(payload: Payload) -> Package | None:
     return None
 
 
-def spdx3_ids_stating_a_license(payload: Payload, relationship_type: str = "hasDeclaredLicense") -> set[str]:
-    """Every spdxId that already states a licence through *relationship_type*.
+#: The individuals that stand for NOASSERTION and NONE, by term and by IRI.
+_NO_VALUE = re.compile(r"(?:https?://spdx\.org/rdf/.+/|expandedlicensing_)?(?:NoAssertion|None)(?:License|Element)?")
 
-    One pass over the payload, for callers asking about many packages.
-    :func:`spdx3_license_relationships` answers for one and returns the
-    relationship objects, which a caller replacing a licence needs; asking it
-    per package walks the whole payload each time, and an enrichment run over
-    a large document is packages times elements of that.
-    """
-    raw_types = payload.raw_relationship_types if isinstance(payload, Spdx3Payload) else {}
-    stating: set[str] = set()
-    for element in payload.get_full_map().values():
-        if not isinstance(element, Relationship):
-            continue
-        raw = raw_types.get(element.spdx_id)
-        name = raw or _REL_TYPE_NAMES.get(element.relationship_type)
-        if name == relationship_type and isinstance(element.from_element, str):
-            stating.add(element.from_element)
-    return stating
+
+def spdx3_is_unset(references: Iterable[str]) -> bool:
+    """Whether *references* lead to nothing but NOASSERTION and NONE, or there are none."""
+    return all(_NO_VALUE.fullmatch(reference) for reference in references)
 
 
 def spdx3_license_relationships(
-    payload: Payload,
-    spdx_id: str,
-    relationship_type: str = "hasDeclaredLicense",
-) -> list[Relationship]:
-    """The relationships through which *spdx_id* already states a licence.
+    payload: Payload, relationship_type: str = "hasDeclaredLicense"
+) -> dict[str, list[Relationship]]:
+    """The relationships that name a license, by the spdxId of what they name it for.
 
     3.0.1 states a licence as a Relationship and spdx-tools has no field for
     it, so a package whose author declared one parses with declared_license
     unset. Read as "no licence", that is how the action came to add a second,
     possibly contradicting declaration to a package that already had one.
+
+    All of them at once, because asking per package walks the whole payload
+    each time.
     """
     raw_types = payload.raw_relationship_types if isinstance(payload, Spdx3Payload) else {}
-    found = []
+    found: dict[str, list[Relationship]] = {}
     for element in payload.get_full_map().values():
-        if not isinstance(element, Relationship) or element.from_element != spdx_id:
+        if not isinstance(element, Relationship) or not isinstance(element.from_element, str):
             continue
         raw = raw_types.get(element.spdx_id)
         # The raw value when the library's enum could not hold it, which is
         # the case for every licence relationship in 3.0.1; the enum's own
         # spelling otherwise, so this keeps working if that changes.
         if (raw or _REL_TYPE_NAMES.get(element.relationship_type)) == relationship_type:
-            found.append(element)
+            found.setdefault(element.from_element, []).append(element)
     return found
+
+
+def spdx3_ids_stating_a_license(payload: Payload, relationships: dict[str, list[Relationship]]) -> set[str]:
+    """Every spdxId that has a declared license, NOASSERTION and NONE not being one.
+
+    Args:
+        payload: the document
+        relationships: its declarations, from :func:`spdx3_license_relationships`
+    """
+    without_value, stating = set(), set()
+    if isinstance(payload, Spdx3Payload):
+        for element in payload.arrived or []:
+            expression = element.get("simplelicensing_licenseExpression")
+            if expression in ("NOASSERTION", "NONE"):
+                without_value.add(element.get("spdxId"))
+            # The field of the draft, which older versions of the action wrote.
+            if _license_expression_text(element.get("declaredLicense")) not in (None, "NOASSERTION", "NONE"):
+                stating.add(str(element.get("spdxId")))
+    for subject, declarations in relationships.items():
+        named = {target for relationship in declarations for target in relationship.to}
+        if not spdx3_is_unset(named - without_value):
+            stating.add(subject)
+    return stating
+
+
+def remove_spdx3_relationships(payload: Payload, relationships: Iterable[Relationship]) -> None:
+    """Take *relationships* out of the graph and out of the document's own inventory.
+
+    A document that lists its elements is asserting what it contains, so leaving
+    the id there would have it claim an element the graph no longer holds, which
+    no reader can resolve and no schema catches: JSON Schema cannot follow a
+    cross-reference.
+    """
+    gone = {relationship.spdx_id for relationship in relationships}
+    for spdx_id in gone:
+        payload.get_full_map().pop(spdx_id, None)
+    doc = get_spdx3_document(payload)
+    if doc and gone:
+        doc.element = [spdx_id for spdx_id in doc.element if spdx_id not in gone]
 
 
 def make_spdx3_creation_info(
