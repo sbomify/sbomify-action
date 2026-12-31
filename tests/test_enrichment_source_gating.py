@@ -15,12 +15,15 @@ were also spending the budget that should have been there when licences
 really were missing.
 """
 
+from unittest.mock import Mock
+
 import pytest
 import requests
 from packageurl import PackageURL
 
 from sbomify_action._enrichment.metadata import NormalizedMetadata
 from sbomify_action._enrichment.registry import SourceRegistry, _can_contribute, _still_missing
+from sbomify_action._enrichment.sources import clearlydefined
 
 
 class _Source:
@@ -108,6 +111,30 @@ def test_still_missing_reports_unfilled_fields():
     missing = _still_missing(filled)
     assert "licenses" not in missing
     assert "homepage" in missing
+
+
+LINKS = {"homepage": "https://a.example", "repository_url": "https://github.com/a/a"}
+
+
+@pytest.mark.parametrize(
+    "known, requests_sent",
+    [
+        ({**LINKS, "licenses": ["MIT"]}, 0),
+        ({"licenses": ["MIT"], "homepage": "https://a.example"}, 1),
+        (LINKS, 1),
+        # Known by its text alone, so its id is still to be found
+        ({**LINKS, "licenses": ["LicenseRef-a"], "license_texts": {"LicenseRef-a": "Permission is granted"}}, 1),
+    ],
+)
+def test_clearlydefined_is_asked_only_for_what_it_can_add(known, requests_sent):
+    clearlydefined.clear_cache()
+    session = Mock()
+    session.get.return_value.status_code = 404
+    primary = _Source("deps.dev", 40, NormalizedMetadata(source="deps.dev", supplier="Maven Central", **known))
+
+    _registry(primary, clearlydefined.ClearlyDefinedSource()).fetch_metadata(PURL, session)
+
+    assert session.get.call_count == requests_sent
 
 
 def test_can_contribute_is_permissive_without_a_declaration():

@@ -51,9 +51,11 @@ def clear_failures() -> None:
 def _still_missing(result: Optional[NormalizedMetadata]) -> set[str]:
     """Which NormalizedMetadata fields are not yet populated."""
     if result is None:
-        return set(_CORE_FIELDS) | {"homepage", "repository_url", "license_texts"}
+        return set(_CORE_FIELDS) | {"homepage", "repository_url"}
     missing = set()
-    for field_name in (*_CORE_FIELDS, "homepage", "repository_url", "license_texts"):
+    # Not license_texts: a license with an SPDX id has none, and for one that is
+    # known by its text alone "licenses" stays missing.
+    for field_name in (*_CORE_FIELDS, "homepage", "repository_url"):
         if not getattr(result, field_name, None):
             missing.add(field_name)
     if not result.names_a_license:
