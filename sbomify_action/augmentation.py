@@ -122,7 +122,7 @@ def _propagate_supplier_to_lockfile_components(bom: Bom) -> None:
     propagated_count = 0
     for component in bom.components:
         if _is_lockfile_component(component) and not component.supplier:
-            component.supplier = bom.metadata.supplier
+            component.supplier = _for_another_place(bom.metadata.supplier)
             propagated_count += 1
             logger.debug(f"Propagated supplier to lockfile component: {component.name}")
 
@@ -403,6 +403,15 @@ def _organization(data: dict[str, Any] | None) -> OrganizationalEntity | None:
     return OrganizationalEntity(name=data.get("name"), urls=urls, contacts=contacts)
 
 
+def _for_another_place(organization: OrganizationalEntity) -> OrganizationalEntity:
+    """A copy of *organization* without its bom-refs, because each of those is unique in a document."""
+    organization = copy.deepcopy(organization)
+    for part in (organization, organization.address, *organization.contacts):
+        if part:
+            part.bom_ref.value = None
+    return organization
+
+
 def _is_cdx_version_at_least(spec_version: Optional[str], min_major: int, min_minor: int) -> bool:
     """Check if CycloneDX spec version meets minimum requirement.
 
@@ -673,42 +682,14 @@ def augment_cyclonedx_sbom(
         supplier_name = backend_supplier.name or "Unknown"
 
         # Merge with existing supplier or replace
-        if bom.metadata.supplier and not override_sbom_metadata:
-            # Preserve existing supplier, merge with backend data
-            existing_supplier = bom.metadata.supplier
-
-            # Keep existing name if present, otherwise use backend
-            merged_name = existing_supplier.name if existing_supplier.name else backend_supplier.name
-
-            # Merge URLs
-            merged_urls = set()
-            if existing_supplier.urls:
-                for url in existing_supplier.urls:
-                    merged_urls.add(str(url))
-            if backend_supplier.urls:
-                for url in backend_supplier.urls:
-                    merged_urls.add(str(url))
-
-            # Merge contacts (avoid duplicates by email)
-            merged_contacts = set()
-            existing_emails = set()
-
-            if existing_supplier.contacts:
-                for contact in existing_supplier.contacts:
-                    merged_contacts.add(contact)
-                    if contact.email:
-                        existing_emails.add(contact.email)
-
-            if backend_supplier.contacts:
-                for contact in backend_supplier.contacts:
-                    if not contact.email or contact.email not in existing_emails:
-                        merged_contacts.add(contact)
-
-            # Create merged supplier
-            bom.metadata.supplier = OrganizationalEntity(
-                name=merged_name,
-                urls=_safe_xs_uris(merged_urls),
-                contacts=list(merged_contacts),
+        if (existing_supplier := bom.metadata.supplier) and not override_sbom_metadata:
+            # The one the document names stays, and gets what it does not say itself.
+            # Contacts are the same if they have the same email.
+            existing_supplier.name = existing_supplier.name or backend_supplier.name
+            existing_supplier.urls.update(backend_supplier.urls)
+            existing_emails = {contact.email for contact in existing_supplier.contacts}
+            existing_supplier.contacts.update(
+                [c for c in backend_supplier.contacts if not c.email or c.email not in existing_emails]
             )
         else:
             # Use backend supplier
@@ -720,7 +701,7 @@ def augment_cyclonedx_sbom(
         # Also propagate supplier to the root component (metadata.component) if it exists
         # This is needed for NTIA compliance - the root component needs its own supplier field
         if bom.metadata.component and not bom.metadata.component.supplier:
-            bom.metadata.component.supplier = bom.metadata.supplier
+            bom.metadata.component.supplier = _for_another_place(bom.metadata.supplier)
             logger.debug("Propagated supplier to root component (metadata.component)")
 
         # Propagate supplier to lockfile components that don't have one

@@ -305,6 +305,41 @@ def test_an_edit_leaves_the_rest_alone(version):
     assert result == expected
 
 
+def test_the_supplier_of_the_document_keeps_what_the_configured_one_does_not_have(tmp_path):
+    document = _with_everything("1.6")
+    supplier = {
+        "bom-ref": "acme",
+        "name": "Acme",
+        "address": {"bom-ref": "hq", "country": "DE", "locality": "Berlin"},
+        "url": ["https://acme.test"],
+        "contact": [{"bom-ref": "jo", "name": "Jo", "email": "jo@acme.test"}],
+    }
+    document["metadata"]["supplier"] = supplier
+    document["components"].append({"type": "application", "bom-ref": "lock", "name": "uv.lock"})
+    path = tmp_path / "sbom.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    al = {"name": "Al", "email": "al@acme.test"}
+    configured = {"supplier": {"name": "Other", "url": ["https://b.test"], "contacts": [al, supplier["contact"][0]]}}
+
+    with patch("sbomify_action.augmentation.fetch_augmentation_metadata", return_value=configured):
+        for _ in range(2):
+            augment_sbom_from_file(str(path), str(path))
+
+    result = _read(path)
+    supplier["url"].append("https://b.test")
+    supplier["contact"].append(al)
+    assert result["metadata"]["supplier"] == supplier
+    # Everything that inherits it says the same, without a second bom-ref of that name.
+    copies = [result["metadata"]["component"], next(c for c in result["components"] if c["name"] == "uv.lock")]
+    for component in copies:
+        assert component["supplier"] == {
+            "name": "Acme",
+            "address": {"country": "DE", "locality": "Berlin"},
+            "url": supplier["url"],
+            "contact": [al, {"name": "Jo", "email": "jo@acme.test"}],
+        }
+
+
 # --- SPDX 3 ----------------------------------------------------------------
 
 
