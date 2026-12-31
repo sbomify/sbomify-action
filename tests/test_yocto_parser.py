@@ -9,7 +9,6 @@ import pytest
 from sbomify_action._yocto.models import YoctoPackage
 from sbomify_action._yocto.parser import (
     _categorize_document,
-    _compute_sha256,
     _is_rootfs_manifest,
     _is_spdx_22,
     discover_packages,
@@ -70,15 +69,6 @@ class TestCategorizeDocument:
         assert _categorize_document(Path("busybox.spdx.json"), data) == "package"
 
 
-class TestComputeSha256:
-    def test_deterministic(self):
-        """Same content should produce same hash regardless of key order."""
-        assert _compute_sha256({"b": 2, "a": 1}) == _compute_sha256({"a": 1, "b": 2})
-
-    def test_different_content(self):
-        assert _compute_sha256({"x": 1}) != _compute_sha256({"x": 2})
-
-
 class TestDiscoverPackages:
     def test_discover_from_test_data(self, tmp_path):
         """Test discovery from the test fixture directory."""
@@ -106,8 +96,6 @@ class TestDiscoverPackages:
 
         assert isinstance(busybox, YoctoPackage)
         assert busybox.version == "1.36.1"
-        assert busybox.document_namespace == "http://spdx.org/spdxdocs/busybox-1.36.1-abcd"
-        assert busybox.sha256  # non-empty
         assert busybox.spdx_file.endswith("busybox.spdx.json")
 
     def test_empty_directory(self, tmp_path):

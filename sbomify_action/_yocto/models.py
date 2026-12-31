@@ -11,8 +11,6 @@ class YoctoPackage:
     name: str
     version: str
     spdx_file: str
-    document_namespace: str
-    sha256: str
 
 
 @dataclass
