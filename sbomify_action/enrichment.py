@@ -356,13 +356,42 @@ def _enrich_lockfile_packages(document: Document) -> int:
     return len(lockfile_packages)
 
 
+#: The fields of NormalizedMetadata an added field has its value from: the first one that is set.
+_VALUE_FROM = {
+    "license": ("licenses",),
+    "license_declared": ("licenses",),
+    "publisher": ("maintainer_name",),
+    "manufacturer": ("maintainer_name",),
+    "originator": ("maintainer_name",),
+    "filename": ("distribution_filename",),
+    "bsi": ("distribution_filename",),
+    "hash": ("hashes",),
+    "checksum": ("hashes",),
+    "repository": ("repository_url",),
+    "sourceInfo": ("repository_url",),
+    "distribution": ("registry_url",),
+    "downloadLocation": ("registry_url", "download_url", "repository_url"),
+    "issue-tracker": ("issue_tracker_url",),
+    "externalRef (registry)": ("registry_url",),
+    "externalRef (documentation)": ("documentation_url",),
+    "externalRef (issue-tracker)": ("issue_tracker_url",),
+    "externalRef (vcs)": ("repository_url",),
+    "cdx": ("cle_eos", "cle_eol", "cle_release_date"),
+    "comment": ("cle_eos", "cle_eol", "cle_release_date"),
+}
+
+
+def _source_of(added_field: str, metadata: NormalizedMetadata) -> str:
+    """The source an added field came from, which is not always the first that knew the package."""
+    name = _re.split("[ :]", added_field)[0]
+    fields = _VALUE_FROM.get(added_field) or _VALUE_FROM.get(name, (name,))
+    field_name = next((f for f in fields if getattr(metadata, f)), "")
+    return metadata.field_sources.get(field_name) or metadata.source or "unknown"
+
+
 def _add_enrichment_source_property(component: Component, source: str) -> None:
-    """Add enrichment source property to a CycloneDX component."""
-    property_name = "sbomify:enrichment:source"
-    for prop in component.properties:
-        if prop.name == property_name:
-            return
-    component.properties.add(Property(name=property_name, value=source))
+    """Add enrichment source property to a CycloneDX component, which has one for each source."""
+    component.properties.add(Property(name="sbomify:enrichment:source", value=source))
 
 
 def _add_enrichment_source_comment(package: Package, source: str) -> None:
@@ -789,9 +818,7 @@ def _listed_license(expression: str, refs: LicenseRefs) -> DisjunctiveLicense | 
     return None
 
 
-def _apply_metadata_to_cyclonedx_component(
-    component: Component, metadata: NormalizedMetadata, source: str = "unknown"
-) -> List[str]:
+def _apply_metadata_to_cyclonedx_component(component: Component, metadata: NormalizedMetadata) -> List[str]:
     """
     Apply NormalizedMetadata to a CycloneDX component.
 
@@ -800,7 +827,6 @@ def _apply_metadata_to_cyclonedx_component(
     Args:
         component: Component to enrich
         metadata: Normalized metadata to apply
-        source: Data source name for audit trail
 
     Returns:
         List of added field names for logging
@@ -947,15 +973,15 @@ def _apply_metadata_to_cyclonedx_component(
         if _add_cle_property("cdx:lifecycle:milestone:generalAvailability", metadata.cle_release_date):
             added_fields.append("cdx:lifecycle:milestone:generalAvailability")
 
-    # Record to audit trail if any fields were added
-    if added_fields:
-        audit_trail.record_component_enriched(purl_str, added_fields, source)
+    # Record to audit trail, each field with the source it is from
+    for field_name in added_fields:
+        audit_trail.record_component_enriched(purl_str, [field_name], _source_of(field_name, metadata))
 
     return added_fields
 
 
 def _apply_metadata_to_spdx_package(
-    package: Package, metadata: NormalizedMetadata, source: str = "unknown", defined: LicenseRefs | None = None
+    package: Package, metadata: NormalizedMetadata, defined: LicenseRefs | None = None
 ) -> List[str]:
     """
     Apply NormalizedMetadata to an SPDX package.
@@ -965,7 +991,6 @@ def _apply_metadata_to_spdx_package(
     Args:
         package: Package to enrich
         metadata: Normalized metadata to apply
-        source: Data source name for audit trail
         defined: The LicenseRefs of the document. Gets the ones the package now uses
 
     Returns:
@@ -1095,9 +1120,9 @@ def _apply_metadata_to_spdx_package(
             package.comment = cle_comment
             added_fields.append("comment (CLE)")
 
-    # Record to audit trail if any fields were added
-    if added_fields:
-        audit_trail.record_component_enriched(purl_str, added_fields, source)
+    # Record to audit trail, each field with the source it is from
+    for field_name in added_fields:
+        audit_trail.record_component_enriched(purl_str, [field_name], _source_of(field_name, metadata))
 
     return added_fields
 
@@ -1383,20 +1408,18 @@ def _enrich_cyclonedx_bom_with_plugin_architecture(bom: Bom, enricher: Enricher)
 
     for component in bom.components:
         added_fields: list[str] = []
-        enrichment_source = None
         purl_str = str(component.purl) if component.purl else None
 
         # Handle OS type components
         if component.type.name.lower() == COMPONENT_TYPE_OPERATING_SYSTEM:
             added_fields = _enrich_os_component(component)
             if added_fields:
-                enrichment_source = "purl"
                 stats["os_components_enriched"] += 1
                 stats["components_enriched"] += 1
                 for field_name in added_fields:
                     if "publisher" in field_name:
                         stats["publishers_added"] += 1
-                _add_enrichment_source_property(component, enrichment_source)
+                _add_enrichment_source_property(component, "purl")
             continue
 
         # Use plugin architecture for components with PURLs
@@ -1404,16 +1427,15 @@ def _enrich_cyclonedx_bom_with_plugin_architecture(bom: Bom, enricher: Enricher)
             metadata = found[purl_str]
             if metadata and metadata.has_data():
                 primary_source = metadata.source.split(", ")[0] if metadata.source else "unknown"
-                added_fields = _apply_metadata_to_cyclonedx_component(component, metadata, source=primary_source)
+                added_fields = _apply_metadata_to_cyclonedx_component(component, metadata)
                 if added_fields:
-                    enrichment_source = metadata.source
                     # Track by primary source
                     sources[primary_source] = sources.get(primary_source, 0) + 1
+                for field_name in added_fields:
+                    _add_enrichment_source_property(component, _source_of(field_name, metadata))
 
         if added_fields:
             stats["components_enriched"] += 1
-            if enrichment_source:
-                _add_enrichment_source_property(component, enrichment_source.split(", ")[0])
             for field_name in added_fields:
                 if "description" in field_name:
                     stats["descriptions_added"] += 1
@@ -1470,23 +1492,19 @@ def _enrich_spdx_document_with_plugin_architecture(document: Document, enricher:
 
     for package, purl_str in zip(document.packages, purls):
         added_fields: list[str] = []
-        enrichment_source = None
 
         if purl_str:
             metadata = found[purl_str]
             if metadata and metadata.has_data():
                 primary_source = metadata.source.split(", ")[0] if metadata.source else "unknown"
-                added_fields = _apply_metadata_to_spdx_package(
-                    package, metadata, source=primary_source, defined=defined
-                )
+                added_fields = _apply_metadata_to_spdx_package(package, metadata, defined=defined)
                 if added_fields:
-                    enrichment_source = metadata.source
                     sources[primary_source] = sources.get(primary_source, 0) + 1
+                for field_name in added_fields:
+                    _add_enrichment_source_comment(package, _source_of(field_name, metadata))
 
         if added_fields:
             stats["components_enriched"] += 1
-            if enrichment_source:
-                _add_enrichment_source_comment(package, enrichment_source.split(", ")[0])
             for field_name in added_fields:
                 if "description" in field_name:
                     stats["descriptions_added"] += 1
