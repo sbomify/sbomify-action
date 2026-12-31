@@ -1706,8 +1706,8 @@ def augment_spdx3_sbom(
     root_pkg = get_spdx3_root_package(payload)
     if root_pkg is None:
         logger.warning(
-            "SPDX 3 SBOM names no root package, so supplier, licenses, version, VCS, security contact "
-            "and support period were not added"
+            "SPDX 3 SBOM names no root package, so supplier, manufacturer, licenses, version, VCS, security contact "
+            "and lifecycle dates were not added"
         )
 
     # Add sbomify tool
@@ -1725,18 +1725,20 @@ def augment_spdx3_sbom(
             doc.creation_info.created_using.append(tool_id)
     logger.info("Added sbomify as processing tool")
 
-    # Apply supplier information
-    if "supplier" in augmentation_data and root_pkg:
-        supplier_data = augmentation_data["supplier"]
-        supplier_name = supplier_data.get("name")
-        if supplier_name and (spdx3_is_unset(root_pkg.supplied_by) or override_sbom_metadata):
+    # Apply supplier and manufacturer information
+    for role, attribute in (("supplier", "supplied_by"), ("manufacturer", "originated_by")):
+        organization = augmentation_data.get(role) or {}
+        name = organization.get("name")
+        if root_pkg and name and (spdx3_is_unset(getattr(root_pkg, attribute)) or override_sbom_metadata):
             org_id = make_spdx3_spdx_id()
-            org = Spdx3Org(spdx_id=org_id, name=supplier_name, creation_info=make_spdx3_creation_info())
+            org = Spdx3Org(spdx_id=org_id, name=name, creation_info=make_spdx3_creation_info())
+            if urls := _normalize_urls_to_list(organization.get("url")):
+                org.external_reference = [Spdx3ExtRef(Spdx3ExtRefType.ALT_WEB_PAGE, urls)]
             payload.add_element(org)
-            root_pkg.supplied_by = [org_id]
+            setattr(root_pkg, attribute, [org_id])
             if doc:
                 doc.element.append(org_id)
-            logger.info(f"Set supplier: {supplier_name}")
+            logger.info(f"Set {role}: {name}")
 
     # Apply authors
     if "authors" in augmentation_data and augmentation_data["authors"]:
@@ -1829,18 +1831,26 @@ def augment_spdx3_sbom(
             )
             logger.info(f"Added security contact: {security_contact}")
 
-    # Apply support period end date
-    support_end = augmentation_data.get("support_period_end")
-    if support_end and root_pkg:
-        try:
-            from datetime import datetime
+    # Apply release date and support period end date
+    from datetime import datetime
 
-            valid_until = datetime.fromisoformat(support_end)
-            if not root_pkg.valid_until_time or override_sbom_metadata:
-                root_pkg.valid_until_time = valid_until
-                logger.info(f"Set valid_until_time: {support_end}")
-        except ValueError:
-            logger.warning(f"Could not parse support_period_end date '{support_end}'")
+    for key, attribute in (("release_date", "release_time"), ("support_period_end", "valid_until_time")):
+        date = augmentation_data.get(key)
+        if date and root_pkg:
+            try:
+                parsed = datetime.fromisoformat(date)
+                if not getattr(root_pkg, attribute) or override_sbom_metadata:
+                    setattr(root_pkg, attribute, parsed)
+                    logger.info(f"Set {attribute}: {date}")
+            except ValueError:
+                logger.warning(f"Could not parse {key} date '{date}'")
+
+    # Apply end of life date, which SPDX 3 has no field for
+    if root_pkg and (end_of_life := augmentation_data.get("end_of_life")):
+        comment = f"End of life: {end_of_life}"
+        if comment not in (root_pkg.comment or ""):
+            root_pkg.comment = f"{root_pkg.comment} | {comment}" if root_pkg.comment else comment
+            logger.info(f"Added end of life: {end_of_life}")
 
     # Apply lifecycle phase
     lifecycle_phase = augmentation_data.get("lifecycle_phase")

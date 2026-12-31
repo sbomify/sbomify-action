@@ -677,6 +677,42 @@ class TestEnrichAndAugmentProduceValidDocuments:
 
         assert self._declared(enriched) == ["MIT"]
 
+    @pytest.mark.parametrize("originator, override", [(False, False), (True, True), (True, False)])
+    def test_augment_writes_every_field_it_is_given(self, originator, override, tmp_path, validator):
+        from sbomify_action.augmentation import augment_spdx3_sbom
+
+        source = self._undeclared()
+        package = _elements(source, "software_Package")[0]
+        stated = package["originatedBy"]
+        for name in ("releaseTime", "validUntilTime", *([] if originator else ["originatedBy"])):
+            package.pop(name, None)
+        data = {
+            "supplier": {"name": "Acme Corp", "url": ["https://acme.example"]},
+            "manufacturer": {"name": "Acme Works", "url": "https://works.example"},
+            "release_date": "2026-01-31",
+            "support_period_end": "2028-01-31",
+            "end_of_life": "2030-01-31",
+        }
+        path = tmp_path / "sbom.json"
+        path.write_text(json.dumps(source))
+        for _ in range(2):
+            augment_spdx3_sbom(str(path), str(path), data, override_sbom_metadata=override)
+
+        document = json.loads(path.read_text())
+        assert _errors(validator, document) == []
+        by_id = {element.get("spdxId"): element for element in document["@graph"]}
+        package = _elements(document, "software_Package")[0]
+        assert by_id[package["suppliedBy"]]["name"] == "Acme Corp"
+        assert by_id[package["suppliedBy"]]["externalRef"][0]["locator"] == ["https://acme.example"]
+        if originator and not override:
+            assert package["originatedBy"] == stated
+        else:
+            assert by_id[package["originatedBy"][0]]["name"] == "Acme Works"
+            assert by_id[package["originatedBy"][0]]["externalRef"][0]["locator"] == ["https://works.example"]
+        assert package["releaseTime"] == "2026-01-31T00:00:00Z"
+        assert package["validUntilTime"] == "2028-01-31T00:00:00Z"
+        assert package["comment"] == "End of life: 2030-01-31"
+
     def test_augment_does_not_second_guess_either(self, tmp_path):
         assert self._declared(self._augmented(json.loads(FIXTURE.read_text()), tmp_path)) == ["MIT"]
 
