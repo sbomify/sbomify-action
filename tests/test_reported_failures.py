@@ -9,6 +9,9 @@ from __future__ import annotations
 
 import importlib
 import logging
+import os
+import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
 
@@ -391,6 +394,22 @@ class TestMissingInputPathClassification:
     def test_a_pipeline_bug_is_still_reported(self) -> None:
         """ "No SBOM file found from previous step" is a defect, not user input."""
         assert not isinstance(FileProcessingError("No SBOM file found from previous step"), InputPathNotFoundError)
+
+    @pytest.mark.parametrize(
+        ("name", "value"), [("LOCK_FILE", "nope/uv.lock"), ("SBOM_FILE", "nope.json"), ("SOURCE_DIR", "nope")]
+    )
+    def test_the_run_ends_with_one_line_and_no_traceback(self, name, value, tmp_path) -> None:
+        result = subprocess.run(
+            [sys.executable, "-m", "sbomify_action.cli.main", "--no-upload"],
+            cwd=tmp_path,
+            env={"PATH": os.environ["PATH"], "HOME": str(tmp_path), "TELEMETRY": "false", name: value},
+            capture_output=True,
+            text=True,
+        )
+        shown = result.stdout + result.stderr
+        assert result.returncode == 1
+        assert "Traceback" not in shown
+        assert shown.count("Configuration error:") == 1
 
     def test_is_filtered_by_before_send(self, monkeypatch: pytest.MonkeyPatch) -> None:
         before_send = _capture_before_send(monkeypatch)

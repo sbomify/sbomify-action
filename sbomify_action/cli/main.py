@@ -4778,7 +4778,12 @@ def main() -> None:
     """
     guard_output()
     close_own_environment()
-    cli(standalone_mode=True)
+    try:
+        cli(standalone_mode=True)
+    except (ConfigurationError, InputPathNotFoundError) as e:
+        # The user's to fix, so the message says it all. before_send knows the prefix.
+        logger.error(f"Configuration error: {e}")
+        sys.exit(1)
 
 
 if __name__ == "__main__":
