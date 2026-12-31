@@ -9,7 +9,7 @@ from sbomify_action.logging_config import logger
 
 from ..license_utils import normalize_license_list
 from ..metadata import NormalizedMetadata
-from ..utils import get_json
+from ..utils import get_json, path_segment
 
 REPOLOGY_API_BASE = "https://repology.org/api/v1"
 DEFAULT_TIMEOUT = 10  # seconds
@@ -130,7 +130,7 @@ class RepologySource:
             return _cache[cache_key]
 
         # Repology project endpoint
-        url = f"{REPOLOGY_API_BASE}/project/{purl.name}"
+        url = f"{REPOLOGY_API_BASE}/project/{path_segment(purl.name)}"
         logger.debug(f"Fetching Repology metadata for: {purl.name}")
         data = get_json(session, url, self.name, timeout=DEFAULT_TIMEOUT)
 

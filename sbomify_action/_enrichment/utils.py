@@ -1,7 +1,7 @@
 """Shared utilities for enrichment sources."""
 
 from typing import Any, Optional, Tuple
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 import requests
 from packageurl import PackageURL
@@ -42,6 +42,19 @@ def get_json(session: requests.Session, url: str, source: str, **kwargs: Any) ->
     if not isinstance(data, (dict, list)):
         raise TransientSourceError(f"Unreadable answer from {source}")
     return data
+
+
+def path_segment(value: str, safe: str = "!$&'()*+,;=:@") -> str:
+    """The name or version of a package as one segment of a URL path.
+
+    A PURL can hold any text there. An ordinary name or version stays as it is.
+
+    Raises:
+        requests.exceptions.InvalidURL: If it is a step in the path, which quoting does not change
+    """
+    if value in (".", ".."):
+        raise requests.exceptions.InvalidURL(f"{value!r} is no name or version of a package")
+    return quote(value, safe=safe)
 
 
 def purl_to_string(purl: PackageURL) -> str:

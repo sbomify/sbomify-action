@@ -12,7 +12,7 @@ container) to use your own.
 import os
 from pathlib import PurePosixPath
 from typing import Any, Dict, List, Optional
-from urllib.parse import quote, urlparse
+from urllib.parse import urlparse
 
 import requests
 from packageurl import PackageURL
@@ -24,7 +24,7 @@ from ..exceptions import TransientSourceError, UnansweredError
 from ..license_utils import normalize_license_list
 from ..metadata import NormalizedMetadata
 from ..session import PARALLEL_REQUESTS
-from ..utils import get_json
+from ..utils import get_json, path_segment
 
 DEFAULT_API_BASE = "https://clearly-cached.sbomify.com"
 API_BASE_ENV_VAR = "SBOMIFY_CLEARLY_CACHED_URL"
@@ -236,7 +236,7 @@ class ClearlyDefinedSource:
         # inside them must be escaped - a Go namespace like
         # "github.com/gorilla" would otherwise split into two segments and
         # miss the coordinate entirely.
-        coordinate = "/".join(quote(part, safe="") for part in (namespace, purl.name, version))
+        coordinate = "/".join(path_segment(part, safe="") for part in (namespace, purl.name, version))
         url = f"{get_api_base()}/v1/definitions/{cd_type}/{coordinate}"
 
         logger.debug(f"Fetching ClearlyDefined metadata for: {purl}")

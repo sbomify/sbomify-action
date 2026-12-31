@@ -1,7 +1,6 @@
 """deps.dev data source for package metadata (Google Open Source Insights)."""
 
 from typing import Any, Dict, List, Optional
-from urllib.parse import quote
 
 import requests
 from packageurl import PackageURL
@@ -11,7 +10,7 @@ from sbomify_action.logging_config import logger
 from ..license_utils import normalize_license_list
 from ..metadata import NormalizedMetadata
 from ..session import PARALLEL_REQUESTS
-from ..utils import get_json, get_qualified_name
+from ..utils import get_json, get_qualified_name, path_segment
 from .purl import PURL_TYPE_TO_SUPPLIER
 
 DEPSDEV_API_BASE = "https://api.deps.dev/v3"
@@ -94,11 +93,11 @@ class DepsDevSource:
             return _cache[cache_key]
 
         # URL encode the package name
-        encoded_name = quote(package_name, safe="")
+        encoded_name = path_segment(package_name, safe="")
 
         if version:
             # Get specific version info
-            encoded_version = quote(version, safe="")
+            encoded_version = path_segment(version, safe="")
             url = f"{DEPSDEV_API_BASE}/systems/{system}/packages/{encoded_name}/versions/{encoded_version}"
         else:
             # Get package info (default version)

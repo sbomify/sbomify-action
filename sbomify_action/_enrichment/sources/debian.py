@@ -10,7 +10,7 @@ from sbomify_action.logging_config import logger
 from ..exceptions import TransientSourceError
 from ..metadata import NormalizedMetadata
 from ..session import PARALLEL_REQUESTS
-from ..utils import get_json
+from ..utils import get_json, path_segment
 
 DEBIAN_SOURCES_BASE = "https://sources.debian.org"
 DEFAULT_TIMEOUT = 10  # seconds
@@ -129,7 +129,7 @@ class DebianSource:
         Returns:
             Tuple of (api_data, actual_version) if found, (None, version) if not found
         """
-        api_url = f"{DEBIAN_SOURCES_BASE}/api/info/package/{package_name}/{version}/"
+        api_url = f"{DEBIAN_SOURCES_BASE}/api/info/package/{path_segment(package_name)}/{path_segment(version)}/"
         logger.debug(f"Fetching Debian package info: {package_name}@{version}")
 
         api_data = get_json(session, api_url, self.name, timeout=DEFAULT_TIMEOUT)

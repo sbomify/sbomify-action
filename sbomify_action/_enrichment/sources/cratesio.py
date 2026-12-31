@@ -9,7 +9,7 @@ from sbomify_action.logging_config import logger
 
 from ..license_utils import normalize_license_list
 from ..metadata import NormalizedMetadata
-from ..utils import get_json
+from ..utils import get_json, path_segment
 from .purl import PURL_TYPE_TO_SUPPLIER
 
 CRATESIO_API_BASE = "https://crates.io/api/v1/crates"
@@ -73,10 +73,10 @@ class CratesIOSource:
 
         # Use version-specific endpoint if version is available (has license info)
         if purl.version:
-            url = f"{CRATESIO_API_BASE}/{purl.name}/{purl.version}"
+            url = f"{CRATESIO_API_BASE}/{path_segment(purl.name)}/{path_segment(purl.version)}"
             logger.debug(f"Fetching crates.io metadata for: {purl.name}@{purl.version}")
         else:
-            url = f"{CRATESIO_API_BASE}/{purl.name}"
+            url = f"{CRATESIO_API_BASE}/{path_segment(purl.name)}"
             logger.debug(f"Fetching crates.io metadata for: {purl.name}")
 
         data = get_json(session, url, self.name, timeout=DEFAULT_TIMEOUT)
