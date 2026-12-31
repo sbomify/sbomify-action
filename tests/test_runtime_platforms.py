@@ -378,6 +378,20 @@ class TestLocalVcsIsOptIn(unittest.TestCase):
         self.assertIsNone(LocalPlatform().vcs())
         mock_detect.assert_not_called()
 
+    @patch.dict(os.environ, {}, clear=True)
+    def test_a_checkout_that_is_left_out_is_mentioned(self):
+        """The log names the setting that brings it back, and only when there is a checkout."""
+        with tempfile.TemporaryDirectory() as tmp:
+            package = Path(tmp) / "packages" / "app"
+            package.mkdir(parents=True)
+            with patch.object(Path, "cwd", return_value=package):
+                with self.assertNoLogs("sbomify_action", level="INFO"):
+                    self.assertIsNone(LocalPlatform().vcs())
+                (Path(tmp) / ".git").mkdir()
+                with self.assertLogs("sbomify_action", level="INFO") as captured:
+                    self.assertIsNone(LocalPlatform().vcs())
+        self.assertIn("SBOMIFY_LOCAL_VCS=true", captured.output[0])
+
     @patch.dict(os.environ, {"SBOMIFY_LOCAL_VCS": "true"}, clear=True)
     @patch("sbomify_action._runtime.platforms.base.detect_vcs")
     def test_local_reads_the_checkout_when_asked(self, mock_detect):

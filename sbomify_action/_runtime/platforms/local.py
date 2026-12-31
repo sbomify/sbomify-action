@@ -4,10 +4,14 @@ This is the last resort in the registry: it always detects, so there is always
 an active platform and no caller has to handle "no platform".
 """
 
+import logging
 import os
+from pathlib import Path
 
 from ..protocol import VcsInfo
 from .base import TRUTHY, GitCheckoutPlatform
+
+logger = logging.getLogger("sbomify_action")
 
 #: Opt in to reading VCS metadata from the checkout on a non-CI run.
 VCS_OPT_IN_VAR = "SBOMIFY_LOCAL_VCS"
@@ -39,5 +43,11 @@ class LocalPlatform(GitCheckoutPlatform):
         way to state VCS fields for a local run, exactly as before.
         """
         if os.environ.get(VCS_OPT_IN_VAR, "").strip().lower() not in TRUTHY:
+            here = Path.cwd()
+            if any((directory / ".git").exists() for directory in (here, *here.parents)):
+                logger.info(
+                    "This does not look like a CI run, so the repository and commit of the git checkout are not "
+                    f"added to the SBOM. Set {VCS_OPT_IN_VAR}=true to add them."
+                )
             return None
         return super().vcs()
