@@ -1354,6 +1354,39 @@ class TestTeamCityReviewRegressions(unittest.TestCase):
         self.assertEqual(result.vcs_url, "https://git.example.com/team/app")
         self.assertEqual(result.vcs_commit_sha, _TC_SHA)
 
+    def test_operator_url_chooses_among_several_roots(self):
+        """The multi-root warning tells the user to set it."""
+        alpha, beta = "a" * 40, "b" * 40
+        for host in ("github.com", "git.example.com"):  # recognised as Git, and not
+            env = {
+                "TEAMCITY_VERSION": "2024.12",
+                "BUILD_VCS_NUMBER_Alpha": alpha,
+                "BUILD_VCS_NUMBER_Beta": beta,
+                "SBOMIFY_VCS_URL": f"git@{host}:acme/beta.git",
+            }
+            roots = [f"vcsroot.Alpha.url=https://{host}/acme/alpha", f"vcsroot.Beta.url=https://{host}/acme/beta"]
+            with self.subTest(host=host):
+                result = self._fetch(env, roots)
+                self.assertEqual(result.vcs_url, f"https://{host}/acme/beta")
+                self.assertEqual(result.vcs_commit_sha, beta)
+            with self.subTest(host=host, matches="no root"):
+                result = self._fetch({**env, "SBOMIFY_VCS_URL": f"https://{host}/acme/gamma"}, roots)
+                self.assertEqual(result.vcs_url, f"https://{host}/acme/gamma")
+                self.assertIsNone(result.vcs_commit_sha)
+
+    def test_operator_url_beats_the_only_root(self):
+        """A mirror, for example: the same commits under the address people can open."""
+        result = self._fetch(
+            {
+                "TEAMCITY_VERSION": "2024.12",
+                "BUILD_VCS_NUMBER": _TC_SHA,
+                "SBOMIFY_VCS_URL": "https://github.com/acme/app",
+            },
+            ["vcsroot.url=https://git.internal.example.com/acme/app.git"],
+        )
+        self.assertEqual(result.vcs_url, "https://github.com/acme/app")
+        self.assertEqual(result.vcs_commit_sha, _TC_SHA)
+
     def test_multi_root_ignores_bare_revision(self):
         """The bare BUILD_VCS_NUMBER belongs to the *primary* root.
 
