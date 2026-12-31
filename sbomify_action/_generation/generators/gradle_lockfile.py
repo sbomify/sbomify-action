@@ -25,6 +25,7 @@ sits at native priority rather than being a fallback.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 from sbomify_action.logging_config import logger
@@ -109,7 +110,11 @@ class GradleLockfileGenerator:
         assert input.lock_file is not None  # guaranteed by supports()
         source = Path(input.lock_file)
         dependencies = parse_lockfile(source)
-        if not dependencies:
+        # The root of a multi-project build often locks nothing, and Gradle then
+        # writes only "empty=". That is a project without dependencies, and the
+        # registry decides what to do with one. A file that does not say so was
+        # not understood.
+        if not dependencies and not re.search(r"^empty=", source.read_text(encoding="utf-8"), re.MULTILINE):
             return GenerationResult.failure_result(
                 error_message=f"{source.name} pins no dependencies",
                 sbom_format=input.output_format,
