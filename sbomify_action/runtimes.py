@@ -40,6 +40,7 @@ import hashlib
 import os
 import platform
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -285,7 +286,6 @@ def cache_root() -> Path:
         candidates.append(Path(xdg) / "sbomify" / "runtimes")
     if home := os.environ.get("HOME"):
         candidates.append(Path(home) / ".cache" / "sbomify" / "runtimes")
-    candidates.append(Path(tempfile.gettempdir()) / "sbomify-runtimes")
 
     for candidate in candidates:
         try:
@@ -297,7 +297,21 @@ def cache_root() -> Path:
         except OSError:
             continue
 
-    raise SBOMGenerationError("No writable directory for tool runtimes. Set SBOMIFY_TOOL_CACHE to a writable path.")
+    # Anybody on the host could have made this one, and we run what is in it.
+    own = Path(tempfile.gettempdir()) / f"sbomify-runtimes-{os.getuid()}"
+    try:
+        own.mkdir(mode=0o700, exist_ok=True)
+        found = own.lstat()
+    except OSError as exc:
+        raise SBOMGenerationError(
+            "No writable directory for tool runtimes. Set SBOMIFY_TOOL_CACHE to a writable path."
+        ) from exc
+    if not stat.S_ISDIR(found.st_mode) or found.st_uid != os.getuid() or found.st_mode & 0o022:
+        raise SBOMGenerationError(
+            f"Not using {own} for tool runtimes, because other users can change what is in it. "
+            "Delete it, or set SBOMIFY_TOOL_CACHE to a directory of your own."
+        )
+    return own
 
 
 def _human(size: float) -> str:
@@ -764,13 +778,11 @@ def _bundle_file_lock(name: str) -> Iterator[None]:
     try:
         root.mkdir(parents=True, exist_ok=True)
         # O_NOFOLLOW and no truncation, because the cache is not always a
-        # directory we own: cache_root() falls back to a world-writable
-        # tempdir when there is no HOME to write to, which is the normal case
-        # for a container running as an unprivileged uid. Opening with "w"
-        # there would let anyone who can create .bundle-<name>.lock as a
-        # symlink have us truncate whatever it points at. The file's contents
-        # are never read -- flock only needs a descriptor -- so there is
-        # nothing to gain from truncating it either.
+        # directory we own: SBOMIFY_TOOL_CACHE can name one that is shared.
+        # Opening with "w" there would let anyone who can create
+        # .bundle-<name>.lock as a symlink have us truncate whatever it points
+        # at. The file's contents are never read -- flock only needs a
+        # descriptor -- so there is nothing to gain from truncating it either.
         fd = os.open(root / f".bundle-{name}.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o644)
     except OSError:
         yield

@@ -3,6 +3,7 @@
 import hashlib
 import io
 import os
+import stat
 import tarfile
 from pathlib import Path
 
@@ -224,8 +225,31 @@ def test_cache_falls_back_when_home_is_unwritable(monkeypatch, tmp_path):
 
     root = cache_root()
 
-    assert root == tmp_path / "sbomify-runtimes"
-    assert root.is_dir()
+    assert root == tmp_path / f"sbomify-runtimes-{os.getuid()}"
+    assert stat.S_IMODE(root.stat().st_mode) == 0o700
+    assert cache_root() == root
+
+
+@pytest.mark.parametrize("planted", ["open to others", "of another user", "link", "file"])
+def test_the_temp_cache_has_to_be_ours_alone(monkeypatch, tmp_path, planted):
+    """Anybody may create it first, and a tool in the cache is run without another check."""
+    monkeypatch.delenv("SBOMIFY_TOOL_CACHE", raising=False)
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+    monkeypatch.delenv("HOME", raising=False)
+    monkeypatch.setattr(runtimes.tempfile, "gettempdir", lambda: str(tmp_path))
+    if planted == "of another user":
+        monkeypatch.setattr(runtimes.os, "getuid", lambda uid=os.getuid() + 1: uid)
+    cache = tmp_path / f"sbomify-runtimes-{os.getuid()}"
+    if planted == "link":
+        cache.symlink_to(tmp_path)
+    elif planted == "file":
+        cache.touch()
+    else:
+        cache.mkdir()
+        cache.chmod(0o777 if planted == "open to others" else 0o755)
+
+    with pytest.raises(SBOMGenerationError, match="SBOMIFY_TOOL_CACHE"):
+        cache_root()
 
 
 def test_cache_honours_explicit_override(monkeypatch, tmp_path):
@@ -630,12 +654,10 @@ class TestBundleFileLock:
             pass
 
     def test_a_symlinked_lock_file_is_refused_not_followed(self, tmp_path, monkeypatch):
-        """cache_root() can be a world-writable tempdir.
+        """SBOMIFY_TOOL_CACHE can name a directory that others write to as well.
 
-        A container with no writable HOME falls back to one, so the lock file
-        is not always somewhere only we can create things. Following a symlink
-        there -- or opening it with "w" -- would let anyone who can plant
-        .bundle-jvm.lock have us truncate whatever it points at.
+        Following a symlink there -- or opening it with "w" -- would let anyone
+        who can plant .bundle-jvm.lock have us truncate whatever it points at.
         """
         pytest.importorskip("fcntl", reason="POSIX only")
         cache = tmp_path / "cache"
