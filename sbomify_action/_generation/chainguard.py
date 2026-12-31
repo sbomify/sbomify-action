@@ -22,10 +22,18 @@ from cyclonedx.model.contact import OrganizationalEntity
 from cyclonedx.model.tool import Tool
 from packageurl import PackageURL
 
+from sbomify_action._runtime.child_env import child_environment
 from sbomify_action.exceptions import SBOMGenerationError
 from sbomify_action.logging_config import logger
 from sbomify_action.runtimes import ensure_runtime
 from sbomify_action.serialization import serialize_cyclonedx_bom
+
+_SPDX_PREDICATE_TYPE = "https://spdx.dev/Document"
+
+# Who signs the images in cgr.dev/chainguard: the release workflow of Chainguard's
+# public image repository. An image signed by another workflow is scanned instead.
+_CHAINGUARD_OIDC_ISSUER = "https://token.actions.githubusercontent.com"
+_CHAINGUARD_IDENTITY = "https://github.com/chainguard-images/images/.github/workflows/release.yaml@refs/heads/main"
 
 
 @dataclass
@@ -80,7 +88,9 @@ def _run_crane(args: list[str]) -> str:
     cmd = ["crane"] + args
     logger.debug(f"Running: {' '.join(cmd)}")
     # nosemgrep: dangerous-subprocess-use-audit  # list-form, shell=False, fixed executable
-    result = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=60)
+    result = subprocess.run(
+        cmd, capture_output=True, text=True, check=True, timeout=60, env=child_environment(for_image=True)
+    )
     return result.stdout
 
 
@@ -90,7 +100,9 @@ def _run_cosign(args: list[str]) -> str:
     cmd = ["cosign"] + args
     logger.debug(f"Running: {' '.join(cmd)}")
     # nosemgrep: dangerous-subprocess-use-audit  # list-form, shell=False, fixed executable
-    result = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=120)
+    result = subprocess.run(
+        cmd, capture_output=True, text=True, check=True, timeout=120, env=child_environment(for_image=True)
+    )
     return result.stdout
 
 
@@ -209,8 +221,25 @@ def _parse_purl_docker_uri(uri: str) -> tuple[str, str] | None:
     return image_ref, digest
 
 
+def _image_layers(image_ref: str) -> list[str]:
+    """The layers of a single-platform image, base first, or [] if they cannot be read."""
+    try:
+        config = json.loads(_run_crane(["config", image_ref]))
+        return [str(layer) for layer in config["rootfs"]["diff_ids"]]
+    except (subprocess.SubprocessError, json.JSONDecodeError, KeyError, TypeError) as e:
+        logger.debug(f"Failed to read the layers of {image_ref}: {e}")
+        return []
+
+
 def _detect_chainguard_from_provenance(docker_image: str) -> ChainguardBaseImage | None:
-    """Detect Chainguard base image by parsing BuildKit provenance attestation."""
+    """Detect the Chainguard image that ``docker_image`` was built on.
+
+    BuildKit's provenance names every image the build pulled: the base of each
+    stage, and each ``COPY --from``. It does not say which of them the result
+    stands on, and anyone who can push an image can write its provenance. So it
+    only supplies candidates. The base is the one whose layers the image
+    starts with.
+    """
     try:
         index_json = _run_crane(["manifest", docker_image])
         index = json.loads(index_json)
@@ -269,27 +298,32 @@ def _detect_chainguard_from_provenance(docker_image: str) -> ChainguardBaseImage
     # Search resolvedDependencies for Chainguard images
     resolved_deps = provenance.get("predicate", {}).get("buildDefinition", {}).get("resolvedDependencies", [])
 
-    for dep in resolved_deps:
-        uri = dep.get("uri", "")
-        if "cgr.dev/chainguard/" not in uri:
-            continue
+    parsed_deps = (_parse_purl_docker_uri(dep.get("uri", "")) for dep in resolved_deps)
+    candidates = [parsed for parsed in parsed_deps if parsed and parsed[0].startswith("cgr.dev/chainguard/")]
+    if not candidates:
+        logger.debug(f"No Chainguard base image found in provenance for {docker_image}")
+        return None
 
-        parsed = _parse_purl_docker_uri(uri)
-        if not parsed:
-            continue
-
-        image_ref, digest = parsed
-        logger.info(f"Found Chainguard base image in provenance: {image_ref}@{digest}")
-
+    image_digest = _resolve_platform_digest(docker_image)
+    image_layers = _image_layers(f"{registry_repo}@{image_digest}") if image_digest else []
+    base: ChainguardBaseImage | None = None
+    base_depth = 0
+    for image_ref, digest in candidates:
         # Resolve to per-architecture digest if this is an index digest
         platform_digest = _resolve_platform_digest(f"{image_ref}@{digest}")
         if not platform_digest:
             platform_digest = digest
 
-        return ChainguardBaseImage(image_ref=image_ref, digest=platform_digest)
+        layers = _image_layers(f"{image_ref}@{platform_digest}")
+        # The deepest match, should one Chainguard image extend another.
+        if len(layers) > base_depth and image_layers[: len(layers)] == layers:
+            base, base_depth = ChainguardBaseImage(image_ref=image_ref, digest=platform_digest), len(layers)
 
-    logger.debug(f"No Chainguard base image found in provenance for {docker_image}")
-    return None
+    if base:
+        logger.info(f"Found Chainguard base image in provenance: {base.image_ref}@{base.digest}")
+    else:
+        logger.info("The build used a Chainguard image, but not as the base of the final image; scanning the image")
+    return base
 
 
 def detect_chainguard_image(docker_image: str) -> ChainguardBaseImage | None:
@@ -321,7 +355,11 @@ def detect_chainguard_image(docker_image: str) -> ChainguardBaseImage | None:
 
 
 def fetch_chainguard_sbom(info: ChainguardBaseImage) -> dict[str, Any]:
-    """Download the SPDX SBOM from a Chainguard image's cosign attestation.
+    """Get the SPDX SBOM that Chainguard signed for one of its images.
+
+    An attestation is stored beside the image and is only as good as its
+    signature, so cosign checks that Chainguard's release workflow signed it
+    for this digest. An SBOM that does not pass is never returned.
 
     Args:
         info: Detected Chainguard image info with per-architecture digest
@@ -330,7 +368,7 @@ def fetch_chainguard_sbom(info: ChainguardBaseImage) -> dict[str, Any]:
         SPDX document as a dict
 
     Raises:
-        RuntimeError: If SBOM cannot be fetched or parsed
+        RuntimeError: If SBOM cannot be fetched, verified or parsed
     """
     # cosign is fetched on demand rather than baked into the image: it is
     # 141MB and only this Chainguard path uses it.
@@ -343,9 +381,22 @@ def fetch_chainguard_sbom(info: ChainguardBaseImage) -> dict[str, Any]:
     logger.info(f"Fetching Chainguard SBOM for {image_with_digest}")
 
     try:
-        output = _run_cosign(["download", "attestation", image_with_digest])
+        output = _run_cosign(
+            [
+                "verify-attestation",
+                "--type",
+                _SPDX_PREDICATE_TYPE,
+                "--certificate-oidc-issuer",
+                _CHAINGUARD_OIDC_ISSUER,
+                "--certificate-identity",
+                _CHAINGUARD_IDENTITY,
+                image_with_digest,
+            ]
+        )
     except subprocess.CalledProcessError as e:
-        raise RuntimeError(f"Failed to download attestation for {image_with_digest}: {e.stderr or e}") from e
+        raise RuntimeError(f"No SBOM signed by Chainguard for {image_with_digest}: {e.stderr or e}") from e
+    except subprocess.TimeoutExpired as e:
+        raise RuntimeError(f"Verifying the SBOM of {image_with_digest} timed out") from e
 
     # Parse each line as a JSON attestation envelope
     for line in output.strip().split("\n"):
@@ -367,7 +418,7 @@ def fetch_chainguard_sbom(info: ChainguardBaseImage) -> dict[str, Any]:
         except (json.JSONDecodeError, ValueError, UnicodeDecodeError, binascii.Error):
             continue
 
-        if payload.get("predicateType") == "https://spdx.dev/Document":
+        if payload.get("predicateType") == _SPDX_PREDICATE_TYPE:
             predicate = payload.get("predicate", {})
             if predicate.get("spdxVersion"):
                 pkg_count = len(predicate.get("packages", []))

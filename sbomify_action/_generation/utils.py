@@ -1,5 +1,6 @@
 """Shared utilities for SBOM generation."""
 
+import hashlib
 import os
 import re
 import shutil
@@ -9,6 +10,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Optional
 
+from sbomify_action._runtime.child_env import child_environment
 from sbomify_action._runtime.git import git_safe_directory_env
 from sbomify_action.exceptions import DockerImageNotFoundError, ProjectResolutionError, SBOMGenerationError
 from sbomify_action.logging_config import ESCAPE_RE as _ANSI_RE
@@ -325,7 +327,10 @@ def _log_error_grouped(command_name: str, output: str, message: str) -> None:
         import sentry_sdk
 
         with sentry_sdk.new_scope() as scope:
-            scope.fingerprint = ["tool-error", command_name, error_signature(output)]
+            # Sentry receives the fingerprint, and the signature is a line of the
+            # tool's output. A hash of it groups just as well.
+            signature = hashlib.sha256(error_signature(output).encode()).hexdigest()[:16]
+            scope.fingerprint = ["tool-error", command_name, signature]
             logger.error(message)
             logged = True
     except Exception:  # noqa: BLE001 - deliberately broad; see above
@@ -545,7 +550,8 @@ def run_command(
             in the chain fails.
         env: Extra environment variables for the child, layered over the
             current environment rather than replacing it — the generators need
-            PATH, HOME and the proxy settings they were started with. Every
+            PATH, HOME and the proxy settings they were started with, but not
+            our own credentials (see ``child_environment``). Every
             child also gets ``safe.directory`` via git's environment
             configuration (see ``git_safe_directory_env``), since generators
             routinely shell out to tools that ask git about the workspace.
@@ -602,7 +608,11 @@ def run_command(
             cwd=cwd,
             # The caller's own overrides win over the safe.directory default,
             # so a generator that deliberately configures git keeps control.
-            env={**os.environ, **git_safe_directory_env(), **(env or {})},
+            env={
+                **child_environment(for_image=docker_image is not None),
+                **git_safe_directory_env(),
+                **(env or {}),
+            },
         )
         return result
     except subprocess.CalledProcessError as e:
@@ -890,6 +900,7 @@ def resolve_npm_lockfile(directory: Path) -> Path | None:
             text=True,
             timeout=300,
             check=True,
+            env=child_environment(),
         )
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as e:
         # Offline, private registry, or a manifest bun will not resolve. The

@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from ._runtime.child_env import child_environment
 from .logging_config import logger
 
 # Local git plumbing (ls-tree, rev-parse, config) is fast; ls-remote
@@ -78,6 +79,7 @@ def _run_git(args: list[str], *, cwd: Path, timeout: int = _LOCAL_TIMEOUT) -> st
             text=True,
             timeout=timeout,
             check=False,
+            env=child_environment(),
         )
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
         return None

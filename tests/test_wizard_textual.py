@@ -187,6 +187,46 @@ async def test_escape_from_authenticate_returns_to_discover(tmp_path: Path, monk
         assert isinstance(app.screen, DiscoverScreen)
 
 
+@pytest.mark.parametrize(
+    ("token", "crash", "message"),
+    [
+        ("canary secret", None, "The API token contains a space"),
+        ("canary-secret", RuntimeError("boom"), "Unexpected error: boom"),
+    ],
+)
+async def test_a_failed_login_stays_on_the_screen_and_never_shows_the_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, token: str, crash: Exception | None, message: str
+) -> None:
+    """A crashed worker ends the app with a traceback that prints every local."""
+    from textual.widgets import Input, Static
+
+    from sbomify_action.cli.wizard.screens.authenticate import AuthenticateScreen
+
+    _stub_discovery(monkeypatch, [])
+    if crash:
+        _stub_client(monkeypatch).whoami.side_effect = crash
+    opts = WizardOptions(
+        token=None,
+        api_base_url="https://app.sbomify.test",
+        repo_root=tmp_path,
+        output_dir=tmp_path / ".github" / "workflows",
+        dry_run=True,
+    )
+    app = WizardApp(opts)
+    async with app.run_test() as pilot:
+        app.push_screen(AuthenticateScreen())
+        await pilot.pause()
+        app.screen.query_one("#token", Input).value = token
+        await pilot.press("enter")
+        for _ in range(100):
+            await pilot.pause(0.02)
+            if status := str(app.screen.query_one("#auth-status", Static).render()):
+                break
+        assert message in status
+        assert "canary" not in status
+        assert not app.screen.query_one("#token", Input).disabled
+
+
 async def test_welcome_to_discover_navigates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     lockfiles = [
         DiscoveredLockfile(

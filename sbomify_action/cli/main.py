@@ -18,11 +18,17 @@ if TYPE_CHECKING:
 
 import click
 import sentry_sdk
+from sentry_sdk.integrations.atexit import AtexitIntegration
+from sentry_sdk.integrations.dedupe import DedupeIntegration
+from sentry_sdk.integrations.excepthook import ExcepthookIntegration
 from sentry_sdk.integrations.logging import LoggingIntegration
+from sentry_sdk.integrations.threading import ThreadingIntegration
 
 # Add cyclonedx imports for proper SBOM handling
 from .. import format_display_name
 from .._runtime import CIPlatform, get_platform, legacy_workspaces, workspace_candidates
+from .._runtime.child_env import close_own_environment
+from .._runtime.output_guard import guard_output
 from .._upload import VALID_BOM_TYPES, VALID_DESTINATIONS
 from ..additional_packages import inject_additional_packages
 from ..augmentation import augment_sbom_from_file
@@ -63,6 +69,7 @@ from ..generation import (
     generate_sbom,
     process_lock_file,
 )
+from ..http_client import clean_credential
 from ..logging_config import logger
 from ..release_version import (
     names_another_package,
@@ -398,6 +405,8 @@ class Config:
         # - Managing releases (uses sbomify API)
         # Augmentation is opportunistic — handled separately at runtime.
         if self.requires_sbomify_api:
+            # Now rather than after the SBOM is built, which can take an hour.
+            self.token = clean_credential(self.token, "The sbomify API token")
             if not self.token:
                 # Allow missing token when GitHub OIDC trusted publishing is available —
                 # the pipeline will exchange the OIDC JWT for a short-lived token at runtime.
@@ -1175,8 +1184,68 @@ def _is_user_error_record(hint: dict[str, Any]) -> bool:
     return bool(getattr(hint.get("log_record"), "sbomify_user_error", False))
 
 
+#: What an event may say about the run and the release. The tags and the ``ci``
+#: context name the repository only when it is public (``telemetry_tags``).
+_TELEMETRY_EVENT_KEYS = ("event_id", "timestamp", "level", "platform", "release", "environment", "sdk", "tags")
+_TELEMETRY_CONTEXTS = ("ci", "runtime", "trace")
+
+
+def _without_content(event: dict[str, Any], hint: dict[str, Any]) -> dict[str, Any]:
+    """Reduce an event to what failed and where in our code.
+
+    The action runs in other people's jobs. A tool's output, an exception's
+    text and the command line can hold their paths, package names and
+    credentials, and there is no telling which. So the event is built again from
+    a list of what may be sent, and everything else, including whatever a later
+    SDK adds, stays on the runner.
+    """
+    reduced = {key: event[key] for key in _TELEMETRY_EVENT_KEYS if key in event}
+    if contexts := {key: value for key, value in event.get("contexts", {}).items() if key in _TELEMETRY_CONTEXTS}:
+        reduced["contexts"] = contexts
+
+    if values := event.get("exception", {}).get("values"):
+        reduced["exception"] = {"values": [_exception_without_content(value) for value in values]}
+
+    if record := hint.get("log_record"):
+        # Set by the generators to group by tool; see _log_error_grouped.
+        fingerprint = event.get("fingerprint") or []
+        if fingerprint[:1] == ["tool-error"]:
+            message = f"{fingerprint[1]} failed"
+        else:
+            message = f"Error logged at {record.module}.{record.funcName}:{record.lineno}"
+            fingerprint = ["log", record.module, record.funcName or ""]
+        reduced["logentry"] = {"message": message}
+        # An exception already groups by its type and stack.
+        if "exception" not in reduced:
+            reduced["fingerprint"] = fingerprint
+
+    return reduced
+
+
+def _exception_without_content(value: dict[str, Any]) -> dict[str, Any]:
+    """Keep an exception's type and stack, without its message, source lines or local paths."""
+    reduced: dict[str, Any] = {key: value[key] for key in ("type", "module") if key in value}
+    if mechanism := value.get("mechanism"):
+        reduced["mechanism"] = {key: mechanism[key] for key in ("type", "handled") if key in mechanism}
+    if frames := (value.get("stacktrace") or {}).get("frames"):
+        reduced["stacktrace"] = {
+            "frames": [
+                {
+                    key: frame[key]
+                    for key in ("filename", "function", "module", "lineno", "in_app")
+                    # Relative to the package it belongs to, unless Python could not tell.
+                    if key in frame and not (key == "filename" and os.path.isabs(frame[key] or ""))
+                }
+                for frame in frames
+            ]
+        }
+    return reduced
+
+
 def initialize_sentry() -> None:
     """Initialize Sentry for error tracking.
+
+    SECURITY.md lists what is sent; keep it in step with ``_without_content``.
 
     Can be disabled by setting TELEMETRY to any recognised false value
     (``false``, ``0``, ``no``, ``off``, ``disabled``, …).
@@ -1251,21 +1320,19 @@ def initialize_sentry() -> None:
         if _is_auth_failure(message):
             return None
 
-        return event
+        return _without_content(event, hint)
 
     sentry_sdk.init(
         dsn=sentry_dsn,
-        traces_sample_rate=1.0,
-        # sentry-sdk 3 replaced transaction-based profiles_sample_rate with
-        # a session sample rate; "trace" profiles while a transaction runs.
-        profile_session_sample_rate=1.0,
-        profile_lifecycle="trace",
         before_send=before_send,  # type: ignore[arg-type]
         release=f"sbomify-action@{SBOMIFY_VERSION}",
-        # sentry-sdk 3 folds send_default_pii and include_local_variables into
-        # data_collection. user_info keeps what send_default_pii=True sent.
+        # Unset, the SDK takes SENTRY_ENVIRONMENT, which names the environment of
+        # the scanned project. Only a report to the user's own Sentry may say it.
+        environment=None if os.getenv("SENTRY_DSN") else "production",
+        # before_send drops these too; not collecting them is cheaper.
+        max_breadcrumbs=0,
         data_collection={
-            "user_info": True,
+            "user_info": False,
             # Don't capture frame locals — they can hold OIDC JWTs / Bearer
             # tokens if an unexpected exception fires inside sbomify_action.oidc.
             "stack_frame_variables": False,
@@ -1276,7 +1343,16 @@ def initialize_sentry() -> None:
         # filters in before_send above keep applying to them). level=None turns
         # off 3.x's Sentry Logs upload, which ships INFO+ records past
         # before_send and so past the user-error and auth-failure filters.
-        integrations=[LoggingIntegration(level=None, event_level=logging.ERROR)],
+        # Named one by one: the defaults also record the command line and the
+        # installed packages, and add tracing headers to every request made.
+        default_integrations=False,
+        integrations=[
+            LoggingIntegration(level=None, event_level=logging.ERROR),
+            ExcepthookIntegration(),
+            ThreadingIntegration(),
+            DedupeIntegration(),
+            AtexitIntegration(),
+        ],
     )
 
     # Set the action version as a tag (always safe to send)
@@ -2424,7 +2500,7 @@ def run_pipeline(config: Config) -> None:
                     try:
                         spdx_sbom = fetch_chainguard_sbom(chainguard_info)
                     except RuntimeError as e:
-                        logger.warning(f"Failed to fetch Chainguard SBOM, falling back to normal generation: {e}")
+                        logger.warning(f"Not using a Chainguard SBOM, falling back to normal generation: {e}")
                         chainguard_info = None
 
                 if chainguard_info:
@@ -2447,7 +2523,7 @@ def run_pipeline(config: Config) -> None:
                             )
 
                     log_warning(
-                        "Using the SBOM published by Chainguard for this image. It covers the "
+                        "Using the SBOM signed by Chainguard for this image. It covers the "
                         "packages in the Chainguard base image only — anything your Dockerfile "
                         "adds on top (your application binary, files brought in via COPY/ADD, "
                         "artifacts from other build stages via COPY --from=..., etc.) will NOT "
@@ -4057,7 +4133,8 @@ def _parse_upload_destinations_callback(
     show_default=True,
     callback=_make_bool_envvar_callback("TELEMETRY", True),
     is_eager=True,
-    help="Enable/disable error telemetry (Sentry). [env: TELEMETRY]",
+    help="Enable/disable error reports to sbomify: what failed and where in the tool, never your project's "
+    "content. [env: TELEMETRY]",
 )
 @click.option(
     "--working-dir",
@@ -4626,6 +4703,8 @@ def main() -> None:
     When called without arguments, it will use environment variables for configuration.
     When called with CLI arguments, those take precedence over environment variables.
     """
+    guard_output()
+    close_own_environment()
     cli(standalone_mode=True)
 
 

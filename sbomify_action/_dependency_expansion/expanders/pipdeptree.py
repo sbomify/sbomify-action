@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from ..._runtime.child_env import child_environment
 from ...logging_config import logger
 from ...tool_checks import check_tool_available
 from ..models import DiscoveredDependency, normalize_python_package_name
@@ -83,6 +84,7 @@ class PipdeptreeExpander:
                 capture_output=True,
                 text=True,
                 timeout=30,
+                env=child_environment(),
             )
             return result.returncode == 0
         except Exception:
@@ -158,6 +160,7 @@ class PipdeptreeExpander:
                 capture_output=True,
                 text=True,
                 timeout=60,
+                env=child_environment(),
             )
             if result.returncode != 0:
                 logger.warning(f"pipdeptree failed while listing installed packages: {result.stderr}")
@@ -349,6 +352,7 @@ class PipdeptreeExpander:
                 capture_output=True,
                 text=True,
                 timeout=60,
+                env=child_environment(),
             )
             if result.returncode != 0:
                 logger.warning(f"pipdeptree failed: {result.stderr}")

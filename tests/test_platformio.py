@@ -6,6 +6,7 @@ registry library, and inside `.git/` for a library installed from git.
 
 from __future__ import annotations
 
+import configparser
 import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -26,6 +27,7 @@ from sbomify_action._hash_enrichment.parsers.platformio import PlatformIOParser,
 from sbomify_action._platformio import (
     InstalledLibrary,
     _satisfies,
+    _without_login,
     declared_lib_deps,
     installed_libraries,
     lib_deps_are_pinned,
@@ -360,6 +362,208 @@ class TestLibDepsPinning:
         path = self._ini(tmp_path, "    bblanchon/ArduinoJson@7.4.3")
         assert not resolution_was_inferred(str(path))
         assert records_a_resolution(str(path))
+
+
+class TestAnUntrustedConfiguration:
+    """platformio.ini belongs to the scanned project; the machine that scans it does not."""
+
+    def _checkout(self, tmp_path: Path, extra_configs: str, subdirectory: str = "firmware") -> Path:
+        project = tmp_path / "checkout" / subdirectory
+        project.mkdir(parents=True)
+        (tmp_path / "checkout" / ".git").mkdir()
+        path = project / "platformio.ini"
+        path.write_text(f"[platformio]\nextra_configs = {extra_configs}\n\n[env:x]\nlib_deps = ${{private.password}}\n")
+        return path
+
+    @pytest.mark.parametrize("extra_configs", ["{outside}", "../../outside.ini", "link.ini", "~/outside.ini"])
+    def test_a_file_outside_the_checkout_is_not_read(self, tmp_path, caplog, monkeypatch, extra_configs):
+        monkeypatch.setenv("HOME", str(tmp_path))
+        outside = tmp_path / "outside.ini"
+        outside.write_text("[private]\npassword = canary\n")
+        path = self._checkout(tmp_path, extra_configs.format(outside=outside))
+        (path.parent / "link.ini").symlink_to(outside)
+
+        assert declared_lib_deps(path) == ["${private.password}"]
+        assert "outside the checkout" in caplog.text
+        assert "canary" not in caplog.text
+
+    @pytest.mark.parametrize("directory", [".git", ".GIT"])
+    def test_the_checkout_token_is_not_read(self, tmp_path, directory):
+        path = self._checkout(tmp_path, f"../{directory}/config")
+        # A disk that ignores case, as on macOS, opens .git under either name.
+        (tmp_path / "checkout" / directory).mkdir(exist_ok=True)
+        (tmp_path / "checkout" / ".git" / "config").write_text("[private]\npassword = canary\n")
+        assert declared_lib_deps(path) == ["${private.password}"]
+
+    @pytest.mark.parametrize("extra_configs", ["../shared/*.ini", "local.ini"])
+    def test_a_shared_file_elsewhere_in_the_checkout_is_still_read(self, tmp_path, extra_configs):
+        path = self._checkout(tmp_path, extra_configs)
+        shared = tmp_path / "checkout" / "shared"
+        shared.mkdir()
+        for target in (shared / "common.ini", path.parent / "local.ini"):
+            target.write_text("[private]\npassword = a/b@1.0.0\n")
+        assert declared_lib_deps(path) == ["a/b@1.0.0"]
+
+    @pytest.mark.parametrize("layout", ["started there", "workspace of the job", "submodule"])
+    def test_the_checkout_is_more_than_the_nearest_git_directory(self, tmp_path, monkeypatch, layout):
+        monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+        path = self._checkout(tmp_path, "../common.ini")
+        checkout = tmp_path / "checkout"
+        (checkout / "common.ini").write_text("[private]\npassword = a/b@1.0.0\n")
+        if layout == "submodule":
+            (path.parent / ".git").write_text("gitdir: ../.git/modules/firmware\n")
+        else:
+            (checkout / ".git").rmdir()
+        if layout == "started there":
+            monkeypatch.chdir(checkout)
+        if layout == "workspace of the job":
+            monkeypatch.setenv("GITHUB_ACTIONS", "true")
+            monkeypatch.setenv("GITHUB_WORKSPACE", str(checkout))
+        assert declared_lib_deps(path) == ["a/b@1.0.0"]
+
+    @pytest.mark.parametrize("is_a_repository", [True, False])
+    def test_a_home_directory_is_not_a_checkout(self, tmp_path, monkeypatch, is_a_repository):
+        monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+        path = self._checkout(tmp_path, "../common.ini")
+        checkout = tmp_path / "checkout"
+        if not is_a_repository:
+            (checkout / ".git").rmdir()
+        (checkout / "common.ini").write_text("[private]\npassword = canary\n")
+        monkeypatch.setenv("HOME", str(checkout))
+        monkeypatch.chdir(checkout)
+        assert declared_lib_deps(path) == ["${private.password}"]
+
+    @pytest.mark.parametrize("content", ["canary=1\n", "[env:x]\ncanary\n"])
+    def test_a_file_that_does_not_parse_is_reported_without_its_text(self, tmp_path, content):
+        path = tmp_path / "platformio.ini"
+        path.write_text(content)
+        with pytest.raises(
+            configparser.Error, match=r"platformio\.ini is not a valid configuration file \(line \d"
+        ) as e:
+            declared_lib_deps(path)
+        assert "canary" not in str(e.value)
+        # Nothing printed with a traceback either.
+        assert e.value.__suppress_context__
+
+    def test_a_private_library_is_matched_but_its_token_is_not_logged(self, tmp_path, caplog, monkeypatch):
+        monkeypatch.setenv("LIBRARY_TOKEN", "canary")
+        ini = (
+            "[env:cyd]\nplatform = ${sysenv.LIBRARY_TOKEN}\nlib_deps =\n"
+            "    https://oauth2:${sysenv.LIBRARY_TOKEN}@git.example/team/missing.git\n"
+            "    https://oauth2:${sysenv.LIBRARY_TOKEN}@git.example/team/found.git\n"
+            "    nobody/Absent@1.0.0\n"
+        )
+        path = _project(tmp_path, ini)
+        cyd = tmp_path / ".pio" / "libdeps" / "cyd"
+        _git_library(cyd, "Renamed", "1.0.0", "git+https://oauth2:canary@git.example/team/found.git")
+
+        with caplog.at_level("DEBUG"):
+            resolution = resolve(path)
+
+        renamed = next(library for library in resolution.libraries if library.name == "Renamed")
+        assert renamed.purl in resolution.direct
+        assert "nobody/Absent@1.0.0" in caplog.text
+        assert "https://git.example/team/missing.git" in caplog.text
+        assert "canary" not in caplog.text
+
+    @pytest.mark.parametrize(
+        ("entry", "shown"),
+        [
+            ("Found=https://canary@host/missing.git", "Found=https://host/missing.git"),
+            ("team/Found=https://canary@host/missing.git", "team/Found=https://host/missing.git"),
+            ("team/Found @ https://canary@host/missing.git", "team/Found @ https://host/missing.git"),
+            ("https://host/missing.zip?private_token=canary", "https://host/missing.zip"),
+            ("https://user:can\\canary@host/missing.git", "(an entry that may hold a secret)"),
+        ],
+    )
+    def test_a_login_written_in_the_configuration_is_not_logged(self, tmp_path, caplog, entry, shown):
+        resolve(_project(tmp_path, f"[env:cyd]\nplatform = native\nlib_deps = {entry}\n"))
+        assert f"lib_deps {shown} could not be matched" in caplog.text
+        assert "canary" not in caplog.text
+
+    def test_a_value_from_another_file_is_not_logged(self, tmp_path, caplog):
+        (tmp_path / "other.ini").write_text(
+            "[private]\npassword = canary\n\n[common]\nlib_deps = nobody/Absent@1.0.0\n"
+        )
+        ini = (
+            "[platformio]\nextra_configs = other.ini\n\n[env:cyd]\nplatform = ${private.password}\nlib_deps =\n"
+            "    ${private.password}\n    ${common.lib_deps}\n"
+        )
+        with caplog.at_level("DEBUG"):
+            resolve(_project(tmp_path, ini))
+
+        assert "platform ${private.password} for env:cyd is not installed" in caplog.text
+        assert "lib_deps ${private.password}, nobody/Absent@1.0.0 could not be matched" in caplog.text
+        assert "canary" not in caplog.text
+
+    @pytest.mark.parametrize("host", ["git.example/team", "github.com/team"])
+    def test_a_login_in_a_library_url_does_not_reach_the_sbom(self, tmp_path, host):
+        path = _project(tmp_path, f"[env:cyd]\nlib_deps = https://oauth2:canary@{host}/found.git#v1\n")
+        cyd = tmp_path / ".pio" / "libdeps" / "cyd"
+        _git_library(cyd, "Renamed", "1.0.0", f"git+https://oauth2:canary@{host}/found.git#v1")
+
+        output = tmp_path / "sbom.json"
+        result = PlatformIOGenerator().generate(GenerationInput(lock_file=str(path), output_file=str(output)))
+
+        assert result.success
+        assert "found" in output.read_text()
+        assert "canary" not in output.read_text()
+
+    @pytest.mark.parametrize(
+        ("uri", "expected"),
+        [
+            ("https://user:canary@host/o/r.git#v1", "https://host/o/r.git#v1"),
+            ("git+https://user:can@ary@host:8443/o/r.git", "git+https://host:8443/o/r.git"),
+            ("HTTPS://canary@host/o/r.git", "HTTPS://host/o/r.git"),
+            ("ssh://user:canary@host/o/r.git", "ssh://host/o/r.git"),
+            ("https://host/o/r.zip?private_token=canary&sha=1#v1", "https://host/o/r.zip#v1"),
+            ("https://host?private_token=canary", "https://host"),
+            # It is not plain where a login ends in these, so nothing is claimed.
+            ("https://evil.example?x@github.com/o/r.git", ""),
+            ("https://evil.example#x@github.com/o/r.git", ""),
+            ("https://evil.example\\@github.com/o/r.git", ""),
+            ("https://user:can\\ary@host/o/r.git", ""),
+            ("https://user:can/ary@host/o/r.git", ""),
+            ("https://can/ary@host/o/r.git", ""),
+            ("https://user:c@n/ary@host/o/r.git", ""),
+            ("https://user:can/ary?x@host/o/r.git", ""),
+            ("https://host/o/r@2.git", ""),
+            ("https://mirror/user:canary@github.com/o/r.git", ""),
+            # A second URL inside the first, as with a download mirror.
+            ("https://mirror/https://user:canary@github.com/o/r.git", ""),
+            ("https://mirror/https://github.com/o/r.git", "https://mirror/https://github.com/o/r.git"),
+            ("https://host:8443/o/r.git#v1", "https://host:8443/o/r.git#v1"),
+            ("git+ssh://git@host/o/r.git", "git+ssh://git@host/o/r.git"),
+            ("git@host:o/r.git", "git@host:o/r.git"),
+            ("file:///srv/r.git", "file:///srv/r.git"),
+            ("symlink:///srv/r", "symlink:///srv/r"),
+        ],
+    )
+    def test_only_the_login_and_the_query_leave_a_url(self, uri, expected):
+        assert _without_login(uri) == expected
+
+    @pytest.mark.parametrize("owner", [None, "bblanchon"])
+    def test_a_url_does_not_pass_for_another_host_or_the_registry(self, tmp_path, owner):
+        uri = "git+https://evil.example?x@github.com/team/found.git"
+        path = _project(tmp_path, f"[env:cyd]\nlib_deps = {uri}\n")
+        cyd = tmp_path / ".pio" / "libdeps" / "cyd"
+        _git_library(cyd, "Found", "1.0.0", uri)
+        recorded = cyd / "Found" / ".git" / ".piopm"
+        recorded.write_text(recorded.read_text().replace('"owner": null', f'"owner": {json.dumps(owner)}'))
+        assert "pkg:generic/Found@1.0.0" in [library.purl for library in installed_libraries(path)]
+
+    def test_libraries_that_differ_only_in_the_query_are_both_kept(self, tmp_path):
+        urls = [f"https://host/download?id={number}" for number in (1, 2)]
+        path = _project(tmp_path, "[env:cyd]\nlib_deps =\n" + "".join(f"    {url}\n" for url in urls))
+        for number, url in enumerate(urls, 1):
+            _git_library(tmp_path / ".pio" / "libdeps" / "cyd", f"Library{number}", "1.0.0", url)
+        assert {library.name for library in installed_libraries(path)} == {"Library1", "Library2"}
+
+    def test_our_own_token_is_not_available_to_it(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("SBOMIFY_TOKEN", "canary")
+        path = tmp_path / "platformio.ini"
+        path.write_text("[env:x]\nlib_deps = a/b@${sysenv.SBOMIFY_TOKEN}\n")
+        assert declared_lib_deps(path) == ["a/b@"]
 
 
 class TestGenerator:

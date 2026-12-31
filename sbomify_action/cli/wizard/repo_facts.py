@@ -14,6 +14,7 @@ from typing import Literal
 
 import requests
 
+from sbomify_action._runtime.child_env import child_environment
 from sbomify_action.cli.wizard.state import RepoFacts
 
 
@@ -92,6 +93,7 @@ def _git(args: list[str], *, cwd: Path) -> str | None:
             text=True,
             timeout=5,
             check=False,
+            env=child_environment(),
         )
     except (FileNotFoundError, subprocess.TimeoutExpired):
         return None
