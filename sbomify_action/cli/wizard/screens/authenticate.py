@@ -12,7 +12,7 @@ from textual.worker import Worker, WorkerState
 
 from sbomify_action.cli.wizard.screens._base import WizardScreen, strip_status_codes
 from sbomify_action.cli.wizard.state import WorkspaceSnapshot
-from sbomify_action.exceptions import APIError, AuthError, ForbiddenError
+from sbomify_action.exceptions import APIError, AuthError, ConfigurationError, ForbiddenError
 from sbomify_action.logging_config import logger
 from sbomify_action.sbomify_api import SbomifyApiClient
 
@@ -236,6 +236,9 @@ class AuthenticateScreen(WizardScreen):
             thread=True,
             exclusive=True,
             description="Talking to sbomify…",
+            # on_worker_state_changed shows the error. Textual would otherwise
+            # exit and print a traceback with every local, the token included.
+            exit_on_error=False,
         )
 
     def _auth_worker(self, token: str) -> tuple[SbomifyApiClient | None, WorkspaceSnapshot | None, str | None]:
@@ -249,6 +252,8 @@ class AuthenticateScreen(WizardScreen):
         client = SbomifyApiClient(base_url, token)
         try:
             client.whoami()
+        except ConfigurationError as e:
+            return None, None, str(e)
         except AuthError as e:
             return None, None, f"Token rejected: {e}"
         except APIError as e:

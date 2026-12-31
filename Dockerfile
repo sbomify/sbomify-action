@@ -93,10 +93,6 @@ COPY --from=builder /opt/venv /opt/venv
 
 ENV PATH="/opt/venv/bin:$PATH"
 
-# Initialize Conan profile for C/C++ package metadata lookups
-# This creates a default profile based on the container's compiler/OS settings
-RUN conan profile detect --force
-
 # Marks our own image, which two behaviours key off:
 #   - runtime tools are fetched on demand only in here, where we decide the
 #     toolchain; a pip install keeps whatever the user has

@@ -155,7 +155,7 @@ class GradleLockfileGenerator:
             staging = output.parent / f".{output.name}.cdx.json"
             staging.write_text(json.dumps(document, indent=2), encoding="utf-8")
             try:
-                convert_to_spdx(staging, output, source.parent)
+                convert_to_spdx(staging, output, source.parent, version)
             finally:
                 staging.unlink(missing_ok=True)
         else:

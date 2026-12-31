@@ -119,6 +119,31 @@ def clean_validation_error(detail: Any) -> str | None:
     return str(detail)
 
 
+def created_id(response: requests.Response, *keys: str) -> str | None:
+    """The id of what an upload created, or None if the answer does not say.
+
+    A 2xx is not enough. A login page or a proxy in front of the API answers
+    200 too, and ``requests`` follows a redirect by turning the POST into a
+    GET, which stores nothing.
+    """
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    if not isinstance(body, dict):
+        return None
+    return next((body[key] for key in keys if isinstance(body.get(key), str) and body[key]), None)
+
+
+def no_id_message(what: str, response: requests.Response) -> str:
+    """What to tell the user when :func:`created_id` found nothing."""
+    return (
+        f"The server answered [{response.status_code}] but did not say which {what} it created, so the upload "
+        "does not count. Check that API_BASE_URL is the address of sbomify itself (https, if http redirects "
+        "there), and that no login page or proxy answers in its place."
+    )
+
+
 class SbomifyApiClient:
     """Thin wrapper around the sbomify REST API.
 
@@ -244,8 +269,7 @@ class SbomifyApiClient:
             page_params["page_size"] = page_size
 
             response = self._request("GET", path, params=page_params)
-            if not response.ok:
-                raise APIError(self._build_error(f"Failed to {error_context}.", response))
+            self._raise_unless_ok(response, error_context)
 
             try:
                 data = response.json()
@@ -516,20 +540,74 @@ class SbomifyApiClient:
         )
 
     def find_component_sbom(self, component_id: str, version: str, sbom_format: str) -> str | None:
-        """ID of the newest SBOM at exactly ``(version, sbom_format)``, or None.
+        """ID of the newest SBOM at exactly ``(version, sbom_format)``, or None."""
+        return next(iter(self.find_component_sboms(component_id, version, sbom_format)), None)
+
+    def find_component_sboms(self, component_id: str, version: str, sbom_format: str) -> list[str]:
+        """IDs of the SBOMs at exactly ``(version, sbom_format)``, newest first.
+
+        There can be several: the backend also tells SBOMs apart by the
+        qualifiers of the root PURL, such as the architecture of an image.
 
         The filter params are re-checked client-side: a backend that
         predates the server-side filters ignores unknown query params and
         would otherwise return the full unfiltered listing, silently
         matching the wrong SBOM.
         """
+        found = []
         for item in self.list_component_sboms(component_id, version=version, sbom_format=sbom_format):
             sbom = item.get("sbom")
             if not isinstance(sbom, dict):
                 continue
             if sbom.get("version") == version and sbom.get("format") == sbom_format and sbom.get("id"):
-                return str(sbom["id"])
-        return None
+                found.append(str(sbom["id"]))
+        return found
+
+    def download_sbom(self, sbom_id: str) -> dict[str, Any]:
+        """The SBOM document as it was uploaded."""
+        path = f"/api/v1/sboms/{sbom_id}/download"
+        response = self._request("GET", path)
+        if response.status_code == 403:
+            response = self._get_as_anyone(path)
+        return self._dict_or_raise(response, f"download SBOM {sbom_id}")
+
+    def list_component_documents(self, component_id: str) -> list[dict[str, Any]]:
+        """List a component's documents, newest first, as ``{"document": {id, name, version, ...}, ...}``."""
+        return list(
+            self._paginate(f"/api/v1/components/{component_id}/documents", error_context="list component documents")
+        )
+
+    def get_document(self, document_id: str) -> dict[str, Any]:
+        """A document's metadata, with the ``sha256_hash`` of its file."""
+        return self._dict_or_raise(
+            self._request("GET", f"/api/v1/documents/{document_id}"), f"fetch document {document_id}"
+        )
+
+    def download_public_document(self, document_id: str) -> bytes:
+        """The file of a document that everybody may read."""
+        response = self._get_as_anyone(f"/api/v1/documents/{document_id}/download")
+        self._raise_unless_ok(response, f"download document {document_id}")
+        return response.content
+
+    def _get_as_anyone(self, path: str) -> requests.Response:
+        """GET without the token.
+
+        The token's scopes are checked before the visibility of the component,
+        so one made only for publishing may not read what everybody may.
+        """
+        return SbomifyApiClient(self.base_url, None, timeout=self.timeout)._request("GET", path)
+
+    def _raise_unless_ok(self, response: requests.Response, error_context: str) -> None:
+        if not response.ok:
+            error = ForbiddenError if response.status_code == 403 else APIError
+            raise error(self._build_error(f"Failed to {error_context}.", response))
+
+    def _dict_or_raise(self, response: requests.Response, error_context: str) -> dict[str, Any]:
+        self._raise_unless_ok(response, error_context)
+        data = self._safe_json_dict(response)
+        if data is None:
+            raise APIError(f"Failed to {error_context}: the answer is not a JSON object")
+        return data
 
     def get_augmentation_meta(self, component_id: str) -> dict[str, Any]:
         """Fetch augmentation metadata for a component.

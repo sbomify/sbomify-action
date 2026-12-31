@@ -18,6 +18,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import pytest
+
 from sbomify_action._upload import (
     DependencyTrackConfig,
     DependencyTrackDestination,
@@ -1083,7 +1085,7 @@ class TestUploadOrchestrator(unittest.TestCase):
             self.assertIn("sbomify", configured)
 
     @patch("sbomify_action._upload.destinations.sbomify.SbomifyApiClient")
-    def test_upload_to_specific_destination(self, mock_post):
+    def test_upload_to_specific_destination(self, mock_client_cls):
         """Test uploading to a specific destination."""
         with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
             json.dump({"bomFormat": "CycloneDX", "specVersion": "1.6"}, f)
@@ -1093,7 +1095,7 @@ class TestUploadOrchestrator(unittest.TestCase):
             mock_response = Mock()
             mock_response.ok = True
             mock_response.json.return_value = {"sbom_id": "sbom-123"}
-            mock_post.return_value = mock_response
+            mock_client_cls.return_value.upload_sbom.return_value = mock_response
 
             orchestrator = UploadOrchestrator(
                 sbomify_token="test-token",
@@ -1578,6 +1580,46 @@ def test_upload_input_non_string_bom_type_raises_value_error(tmp_path):
     f.write_text("{}")
     with pytest.raises(ValueError, match="Invalid bom_type"):
         UploadInput(sbom_file=str(f), sbom_format="cyclonedx", bom_type=123)
+
+
+@pytest.mark.parametrize("credential", ["canary\n", "canary\r\n", "can\nary", "canary canary", "canary\u2026"])
+def test_a_malformed_credential_is_never_shown(tmp_path, caplog, monkeypatch, credential):
+    """requests quotes a header it refuses. The runner would not mask that copy."""
+    sbom = tmp_path / "sbom.json"
+    sbom.write_text("{}")
+    monkeypatch.setenv("DTRACK_API_KEY", credential)
+    monkeypatch.setenv("DTRACK_API_URL", "http://127.0.0.1:9/api")
+    monkeypatch.setenv("DTRACK_PROJECT_ID", "project")
+    registry = DestinationRegistry()
+    registry.register(SbomifyDestination(token=credential, component_id="c", api_base_url="http://127.0.0.1:9"))
+    registry.register(DependencyTrackDestination())
+
+    results = registry.upload_all(UploadInput(sbom_file=str(sbom), sbom_format="cyclonedx"))
+
+    assert [result.success for result in results] == [False, False]
+    shown = caplog.text + "".join(str(result.error_message) for result in results)
+    assert "canary" not in shown
+    assert "can\\nary" not in shown
+    # With nothing but a line break after it, the credential is used.
+    assert ("Failed to connect" in shown) == (credential.strip() == "canary")
+
+
+def test_a_token_in_an_unexpected_error_is_masked(tmp_path, caplog):
+    class Failing:
+        name = "failing"
+
+        def is_configured(self) -> bool:
+            return True
+
+        def upload(self, input: UploadInput) -> UploadResult:
+            raise RuntimeError("header value: 'Bearer canary-token'")
+
+    sbom = tmp_path / "sbom.json"
+    sbom.write_text("{}")
+    registry = DestinationRegistry()
+    registry.register(Failing())
+    (result,) = registry.upload_all(UploadInput(sbom_file=str(sbom), sbom_format="cyclonedx"))
+    assert "canary" not in caplog.text + str(result.error_message)
 
 
 if __name__ == "__main__":

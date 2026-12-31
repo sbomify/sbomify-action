@@ -29,6 +29,22 @@ class TestConfig(unittest.TestCase):
 
         self.assertIn("sbomify API token is not defined", str(cm.exception))
 
+    def test_a_token_is_cleaned_or_refused_before_any_work(self):
+        """A trailing line break is common in a CI secret; anything else inside is a paste error."""
+        config = Config(token="test-token\r\n", component_id="test-component", sbom_file="/path/to/sbom.json")
+        config.validate()
+        self.assertEqual(config.token, "test-token")
+
+        for broken in ("canary\ncanary", "canary canary", "canary\u2026"):
+            config = Config(token=broken, component_id="test-component", sbom_file="/path/to/sbom.json")
+            with self.assertRaises(ConfigurationError) as cm:
+                config.validate()
+            self.assertIn("API token", str(cm.exception))
+            self.assertNotIn("canary", str(cm.exception))
+
+        # A run that sends nothing to sbomify does not use the token.
+        Config(token="a b", sbom_file="/path/to/sbom.json", component_id="", upload=False).validate()
+
     def test_config_validation_missing_component_id(self):
         """Test that Config raises ConfigurationError when component_id is missing and UPLOAD=true."""
         config = Config(token="test-token", component_id="", sbom_file="/path/to/sbom.json", upload=True)
@@ -1401,8 +1417,8 @@ class TestSpdx3AdviceIsRoutableAdvice(unittest.TestCase):
         self.assertIn("3.0.1", message)
 
     def test_the_empty_sbom_route_says_which_version_it_writes(self):
-        """create_empty_sbom writes 3.0.1 whatever was asked for, so naming it
-        beats implying the request is honoured."""
+        """create_empty_sbom writes no SPDX 3 but 3.0.1, so naming it beats
+        implying the request is honoured."""
         message = self._error("3.0.0")
 
         self.assertIn("which writes 3.0.1", message)

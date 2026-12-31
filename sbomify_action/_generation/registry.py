@@ -12,13 +12,15 @@ from sbomify_action._platformio import PLATFORMIO_INI, lib_deps_are_pinned
 from sbomify_action.exceptions import ProjectResolutionError, SBOMGenerationError, ToolNotAvailableError
 from sbomify_action.logging_config import logger
 from sbomify_action.serialization import (
+    load_cyclonedx_bom,
     restore_spdx_document_describes,
     sanitize_cyclonedx_licenses,
     sanitize_spdx_json_file,
     sanitize_spdx_licenses,
+    serialize_cyclonedx_bom,
 )
 from sbomify_action.tool_checks import check_tool_for_input, format_no_tools_error
-from sbomify_action.validation import validate_sbom_file
+from sbomify_action.validation import detect_sbom_format_and_version, validate_sbom_file
 
 from .protocol import CYCLONEDX_VERSIONS, SPDX_VERSIONS, FormatVersion, GenerationInput, Generator
 from .result import GenerationResult
@@ -356,6 +358,50 @@ def _describes_nothing(result: GenerationResult) -> bool:
     return isinstance(components, list) and len(components) == 0
 
 
+def _at_the_written_version(result: GenerationResult, asked_for: str | None) -> GenerationResult:
+    """Hold a successful result to the version its document says it has.
+
+    A tool can write another version than it was asked for: a pom.xml can
+    configure the plugin, and a tool's default moves. The packages in that
+    document are still the best ones to be had, so a CycloneDX document is
+    converted, with the library that every later step writes it with anyway.
+    What cannot be converted is a failure of that generator. When no version was
+    asked for, the result carries the real one instead of the one we expected.
+    """
+    if not result.success or not result.output_file:
+        return result
+    try:
+        with open(result.output_file, encoding="utf-8") as handle:
+            document = json.load(handle)
+        _, written = detect_sbom_format_and_version(document)
+    except Exception:  # noqa: BLE001 - an unreadable document is validation's to report
+        return result
+    if not written:
+        return result
+    if not asked_for or written == asked_for:
+        return replace(result, spec_version=written)
+    display = format_display_name(result.sbom_format)
+    try:
+        if result.sbom_format != "cyclonedx":
+            raise ValueError(f"{display} is not converted between versions")
+        converted = json.loads(serialize_cyclonedx_bom(load_cyclonedx_bom(document), asked_for))
+        # The library leaves an empty list out, and _describes_nothing looks for it.
+        converted.setdefault("components", [])
+        with open(result.output_file, "w", encoding="utf-8") as handle:
+            json.dump(converted, handle, indent=2)
+    except Exception as e:  # noqa: BLE001 - whatever stops it, the version is not the one asked for
+        # Nothing later may mistake this for its own output.
+        os.unlink(result.output_file)
+        return GenerationResult.failure_result(
+            error_message=f"wrote {display} {written} where {asked_for} was asked for, and converting it failed: {e}",
+            sbom_format=result.sbom_format,
+            spec_version=written,
+            generator_name=result.generator_name,
+        )
+    logger.info(f"{result.generator_name} wrote {display} {written}; converted to {asked_for}, the version asked for")
+    return replace(result, spec_version=asked_for)
+
+
 class _DowngradeRefused(SBOMGenerationError):
     """Raised by strict mode to abort rather than silently downgrade.
 
@@ -381,9 +427,7 @@ def _no_generator_message(input: GenerationInput) -> str:
     """Why nothing here can generate that, in terms the caller can act on.
 
     The versions come from the two canonical tuples rather than from what the
-    registered generators declare. Those declarations carry an internal marker
-    spelling, ``SPDX-2.3``, which selects nothing when a user sets it, and the
-    old message listed it beside ``2.3`` as though they were two versions.
+    registered generators declare.
     """
     generatable = SPDX_VERSIONS if input.output_format == "spdx" else CYCLONEDX_VERSIONS
     display = format_display_name(input.output_format)
@@ -536,11 +580,12 @@ class GeneratorRegistry:
         # _describes_nothing.
         empty: GenerationResult | None = None
         empty_from: str | None = None
+        empty_document = b""
         for index, generator in enumerate(generators):
             logger.info(f"Trying generator: {generator.name}")
             attempted_generators.append(generator.name)
             try:
-                result = generator.generate(input)
+                result = _at_the_written_version(generator.generate(input), input.spec_version)
                 if result.success and _describes_nothing(result):
                     # Always hand on, including from the last generator.
                     # Returning here instead would skip the block after the
@@ -550,6 +595,9 @@ class GeneratorRegistry:
                     # the first, highest-priority one recorded below.
                     if empty is None:
                         empty, empty_from = result, generator.name
+                        # The next generator writes to the same path.
+                        with open(str(result.output_file), "rb") as handle:
+                            empty_document = handle.read()
                     errors.append(f"{generator.name}: produced an SBOM with no components")
                     if remaining := [g.name for g in generators[index + 1 :]]:
                         logger.warning(
@@ -606,6 +654,8 @@ class GeneratorRegistry:
                 f"are not being read -- check that the file passed to LOCK_FILE is the one "
                 f"that declares them."
             )
+            with open(str(empty.output_file), "wb") as handle:
+                handle.write(empty_document)
             if validate and empty.output_file:
                 empty = self._validate_result(empty)
             return empty
