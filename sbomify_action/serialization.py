@@ -833,19 +833,13 @@ def _fix_purl_encoding_bugs_in_json(json_str: str) -> str:
     Returns:
         JSON string with fixed PURLs
     """
-    # Fix double-encoded %40 sequences in PURLs
-    result = _DOUBLE_ENCODED_AT_PATTERN.sub("%40", json_str)
 
-    # Fix double @@ in PURLs (e.g., before version separator)
-    # This regex targets @@ within PURL strings to avoid affecting other JSON content
     def fix_double_at(match: re.Match[str]) -> str:
-        purl = match.group(0)
+        purl = _DOUBLE_ENCODED_AT_PATTERN.sub("%40", match.group(0))
         return _DOUBLE_AT_PATTERN.sub("@", purl)
 
     # Use a more specific pattern to match valid PURLs and avoid unintended replacements
-    result = re.sub(r'"pkg:[a-z0-9+.-]+[:/][^"]*"', fix_double_at, result)
-
-    return result
+    return re.sub(r'"pkg:[a-z0-9+.-]+[:/][^"]*"', fix_double_at, json_str)
 
 
 def _add_compositions_if_missing(json_str: str) -> str:
