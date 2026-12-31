@@ -1,6 +1,8 @@
 """Tests for the SBOM generation plugin architecture."""
 
+import os
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -57,6 +59,21 @@ class TestRunCommandErrorLogging(unittest.TestCase):
             with self.assertRaises(SBOMGenerationError):
                 utils.run_command(["syft", "."], "syft", log_errors=True)
             mock_logger.error.assert_called()
+
+    def test_a_tool_that_asks_a_question_does_not_wait_for_an_answer(self) -> None:
+        from sbomify_action._generation import utils
+
+        ask = "try: input('Username: ')\nexcept EOFError: print('nobody there')"
+        read_end, write_end = os.pipe()
+        terminal = os.dup(0)
+        os.dup2(read_end, 0)  # an input that stays open and silent
+        try:
+            result = utils.run_command([sys.executable, "-c", ask], "tool", timeout=5)
+        finally:
+            os.dup2(terminal, 0)
+            for descriptor in (read_end, write_end, terminal):
+                os.close(descriptor)
+        self.assertIn("nobody there", result.stdout)
 
     @patch("sbomify_action._generation.utils.subprocess.run")
     def test_exit_status_line_is_not_an_error_when_output_explains_it(self, mock_run: MagicMock) -> None:
@@ -1008,11 +1025,7 @@ class TestRegistryGenerateWithFallback(unittest.TestCase):
         # The caller asked for no particular version; naming one it never
         # requested sends the reader looking for where they set it.
         self.assertNotIn("None", message)
-        # The versions come from the canonical tuple, so the internal
-        # "SPDX-2.3" marker some generators declare cannot leak into a list a
-        # user would then try to set.
         self.assertIn("1.6", message)
-        self.assertNotIn("SPDX-2.3", message)
 
     @patch("sbomify_action._generation.registry.check_tool_for_input")
     def test_generate_no_tools_raises_tool_not_available_error(self, mock_check_tool):

@@ -20,10 +20,13 @@ second file holding the configuration parameters.
 
 Resolution order (``sbomify.json``, at priority 10, still beats all of it):
 
-1. The build properties file -- zero configuration, works out of the box.
-2. ``SBOMIFY_VCS_URL`` / ``SBOMIFY_VCS_REF`` -- for setups where the properties
-   file is not readable, most commonly when the action runs inside a container
-   that does not have the agent temp directory mounted.
+1. ``SBOMIFY_VCS_URL`` -- the operator's word on which repository this is: one
+   of several VCS roots, one that cannot be recognised as Git, or any at all
+   when the properties file is not readable, most commonly because the action
+   runs inside a container that does not have the agent temp directory mounted.
+2. The build properties file -- zero configuration, works out of the box.
+3. ``SBOMIFY_VCS_REF`` -- the branch, when the properties file has none. Next
+   to ``SBOMIFY_VCS_URL`` it is read first, like the URL it belongs to.
 
 TeamCity is VCS-agnostic: a VCS root may be Subversion, Perforce, TFVC,
 Mercurial, or anything a third-party plugin adds. ``BUILD_VCS_NUMBER`` is a
@@ -349,9 +352,15 @@ def _load_teamcity_properties() -> Dict[str, str]:
     return {**props, **config_props}
 
 
-def _select_repo_url(props: Dict[str, str]) -> Tuple[Optional[str], Optional[str], bool]:
+def _select_repo_url(
+    props: Dict[str, str], operator_url: Optional[str] = None
+) -> Tuple[Optional[str], Optional[str], bool]:
     """
     Choose the VCS root URL from the properties.
+
+    With several roots, ``operator_url`` (normalized) says which one is meant.
+    If it is none of them no root is chosen, so that the revision of another
+    repository is not recorded with it.
 
     Returns ``(root_id, raw_url, ambiguous)``. ``root_id`` is None when the bare
     ``vcsroot.url`` form was used. ``ambiguous`` is True when the build has
@@ -379,6 +388,9 @@ def _select_repo_url(props: Dict[str, str]) -> Tuple[Optional[str], Optional[str
 
     # Deterministic regardless of dict ordering.
     candidates.sort(key=lambda item: (item[0].lower(), item[0]))
+    if operator_url and len(candidates) > 1:
+        meant = next((root for root in candidates if normalize_repo_url(root[1]) == operator_url), (None, None))
+        return *meant, True
     root_id, url = candidates[0]
     if len(candidates) > 1:
         logger.warning(
@@ -399,6 +411,11 @@ def _select_ref(props: Dict[str, str], root_id: Optional[str], ambiguous: bool =
     still in ``teamcity.build.vcs.branch.<VCS_root_ID>``, which the next tier
     reads -- the placeholder is rejected here so that it falls through to it.
     """
+    if ambiguous and root_id is None:
+        # The operator named a repository that is none of the roots, so the
+        # build's branch is not a branch of it.
+        return None
+
     branch = props.get("teamcity.build.branch")
     if branch and branch != _DEFAULT_BRANCH_PLACEHOLDER:
         return branch
@@ -588,23 +605,15 @@ class TeamCityPlatform:
         """
         props = _load_teamcity_properties()
 
-        root_id, raw_url, ambiguous = _select_repo_url(props)
-        vcs_url = normalize_repo_url(raw_url) if raw_url else None
-        git_confirmed = _looks_like_git_root(raw_url, vcs_url)
+        # An explicitly configured URL is an operator assertion and is honoured
+        # without a Git signal, exactly as sbomify.json is. The documented case
+        # is a self-hosted root such as https://git.example.com/team/app, which
+        # normalizes perfectly well yet cannot be recognised as Git.
+        operator_url = normalize_repo_url(env_first("SBOMIFY_VCS_URL"))
+        root_id, raw_url, ambiguous = _select_repo_url(props, operator_url)
+        vcs_url = operator_url or normalize_repo_url(raw_url)
 
-        if not git_confirmed:
-            # Fallback tier. An explicitly configured URL is an operator
-            # assertion and is honoured without a Git signal, exactly as
-            # sbomify.json is. This must trigger whenever Git could not be
-            # confirmed -- not merely when no URL was found -- because the
-            # documented case is a self-hosted root such as
-            # https://git.example.com/team/app, which normalizes perfectly well
-            # yet cannot be recognised as Git.
-            if operator_url := normalize_repo_url(env_first("SBOMIFY_VCS_URL")):
-                vcs_url = operator_url
-                git_confirmed = True
-
-        if not git_confirmed:
+        if not operator_url and not _looks_like_git_root(raw_url, vcs_url):
             logger.debug(
                 "TeamCity detected but the VCS root is not identifiable as Git; "
                 "skipping VCS augmentation. Set vcs_url in sbomify.json or "
@@ -612,7 +621,11 @@ class TeamCityPlatform:
             )
             return None
 
-        ref = strip_ref_prefix(_select_ref(props, root_id, ambiguous) or env_first("SBOMIFY_VCS_REF"))
+        ref = _select_ref(props, root_id, ambiguous)
+        operator_ref = env_first("SBOMIFY_VCS_REF")
+        if operator_ref and operator_ref != _DEFAULT_BRANCH_PLACEHOLDER and (operator_url or not ref):
+            ref = operator_ref
+        ref = strip_ref_prefix(ref)
         commit_sha = _select_commit_sha(props, root_id, ambiguous)
 
         # Past the gate a URL is guaranteed: Git is confirmed either from a

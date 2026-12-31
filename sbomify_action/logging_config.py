@@ -4,11 +4,14 @@ import logging
 import os
 import re
 import sys
+from datetime import datetime
 from typing import Any, Dict
 
 from rich.logging import RichHandler
+from rich.text import Text
 
 from ._runtime import get_platform
+from ._runtime.output_guard import defuse_commands
 from .console import console
 
 # Terminal escape sequences and other control characters. cdxgen colours its
@@ -30,22 +33,14 @@ ESCAPE_RE = re.compile(
     re.VERBOSE,
 )
 
-# The GitHub Actions runner treats any output line starting with ``::`` as a
-# workflow command (``::add-mask::``, ``::error::``, ``::stop-commands::``).
-# Logged text from a tool or a remote can span lines, so a line it controls
-# could issue one. A zero-width space after the first colon keeps the line
-# readable but stops the runner from parsing it.
-_WORKFLOW_COMMAND_RE = re.compile(r"^(\s*):(?=:)", re.MULTILINE)
-
 
 def sanitize_log_text(text: str) -> str:
     """Make text safe to write to a terminal or CI log.
 
     Strips escape sequences and control characters (keeping tab and
-    newline) and defuses lines that a CI runner would read as a workflow
-    command.
+    newline) and defuses what a CI runner would read as a command.
     """
-    return _WORKFLOW_COMMAND_RE.sub("\\1:\u200b", ESCAPE_RE.sub("", text))
+    return defuse_commands(ESCAPE_RE.sub("", text))
 
 
 class SanitizingFilter(logging.Filter):
@@ -64,6 +59,24 @@ class SanitizingFilter(logging.Filter):
             record.msg = clean
             record.args = None
         return True
+
+
+class OneLineHandler(RichHandler):
+    """Rich's colours without its layout: a record is never wrapped.
+
+    A CI runner masks secrets line by line. Without a terminal Rich folds a
+    record at 80 columns and colours parts of it, and a token that is split
+    over two lines, or has a colour code in the middle, is not masked.
+    """
+
+    def emit(self, record: logging.LogRecord) -> None:
+        """Print the record as one line, or one per line break it contains."""
+        try:
+            time = datetime.fromtimestamp(record.created).strftime("[%x %X] ") if self._log_render.show_time else ""
+            line = Text.assemble(time, self.get_level_text(record), " ", self.format(record))
+            self.console.print(line, soft_wrap=True)
+        except Exception:
+            self.handleError(record)
 
 
 def setup_logging(level: str = "INFO", structured: bool = False, use_rich: bool = True) -> logging.Logger:
@@ -100,7 +113,8 @@ def setup_logging(level: str = "INFO", structured: bool = False, use_rich: bool 
         # override changed between them, and one handler must not be half
         # configured for one platform and half for another.
         platform = get_platform()
-        handler = RichHandler(
+        in_a_log = platform.is_ci or not console.is_terminal
+        handler = (OneLineHandler if in_a_log else RichHandler)(
             console=console,
             # Platforms that timestamp every log line themselves ask us not to.
             show_time=platform.log_formatter().show_log_time,
@@ -136,7 +150,6 @@ class StructuredFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
         """Format log record as JSON."""
         import json
-        from datetime import datetime
 
         log_entry: Dict[str, Any] = {
             "timestamp": datetime.fromtimestamp(record.created).isoformat(),

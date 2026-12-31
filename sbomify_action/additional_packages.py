@@ -15,7 +15,7 @@ import json
 import os
 import re
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, List, Optional
 
 from cyclonedx.model import Property
 from cyclonedx.model.bom import Bom
@@ -29,11 +29,14 @@ from spdx_tools.spdx.model import (  # type: ignore[attr-defined]
     ExternalPackageRef,
     ExternalPackageRefCategory,
     Package,
+    Relationship,
+    RelationshipType,
     SpdxNoAssertion,
 )
 from spdx_tools.spdx.parser.parse_anything import parse_file as spdx_parse_file
 from spdx_tools.spdx.writer.write_anything import write_file as spdx_write_file
 
+from .exceptions import SBOMValidationError
 from .logging_config import logger
 from .serialization import (
     load_cyclonedx_bom,
@@ -177,6 +180,11 @@ def get_additional_packages() -> List[str]:
 
     Returns:
         List of unique PURL strings
+
+    Raises:
+        OSError, ValueError: If a file cannot be read, or the one named in the
+            environment is not there. An SBOM that lacks packages the user
+            declared must not pass for complete.
     """
     purls: List[str] = []
 
@@ -184,27 +192,16 @@ def get_additional_packages() -> List[str]:
     default_file = Path.cwd() / DEFAULT_PACKAGES_FILE
     if default_file.exists():
         logger.info(f"Found {DEFAULT_PACKAGES_FILE} in working directory")
-        try:
-            file_purls = parse_additional_packages_file(str(default_file))
-            purls.extend(file_purls)
-            logger.info(f"Loaded {len(file_purls)} package(s) from {DEFAULT_PACKAGES_FILE}")
-        except Exception as e:
-            logger.error(f"Failed to parse {DEFAULT_PACKAGES_FILE}: {e}")
+        file_purls = parse_additional_packages_file(str(default_file))
+        purls.extend(file_purls)
+        logger.info(f"Loaded {len(file_purls)} package(s) from {DEFAULT_PACKAGES_FILE}")
 
     # 2. Check for custom file path via environment variable
     custom_file = os.getenv(ENV_PACKAGES_FILE)
     if custom_file:
-        custom_path = Path(custom_file)
-        if custom_path.exists():
-            logger.info(f"Found custom packages file: {custom_file}")
-            try:
-                file_purls = parse_additional_packages_file(custom_file)
-                purls.extend(file_purls)
-                logger.info(f"Loaded {len(file_purls)} package(s) from {custom_file}")
-            except Exception as e:
-                logger.error(f"Failed to parse {custom_file}: {e}")
-        else:
-            logger.warning(f"Custom packages file not found: {custom_file}")
+        file_purls = parse_additional_packages_file(custom_file)
+        purls.extend(file_purls)
+        logger.info(f"Loaded {len(file_purls)} package(s) from {custom_file}")
 
     # 3. Check for inline packages via environment variable
     inline_packages = os.getenv(ENV_PACKAGES_INLINE)
@@ -269,6 +266,7 @@ def inject_packages_into_cyclonedx(bom: Bom, purls: List[str]) -> int:
     Returns:
         Number of packages successfully injected
     """
+    existing_purls = {str(c.purl) for c in bom.components if c.purl}
     injected = 0
 
     for purl_str in purls:
@@ -278,7 +276,6 @@ def inject_packages_into_cyclonedx(bom: Bom, purls: List[str]) -> int:
             continue
 
         # Check if component with same PURL already exists
-        existing_purls = {str(c.purl) for c in bom.components if c.purl}
         if purl_str in existing_purls:
             logger.debug(f"Skipping duplicate PURL: {purl_str}")
             continue
@@ -296,6 +293,7 @@ def inject_packages_into_cyclonedx(bom: Bom, purls: List[str]) -> int:
 
         # Add to BOM
         bom.components.add(component)
+        existing_purls.add(str(purl))
         injected += 1
         logger.debug(f"Injected component: {purl.name}@{purl.version or 'unknown'}")
 
@@ -360,6 +358,7 @@ def inject_packages_into_spdx(document: Document, purls: List[str]) -> int:
             version=purl.version if purl.version else "unknown",
             download_location=SpdxNoAssertion(),
             comment=f"Injected via {SBOMIFY_SOURCE_VALUE}",
+            **_no_assertions(document.creation_info.spdx_version),
         )
 
         # Add PURL as external reference
@@ -379,7 +378,16 @@ def inject_packages_into_spdx(document: Document, purls: List[str]) -> int:
     return injected
 
 
-def create_empty_sbom(output_file: str, sbom_format: str, spec_version: str | None = None) -> str:
+def _no_assertions(spdx_version: str) -> dict[str, Any]:
+    """What SPDX 2.2 requires of every package and 2.3 made optional."""
+    if spdx_version != "SPDX-2.2":
+        return {}
+    return {field: SpdxNoAssertion() for field in ("license_concluded", "license_declared", "copyright_text")}
+
+
+def create_empty_sbom(
+    output_file: str, sbom_format: str, spec_version: str | None = None, root_name: str | None = None
+) -> str:
     """
     Create a minimal valid empty SBOM file.
 
@@ -389,7 +397,11 @@ def create_empty_sbom(output_file: str, sbom_format: str, spec_version: str | No
     Args:
         output_file: Path to write the empty SBOM
         sbom_format: Either "cyclonedx" or "spdx"
-        spec_version: Optional spec version override (e.g. "3.0.1" for SPDX 3)
+        spec_version: Spec version to write: any that serialize_cyclonedx_bom
+            writes, or SPDX 2.2, 2.3 or 3.0.1. Default: 1.6 and 2.3
+        root_name: Name of the package an SPDX document should describe; without
+            it the document describes nothing. CycloneDX needs none: the
+            overrides create its component.
 
     Returns:
         The format string ("cyclonedx" or "spdx")
@@ -404,7 +416,7 @@ def create_empty_sbom(output_file: str, sbom_format: str, spec_version: str | No
 
     if sbom_format == "cyclonedx":
         bom = Bom()
-        serialized = serialize_cyclonedx_bom(bom, DEFAULT_CYCLONEDX_VERSION)
+        serialized = serialize_cyclonedx_bom(bom, spec_version or DEFAULT_CYCLONEDX_VERSION)
         with open(output_file, "w", encoding="utf-8") as f:
             f.write(serialized)
         logger.info(f"Created empty CycloneDX SBOM: {output_file}")
@@ -413,10 +425,10 @@ def create_empty_sbom(output_file: str, sbom_format: str, spec_version: str | No
     elif sbom_format == "spdx":
         # Check if SPDX 3 is requested
         if spec_version and spec_version.startswith("3"):
-            return _create_empty_spdx3(output_file)
+            return _create_empty_spdx3(output_file, root_name)
 
         creation_info = CreationInfo(
-            spdx_version="SPDX-2.3",
+            spdx_version=f"SPDX-{spec_version or '2.3'}",
             spdx_id="SPDXRef-DOCUMENT",
             name="additional-packages-sbom",
             document_namespace=f"https://sbomify.com/additional-packages/{uuid.uuid4()}",
@@ -424,6 +436,19 @@ def create_empty_sbom(output_file: str, sbom_format: str, spec_version: str | No
             created=datetime.now(timezone.utc),
         )
         document = Document(creation_info=creation_info)
+        if root_name:
+            document.packages.append(
+                Package(
+                    spdx_id="SPDXRef-DocumentRoot",
+                    name=root_name,
+                    download_location=SpdxNoAssertion(),
+                    files_analyzed=False,
+                    **_no_assertions(creation_info.spdx_version),
+                )
+            )
+            document.relationships.append(
+                Relationship("SPDXRef-DOCUMENT", RelationshipType.DESCRIBES, "SPDXRef-DocumentRoot")
+            )
         spdx_write_file(document, output_file, validate=False)
         sanitize_spdx_json_file(output_file)
         logger.info(f"Created empty SPDX SBOM: {output_file}")
@@ -433,11 +458,12 @@ def create_empty_sbom(output_file: str, sbom_format: str, spec_version: str | No
         raise ValueError(f"Unsupported SBOM format: {sbom_format}. Must be 'cyclonedx' or 'spdx'.")
 
 
-def _create_empty_spdx3(output_file: str) -> str:
+def _create_empty_spdx3(output_file: str, root_name: str | None = None) -> str:
     """Create a minimal valid empty SPDX 3 document."""
 
     from spdx_tools.spdx3.model import SpdxDocument
     from spdx_tools.spdx3.model import Tool as Spdx3Tool
+    from spdx_tools.spdx3.model.software.package import Package as Spdx3Package
     from spdx_tools.spdx3.payload import Payload
 
     from .spdx3 import make_spdx3_creation_info, make_spdx3_spdx_id, write_spdx3_file
@@ -459,6 +485,11 @@ def _create_empty_spdx3(output_file: str) -> str:
     payload = Payload()
     payload.add_element(doc)
     payload.add_element(tool)
+    if root_name:
+        root_id = make_spdx3_spdx_id()
+        payload.add_element(Spdx3Package(spdx_id=root_id, name=root_name, creation_info=creation_info))
+        doc.element.append(root_id)
+        doc.root_element.append(root_id)
     write_spdx3_file(payload, output_file)
     logger.info(f"Created empty SPDX 3 SBOM: {output_file}")
     return "spdx"
@@ -530,6 +561,9 @@ def inject_additional_packages(sbom_file: str) -> int:
 
     Returns:
         Number of packages injected (0 if no packages to inject)
+
+    Raises:
+        Exception: If there are packages and they cannot be added
     """
     # Collect packages from all sources
     purls = get_additional_packages()
@@ -542,28 +576,19 @@ def inject_additional_packages(sbom_file: str) -> int:
 
     # Load and detect format
     sbom_path = Path(sbom_file)
-    try:
-        with open(sbom_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except FileNotFoundError:
-        logger.error(f"SBOM file not found: {sbom_file}")
-        return 0
-    except json.JSONDecodeError as e:
-        logger.error(f"Invalid JSON in SBOM file: {e}")
-        return 0
+    with open(sbom_path, "r", encoding="utf-8-sig") as f:
+        data = json.load(f)
 
     # Handle CycloneDX
     if data.get("bomFormat") == "CycloneDX":
         spec_version = data.get("specVersion")
         if not spec_version:
-            logger.error("CycloneDX SBOM missing specVersion")
-            return 0
+            raise SBOMValidationError("CycloneDX SBOM missing specVersion")
 
         try:
             bom = load_cyclonedx_bom(data)
         except Exception as e:
-            logger.error(f"Failed to parse CycloneDX SBOM: {e}")
-            return 0
+            raise SBOMValidationError(f"Failed to parse CycloneDX SBOM: {e}") from e
 
         injected = inject_packages_into_cyclonedx(bom, purls)
 
@@ -590,14 +615,12 @@ def inject_additional_packages(sbom_file: str) -> int:
     elif "spdxVersion" in data:
         spdx_version = data.get("spdxVersion")
         if not isinstance(spdx_version, str) or not spdx_version:
-            logger.error("SPDX SBOM missing or invalid spdxVersion")
-            return 0
+            raise SBOMValidationError("SPDX SBOM missing or invalid spdxVersion")
 
         try:
             document = spdx_parse_file(str(sbom_path))
         except Exception as e:
-            logger.error(f"Failed to parse SPDX SBOM: {e}")
-            return 0
+            raise SBOMValidationError(f"Failed to parse SPDX SBOM: {e}") from e
 
         injected = inject_packages_into_spdx(document, purls)
 
@@ -611,5 +634,4 @@ def inject_additional_packages(sbom_file: str) -> int:
         return injected
 
     else:
-        logger.error("Unknown SBOM format - cannot inject additional packages")
-        return 0
+        raise SBOMValidationError("Unknown SBOM format - cannot inject additional packages")

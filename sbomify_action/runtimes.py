@@ -40,6 +40,7 @@ import hashlib
 import os
 import platform
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -55,7 +56,9 @@ from typing import Any, TypeVar
 
 import requests
 
+from ._runtime.child_env import child_environment
 from .exceptions import SBOMGenerationError
+from .http_client import github_auth_headers
 from .logging_config import logger
 from .tool_manifest import STAGE_RUNTIME, TOOLS_RELEASE, Bundle, bundle_for, tools_for_stage
 
@@ -129,6 +132,8 @@ class Asset:
     algorithm: str
     digest: str
     attestation: str | None = None
+    #: The sbom-tools release that the attestation has to be for.
+    release: str = TOOLS_RELEASE
 
 
 @dataclass(frozen=True)
@@ -283,7 +288,6 @@ def cache_root() -> Path:
         candidates.append(Path(xdg) / "sbomify" / "runtimes")
     if home := os.environ.get("HOME"):
         candidates.append(Path(home) / ".cache" / "sbomify" / "runtimes")
-    candidates.append(Path(tempfile.gettempdir()) / "sbomify-runtimes")
 
     for candidate in candidates:
         try:
@@ -295,7 +299,21 @@ def cache_root() -> Path:
         except OSError:
             continue
 
-    raise SBOMGenerationError("No writable directory for tool runtimes. Set SBOMIFY_TOOL_CACHE to a writable path.")
+    # Anybody on the host could have made this one, and we run what is in it.
+    own = Path(tempfile.gettempdir()) / f"sbomify-runtimes-{os.getuid()}"
+    try:
+        own.mkdir(mode=0o700, exist_ok=True)
+        found = own.lstat()
+    except OSError as exc:
+        raise SBOMGenerationError(
+            "No writable directory for tool runtimes. Set SBOMIFY_TOOL_CACHE to a writable path."
+        ) from exc
+    if not stat.S_ISDIR(found.st_mode) or found.st_uid != os.getuid() or found.st_mode & 0o022:
+        raise SBOMGenerationError(
+            f"Not using {own} for tool runtimes, because other users can change what is in it. "
+            "Delete it, or set SBOMIFY_TOOL_CACHE to a directory of your own."
+        )
+    return own
 
 
 def _human(size: float) -> str:
@@ -371,13 +389,7 @@ class _Progress:
             self._bar.stop()
 
 
-#: Who must have signed our own tool builds. The certificate binds the
-#: artifact to a workflow file and a ref, so a binary built by any other
-#: workflow -- or from a fork, or a branch that is not master -- fails.
 _ATTESTATION_OIDC_ISSUER = "https://token.actions.githubusercontent.com"
-_ATTESTATION_IDENTITY = (
-    r"^https://github\.com/sbomify/sbom-tools/\.github/workflows/build\.yml@refs/(heads/master|tags/.+)$"
-)
 #: cosign v3 validates --type against the predicate type.
 #: actions/attest-build-provenance emits https://slsa.dev/provenance/v1,
 #: which cosign aliases to "slsaprovenance1". The --new-bundle-format flag
@@ -392,6 +404,18 @@ _ATTESTATION_TIMEOUT = 60
 #: limit exists to stop an attacker feeding a verifier something enormous,
 #: and 1GiB is comfortably above the largest bundle we publish.
 _ATTESTATION_MAX_BLOB = str(1024 * 1024 * 1024)
+
+
+def _attestation_identity(release: str) -> str:
+    """Who must have signed our own tool builds.
+
+    The certificate binds the artifact to a workflow file and a ref, so a binary
+    built by any other workflow -- or from a fork, or a branch that is not
+    master -- fails. So does a genuine build of another release: a cut release
+    is built from its own tag, and the rolling one from master.
+    """
+    ref = "heads/master" if release == TOOLS_RELEASE else f"tags/{release}"
+    return f"https://github.com/sbomify/sbom-tools/.github/workflows/build.yml@refs/{ref}"
 
 
 def _is_transient(exc: requests.RequestException) -> bool:
@@ -434,12 +458,12 @@ def _with_retries(attempt: Callable[[], _T], what: str) -> _T:
     raise AssertionError("unreachable")  # pragma: no cover
 
 
-def _verify_attestation(artifact: Path, bundle_url: str, label: str) -> None:
+def _verify_attestation(artifact: Path, bundle_url: str, label: str, release: str) -> None:
     """Check that ``artifact`` was built by our own workflow.
 
     The digest pin already proves the bytes are the ones we recorded. This
     proves something the digest cannot: that those bytes came out of
-    build-tools.yml, from this repository, on master or a tag. A digest is
+    the build workflow of sbom-tools, for the release we asked for. A digest is
     only ever as trustworthy as the file it is written in, so an attacker who
     can edit tools.toml can change the URL and the digest together. They
     cannot produce a Sigstore certificate naming our workflow.
@@ -481,14 +505,14 @@ def _verify_attestation(artifact: Path, bundle_url: str, label: str) -> None:
             str(bundle),
             "--type",
             _ATTESTATION_PREDICATE_TYPE,
-            "--certificate-identity-regexp",
-            _ATTESTATION_IDENTITY,
+            "--certificate-identity",
+            _attestation_identity(release),
             "--certificate-oidc-issuer",
             _ATTESTATION_OIDC_ISSUER,
             str(artifact),
         ]
         try:
-            environment = {**os.environ, "COSIGN_MAX_ATTACHMENT_SIZE": _ATTESTATION_MAX_BLOB}
+            environment = {**child_environment(), "COSIGN_MAX_ATTACHMENT_SIZE": _ATTESTATION_MAX_BLOB}
             result = subprocess.run(  # noqa: S603
                 cmd, capture_output=True, text=True, timeout=_ATTESTATION_TIMEOUT, env=environment
             )
@@ -574,7 +598,7 @@ def _download_verified(asset: Asset, dest: Path) -> None:
         )
     if asset.attestation:
         try:
-            _verify_attestation(scratch, asset.attestation, name)
+            _verify_attestation(scratch, asset.attestation, name, asset.release)
         except Exception:
             # Never leave an unverified artifact where a later run could
             # mistake it for a good one.
@@ -762,13 +786,11 @@ def _bundle_file_lock(name: str) -> Iterator[None]:
     try:
         root.mkdir(parents=True, exist_ok=True)
         # O_NOFOLLOW and no truncation, because the cache is not always a
-        # directory we own: cache_root() falls back to a world-writable
-        # tempdir when there is no HOME to write to, which is the normal case
-        # for a container running as an unprivileged uid. Opening with "w"
-        # there would let anyone who can create .bundle-<name>.lock as a
-        # symlink have us truncate whatever it points at. The file's contents
-        # are never read -- flock only needs a descriptor -- so there is
-        # nothing to gain from truncating it either.
+        # directory we own: SBOMIFY_TOOL_CACHE can name one that is shared.
+        # Opening with "w" there would let anyone who can create
+        # .bundle-<name>.lock as a symlink have us truncate whatever it points
+        # at. The file's contents are never read -- flock only needs a
+        # descriptor -- so there is nothing to gain from truncating it either.
         fd = os.open(root / f".bundle-{name}.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o644)
     except OSError:
         yield
@@ -897,12 +919,6 @@ def _is_missing(exc: BaseException) -> bool:
     return False
 
 
-def _github_auth_headers() -> dict[str, str]:
-    """An Authorization header when a token is available, for the 5000/hour API limit."""
-    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
-    return {"Authorization": f"Bearer {token}"} if token else {}
-
-
 def _fallback_release(bundle: Bundle, arch: str) -> str | None:
     """The newest release before the pinned one that has this bundle in full.
 
@@ -921,7 +937,7 @@ def _fallback_release(bundle: Bundle, arch: str) -> str | None:
         response = requests.get(
             _BUNDLE_RELEASES_API,
             params={"per_page": _FALLBACK_RELEASES_TO_CHECK},
-            headers={"Accept": "application/vnd.github+json", **_github_auth_headers()},
+            headers={"Accept": "application/vnd.github+json", **github_auth_headers()},
             timeout=(_CONNECT_TIMEOUT, _CONNECT_TIMEOUT),
         )
         response.raise_for_status()
@@ -931,12 +947,13 @@ def _fallback_release(bundle: Bundle, arch: str) -> str | None:
         return None
 
     # Newest first. Only releases older than the pin are candidates: falling
-    # forward would run a toolchain this action was never tested against. The
-    # rolling pre-release is not in the cut sequence, so with it pinned every
-    # cut release is older.
-    tags = [r.get("tag_name") for r in releases]
-    candidates = releases[tags.index(bundle.release) + 1 :] if bundle.release in tags else releases
-    for release in candidates:
+    # forward would run a toolchain this action was never tested against, and a
+    # pin that is not listed is older than all of these. The rolling
+    # pre-release is newer than any of them, wherever it is listed.
+    if bundle.release != TOOLS_RELEASE:
+        tags = [r.get("tag_name") for r in releases]
+        releases = releases[tags.index(bundle.release) + 1 :] if bundle.release in tags else []
+    for release in releases:
         if release.get("draft") or release.get("prerelease"):
             continue
         uploaded = {a.get("name") for a in release.get("assets") or [] if a.get("state", "uploaded") == "uploaded"}
@@ -952,6 +969,7 @@ def _download_bundle_archive(bundle: Bundle, arch: str, archive: Path) -> None:
         algorithm="none",
         digest="",
         attestation=bundle.attestation_url(arch),
+        release=bundle.release,
     )
     delays = _ROLLING_MISMATCH_DELAYS if bundle.release == TOOLS_RELEASE else ()
     for attempt, delay in enumerate((*delays, None), start=1):
@@ -993,6 +1011,8 @@ def _materialize_bundle(bundle: Bundle, arch: str) -> Path:
         with tarfile.open(archive) as tar:
             for member in tar.getmembers():
                 _reject_traversal(member.name)
+            # As in _extract. It is the default from Python 3.14 on.
+            tar.extraction_filter = getattr(tarfile, "data_filter", None)
             tar.extractall(unpacked)  # noqa: S202 - every member checked above
         archive.unlink()
         (unpacked / _READY).write_text(f"{bundle.name} {bundle.release} {arch}\n", encoding="utf-8")

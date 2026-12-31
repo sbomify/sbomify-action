@@ -15,7 +15,10 @@ from pathlib import Path
 import pytest
 
 from sbomify_action._generation.result import GenerationResult
+from sbomify_action._upload.result import UploadResult
 from sbomify_action.cli.main import build_config, run_pipeline
+from sbomify_action.exceptions import SBOMValidationError
+from sbomify_action.serialization import get_spdx_json_root_package
 
 #: The module, not the click command `sbomify_action.cli` re-exports as `main`.
 cli_main = sys.modules["sbomify_action.cli.main"]
@@ -144,7 +147,7 @@ def test_overrides_land_on_the_described_package(tmp_path, monkeypatch, spdx_ver
 
 
 def run_on_additional_packages(tmp_path: Path, monkeypatch, spec_version: str | None = None) -> dict:
-    """An SBOM built only from ADDITIONAL_PACKAGES, which describes nothing."""
+    """An SBOM built only from ADDITIONAL_PACKAGES, by a generator of our own."""
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("ADDITIONAL_PACKAGES", "pkg:pypi/requests@2.32.0")
     config = build_config(
@@ -163,10 +166,16 @@ def run_on_additional_packages(tmp_path: Path, monkeypatch, spec_version: str | 
 
 
 def test_additional_packages_alone_are_not_renamed(tmp_path, monkeypatch):
-    """The first injected package is a dependency like any other."""
+    """The first injected package is a dependency like any other. The values go
+    to the package the document describes."""
     result = run_on_additional_packages(tmp_path, monkeypatch)
 
-    [requests] = result["packages"]
+    packages = by_id(result)
+    root = packages.pop("SPDXRef-DocumentRoot")
+    assert (root["name"], root["versionInfo"], purls(root)) == (NAME, VERSION, [PURL])
+    assert get_spdx_json_root_package(result) == root
+
+    [requests] = packages.values()
     assert (requests["name"], requests["versionInfo"], purls(requests)) == (
         "requests",
         "2.32.0",
@@ -178,14 +187,52 @@ def test_additional_packages_alone_are_not_renamed(tmp_path, monkeypatch):
 def test_additional_packages_alone_are_not_renamed_in_spdx3(tmp_path, monkeypatch):
     result = run_on_additional_packages(tmp_path, monkeypatch, spec_version="3.0.1")
 
-    [requests] = [e for e in result["@graph"] if e.get("type") == "software_Package"]
-    assert (requests["name"], requests["software_packageVersion"], requests["software_packageUrl"]) == (
-        "requests",
-        "2.32.0",
-        "pkg:pypi/requests@2.32.0",
-    )
     [document] = [e for e in result["@graph"] if e.get("type") == "SpdxDocument"]
     assert document["name"] == NAME
+    packages = spdx3_packages(result)
+    [root_id] = document["rootElement"]
+    assert packages.pop(root_id) == (NAME, VERSION, PURL)
+    assert list(packages.values()) == [("requests", "2.32.0", "pkg:pypi/requests@2.32.0")]
+
+
+def test_additional_packages_alone_describe_nothing_without_a_version_or_purl(tmp_path, monkeypatch):
+    """The package exists to carry the values that were asked for, and only then."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ADDITIONAL_PACKAGES", "pkg:pypi/requests@2.32.0")
+    run_pipeline(
+        build_config(
+            lock_file="none",
+            sbom_format="spdx",
+            upload=False,
+            augment=False,
+            component_name=NAME,
+            output_file="out.spdx.json",
+        )
+    )
+
+    result = json.loads((tmp_path / "out.spdx.json").read_text())
+    assert [p["name"] for p in result["packages"]] == ["requests"]
+
+
+@pytest.mark.parametrize("augment", [False, True], ids=["augment-off", "augment-on"])
+def test_a_package_can_name_itself_the_root(tmp_path, monkeypatch, augment):
+    """DESCRIBED_BY is DESCRIBES read from the other end, and sbomify reads both."""
+    document = syft_uv_lock()
+    document["relationships"][-1] = {
+        "spdxElementId": ROOT,
+        "relatedSpdxElement": "SPDXRef-DOCUMENT",
+        "relationshipType": "DESCRIBED_BY",
+    }
+    # Not said to the document, so it makes no root.
+    document["relationships"].insert(
+        0, {"spdxElementId": ARROW, "relatedSpdxElement": ATTRS, "relationshipType": "DESCRIBED_BY"}
+    )
+
+    packages = by_id(run_on_uv_lock(tmp_path, monkeypatch, document, augment=augment))
+
+    assert (packages[ROOT]["versionInfo"], purls(packages[ROOT])) == (VERSION, [PURL])
+    assert (packages[ROOT]["name"] == NAME) == augment
+    assert (packages[ARROW]["name"], packages[ARROW]["versionInfo"]) == ("arrow", "1.4.0")
 
 
 # ---------------------------------------------------------------------------
@@ -241,7 +288,7 @@ def test_with_several_described_packages_the_first_is_the_root(tmp_path):
         pytest.param("SPDXRef-Package-not-in-this-document", id="a-dangling-reference"),
     ],
 )
-def test_without_a_described_package_no_package_is_touched(tmp_path, caplog, describes):
+def test_without_a_described_package_the_overrides_are_refused(tmp_path, describes):
     document = syft_uv_lock()
     document["relationships"] = document["relationships"][:-1]
     if describes:
@@ -249,8 +296,100 @@ def test_without_a_described_package_no_package_is_touched(tmp_path, caplog, des
             {"spdxElementId": "SPDXRef-DOCUMENT", "relatedSpdxElement": describes, "relationshipType": "DESCRIBES"}
         )
 
-    assert apply_overrides(tmp_path, document)["packages"] == document["packages"]
-    assert "describes no package" in caplog.text
+    path = tmp_path / "sbom.spdx.json"
+    path.write_text(json.dumps(document))
+    for apply, name in (
+        (cli_main._apply_sbom_version_override, "COMPONENT_VERSION"),
+        (cli_main._apply_sbom_purl_override, "COMPONENT_PURL"),
+    ):
+        with pytest.raises(SBOMValidationError, match=f"{name} .*describes no package"):
+            apply(str(path), Cfg())
+    assert json.loads(path.read_text()) == document
+
+
+CYCLONEDX = {
+    "bomFormat": "CycloneDX",
+    "specVersion": "1.6",
+    "version": 1,
+    "metadata": {"component": {"type": "application", "name": "old", "version": "0.0.1"}},
+    "components": [],
+}
+
+
+@pytest.fixture
+def uploads(tmp_path, monkeypatch) -> list[dict]:
+    """The documents a run uploads."""
+    monkeypatch.chdir(tmp_path)
+    uploaded: list[dict] = []
+
+    def upload(sbom_file, **_kwargs):
+        uploaded.append(json.loads(Path(sbom_file).read_text()))
+        return UploadResult.success_result("sbomify", sbom_id="sbom-1")
+
+    monkeypatch.setattr(cli_main, "upload_sbom", upload)
+    return uploaded
+
+
+def run_on_sbom_file(content: bytes, **overrides) -> None:
+    Path("in.json").write_bytes(content)
+    config = build_config(
+        sbom_file="in.json",
+        token="token",
+        component_id="component-1",
+        augment=False,
+        enrich=False,
+        output_file="out.json",
+        **overrides,
+    )
+    run_pipeline(config)
+
+
+@pytest.mark.parametrize(
+    "overrides", [{"component_version": VERSION}, {"component_purl": PURL}], ids=["version", "purl"]
+)
+def test_an_override_that_cannot_be_applied_stops_the_upload(uploads, overrides):
+    """It was a warning, and the SBOM went up under the version it came with."""
+    document = syft_uv_lock()
+    document["relationships"] = document["relationships"][:-1]
+
+    with pytest.raises(SystemExit) as stopped:
+        run_on_sbom_file(json.dumps(document).encode(), **overrides)
+
+    assert stopped.value.code == 1
+    assert not uploads
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [{"component_version": VERSION}, {"component_name": NAME}, {"component_purl": PURL}],
+    ids=["version", "name", "purl"],
+)
+def test_an_override_whose_document_cannot_be_written_stops_the_upload(uploads, monkeypatch, overrides):
+    def refuse(*_args):
+        raise ValueError("cannot be written")
+
+    monkeypatch.setattr(cli_main, "serialize_cyclonedx_bom", refuse)
+
+    with pytest.raises(SystemExit) as stopped:
+        run_on_sbom_file(json.dumps(CYCLONEDX).encode(), **overrides)
+
+    assert stopped.value.code == 1
+    assert not uploads
+
+
+def test_overrides_are_applied_to_a_file_with_a_byte_order_mark(uploads):
+    """Such a file is accepted as input, so the overrides have to read it too."""
+    run_on_sbom_file(b"\xef\xbb\xbf" + json.dumps(CYCLONEDX).encode(), component_version=VERSION)
+
+    [uploaded] = uploads
+    assert uploaded["metadata"]["component"]["version"] == VERSION
+
+
+def test_an_invalid_component_purl_is_a_configuration_error():
+    """Before anything is generated."""
+    with pytest.raises(SystemExit) as stopped:
+        build_config(lock_file="uv.lock", upload=False, component_purl="sbomify-action")
+    assert stopped.value.code == 1
 
 
 # ---------------------------------------------------------------------------
@@ -339,9 +478,17 @@ def test_spdx3_overrides_land_on_the_root_element(tmp_path, described):
     path.write_text(json.dumps(document))
 
     config = Cfg()
-    cli_main._apply_sbom_version_override(str(path), config)
-    cli_main._apply_sbom_name_override(str(path), config)
-    cli_main._apply_sbom_purl_override(str(path), config)
+    for apply in (
+        cli_main._apply_sbom_version_override,
+        cli_main._apply_sbom_name_override,
+        cli_main._apply_sbom_purl_override,
+    ):
+        # The document takes the name either way; the rest needs a root.
+        if described or apply is cli_main._apply_sbom_name_override:
+            apply(str(path), config)
+        else:
+            with pytest.raises(SBOMValidationError, match="has no root package"):
+                apply(str(path), config)
 
     result = json.loads(path.read_text())
     packages = spdx3_packages(result)

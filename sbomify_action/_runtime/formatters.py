@@ -10,6 +10,8 @@ console is fetched lazily inside method bodies instead.
 
 from typing import Any
 
+from .output_guard import send_command
+
 
 def _rich_console() -> Any:
     """Return the shared Rich console.
@@ -85,6 +87,20 @@ class PlainFormatter:
         console.print(f"[bold red]{message}[/bold red]", justify="center")
 
 
+def _escape_data(value: str) -> str:
+    """Encode a command's message the way GitHub's own toolkit does.
+
+    Without it a message with a line break ends the command early and starts a
+    new line, which the runner reads for commands again.
+    """
+    return value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def _escape_property(value: str) -> str:
+    """Encode a command property, where ``:`` and ``,`` are separators too."""
+    return _escape_data(value).replace(":", "%3A").replace(",", "%2C")
+
+
 class GitHubActionsFormatter:
     """GitHub Actions workflow commands.
 
@@ -100,11 +116,11 @@ class GitHubActionsFormatter:
 
     def group_start(self, title: str) -> None:
         """Open a collapsible job-log group."""
-        print(f"::group::{title}")
+        send_command(f"::group::{_escape_data(title)}")
 
     def group_end(self) -> None:
         """Close the current job-log group."""
-        print("::endgroup::")
+        send_command("::endgroup::")
 
     def step_header(self, title: str) -> None:
         """Open a group and echo the step title inside it."""
@@ -115,26 +131,21 @@ class GitHubActionsFormatter:
         """Close the step's group."""
         self.group_end()
 
+    def _annotate(self, kind: str, message: str, title: str | None) -> None:
+        properties = f" title={_escape_property(title)}" if title else ""
+        send_command(f"::{kind}{properties}::{_escape_data(message)}")
+
     def warning(self, message: str, title: str | None = None) -> None:
         """Emit a warning annotation."""
-        if title:
-            print(f"::warning title={title}::{message}")
-        else:
-            print(f"::warning::{message}")
+        self._annotate("warning", message, title)
 
     def error(self, message: str, title: str | None = None) -> None:
         """Emit an error annotation."""
-        if title:
-            print(f"::error title={title}::{message}")
-        else:
-            print(f"::error::{message}")
+        self._annotate("error", message, title)
 
     def notice(self, message: str, title: str | None = None) -> None:
         """Emit a notice annotation."""
-        if title:
-            print(f"::notice title={title}::{message}")
-        else:
-            print(f"::notice::{message}")
+        self._annotate("notice", message, title)
 
     def final_success(self) -> None:
         """Print a one-line success message (rules waste space in a job log)."""

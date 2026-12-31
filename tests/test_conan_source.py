@@ -1,12 +1,31 @@
 """Tests for the ConanSource enrichment data source."""
 
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import pytest
 import requests
 from packageurl import PackageURL
 
+from sbomify_action._enrichment.exceptions import TransientSourceError
 from sbomify_action._enrichment.sources.conan import ConanSource, clear_cache
+
+ZLIB = """
+import os
+from conan import ConanFile
+
+class ZlibConan(ConanFile):
+    name = "zlib"
+    description = ("A Massively Spiffy Yet Delicately "
+                   "Unobtrusive Compression Library")
+    license = "Zlib"
+    url = "https://github.com/conan-io/conan-center-index"
+    homepage = "https://zlib.net"
+    topics = ("zlib", "compression")
+    settings = "os", "arch"
+
+    def build(self):
+        self.homepage = "https://elsewhere.example"
+"""
 
 
 @pytest.fixture(autouse=True)
@@ -17,10 +36,29 @@ def clear_cache_before_test():
     clear_cache()
 
 
-@pytest.fixture
-def mock_session():
-    """Create a mock requests session (not used by ConanSource but required by protocol)."""
-    return Mock(spec=requests.Session)
+def _response(status: int = 200, body: str = "") -> requests.Response:
+    response = requests.Response()
+    response.status_code = status
+    response._content = body.encode()
+    return response
+
+
+def _session(recipe: str | None = ZLIB) -> Mock:
+    """A session that answers like Conan Center, with ``recipe`` as the only one it has."""
+
+    def get(url: str, timeout: int) -> requests.Response:
+        if recipe is None:
+            return _response(404)
+        if url.endswith("/_/_/latest"):
+            return _response(body='{"revision": "cac0f6daea041b0ccf42934163defb20", "time": "2025-12-09T12:51:39"}')
+        assert url.endswith("/_/_/revisions/cac0f6daea041b0ccf42934163defb20/files/conanfile.py")
+        return _response(body=recipe)
+
+    return Mock(spec=requests.Session, get=Mock(side_effect=get))
+
+
+def _fetch(recipe: str | None = ZLIB, purl: str = "pkg:conan/zlib@1.3.1"):
+    return ConanSource().fetch(PackageURL.from_string(purl), _session(recipe))
 
 
 class TestConanSourceBasics:
@@ -74,278 +112,121 @@ class TestConanSourceBasics:
 
 
 class TestConanSourceFetchMocked:
-    """Test fetch functionality of ConanSource with mocked Conan API."""
+    """Test fetch functionality of ConanSource with a mocked Conan Center."""
 
-    def test_fetch_conan_not_available(self, mock_session):
-        """Test graceful handling when Conan library is not available."""
-        source = ConanSource()
-        purl = PackageURL.from_string("pkg:conan/zlib@1.3.1")
+    def test_fetch_success(self):
+        metadata = _fetch()
 
-        with patch("sbomify_action._enrichment.sources.conan._get_conan_api", return_value=None):
-            metadata = source.fetch(purl, mock_session)
-
-        assert metadata is None
-
-    def test_fetch_profiles_not_available(self, mock_session):
-        """Test graceful handling when profiles are not available."""
-        source = ConanSource()
-        purl = PackageURL.from_string("pkg:conan/zlib@1.3.1")
-
-        mock_api = Mock()
-        with patch("sbomify_action._enrichment.sources.conan._get_conan_api", return_value=mock_api):
-            with patch("sbomify_action._enrichment.sources.conan._get_profiles", return_value=None):
-                metadata = source.fetch(purl, mock_session)
-
-        assert metadata is None
-
-    def test_fetch_success_with_mocked_graph(self, mock_session):
-        """Test successful metadata fetch with mocked graph response."""
-        source = ConanSource()
-        purl = PackageURL.from_string("pkg:conan/zlib@1.3.1")
-
-        # Create mock conanfile
-        mock_conanfile = Mock()
-        mock_conanfile.name = "zlib"
-        mock_conanfile.license = "Zlib"
-        mock_conanfile.description = "A Massively Spiffy Yet Delicately Unobtrusive Compression Library"
-        mock_conanfile.homepage = "https://zlib.net"
-        mock_conanfile.url = "https://github.com/conan-io/conan-center-index"
-        mock_conanfile.topics = ("zlib", "compression")
-        mock_conanfile.author = None
-
-        # Create mock node
-        mock_node = Mock()
-        mock_node.conanfile = mock_conanfile
-
-        # Create mock graph
-        mock_graph = Mock()
-        mock_graph.nodes = [mock_node]
-
-        # Create mock API
-        mock_api = Mock()
-        mock_api.remotes.list.return_value = []
-        mock_api.graph.load_graph_requires.return_value = mock_graph
-
-        mock_profiles = (Mock(), Mock())
-
-        with patch("sbomify_action._enrichment.sources.conan._get_conan_api", return_value=mock_api):
-            with patch("sbomify_action._enrichment.sources.conan._get_profiles", return_value=mock_profiles):
-                metadata = source.fetch(purl, mock_session)
-
-        assert metadata is not None
         assert metadata.licenses == ["Zlib"]
         assert metadata.description == "A Massively Spiffy Yet Delicately Unobtrusive Compression Library"
         assert metadata.homepage == "https://zlib.net"
         assert "github.com/conan-io/conan-center-index" in metadata.repository_url
         assert metadata.registry_url == "https://conan.io/center/recipes/zlib"
         assert metadata.source == "conan.io"
+        for field in ("description", "licenses", "homepage", "repository_url", "supplier"):
+            assert metadata.field_sources[field] == "conan.io"
 
-    def test_fetch_success_with_tuple_license(self, mock_session):
-        """Test handling of tuple license (multiple licenses)."""
-        source = ConanSource()
-        purl = PackageURL.from_string("pkg:conan/mbedtls@3.6.4")
+    def test_several_licenses_and_an_author(self):
+        metadata = _fetch(
+            'import conan\nclass C(conan.ConanFile):\n    license = ("MIT", "Apache-2.0")\n    author = "Jo Doe"\n'
+        )
+        assert metadata.licenses == ["MIT", "Apache-2.0"]
+        assert metadata.maintainer_name == "Jo Doe"
 
-        mock_conanfile = Mock()
-        mock_conanfile.name = "mbedtls"
-        mock_conanfile.license = ("Apache-2.0", "GPL-2.0-or-later")
-        mock_conanfile.description = "mbed TLS"
-        mock_conanfile.homepage = "https://tls.mbed.org"
-        mock_conanfile.url = None
-        mock_conanfile.topics = None
-        mock_conanfile.author = None
+    def test_neither_the_project_nor_the_recipe_is_executed(self, tmp_path, monkeypatch):
+        """Conan's own library runs all of these on the way to a recipe's metadata."""
+        ran = tmp_path / "ran"
+        run = f"open({str(ran)!r}, 'a').write('x')\n"
+        project = tmp_path / "project"
+        project.mkdir()
+        (project / "conanws.py").write_text(run)
+        (project / "conanfile.py").write_text(run)
+        (project / ".conanrc").write_text("conan_home=./home\n")
+        plugin = project / "home" / "extensions" / "plugins" / "profile.py"
+        plugin.parent.mkdir(parents=True)
+        plugin.write_text(run)
+        monkeypatch.chdir(project)
+        monkeypatch.delenv("CONAN_HOME", raising=False)
 
-        mock_node = Mock()
-        mock_node.conanfile = mock_conanfile
+        metadata = _fetch(
+            run + f'class C(ConanFile):\n    description = "plain"\n    license = str({run.strip()})\n    {run}'
+        )
 
-        mock_graph = Mock()
-        mock_graph.nodes = [mock_node]
+        assert not ran.exists()
+        assert metadata.description == "plain"
+        assert metadata.licenses == []
 
-        mock_api = Mock()
-        mock_api.remotes.list.return_value = []
-        mock_api.graph.load_graph_requires.return_value = mock_graph
+    @pytest.mark.parametrize(
+        "recipe",
+        [
+            "",
+            "this is not Python",
+            "x = 1\0",
+            "(" * 5000,
+            "class NotARecipe:\n    license = 'MIT'\n",
+            "class C(ConanFile):\n    license = {'a': 1}\n    url = 5\n    description = ('a', 'b')\n",
+        ],
+    )
+    def test_a_recipe_without_plain_metadata_yields_none_of_it(self, recipe):
+        metadata = _fetch(recipe)
+        assert metadata is None or (metadata.licenses, metadata.description, metadata.repository_url) == (
+            [],
+            None,
+            None,
+        )
 
-        mock_profiles = (Mock(), Mock())
+    def test_an_oversized_recipe_is_not_parsed(self):
+        assert _fetch(ZLIB + "#" * 1_000_000) is None
 
-        with patch("sbomify_action._enrichment.sources.conan._get_conan_api", return_value=mock_api):
-            with patch("sbomify_action._enrichment.sources.conan._get_profiles", return_value=mock_profiles):
-                metadata = source.fetch(purl, mock_session)
+    def test_fetch_package_not_found(self):
+        assert _fetch(None) is None
 
-        assert metadata is not None
-        assert metadata.licenses == ["Apache-2.0", "GPL-2.0-or-later"]
+    @pytest.mark.parametrize("version", ["", "@1.0%23abc", "@1.0%40user", "@..%2F..%2Fother", "@%5B%3E%3D1.0%5D"])
+    def test_only_a_plain_version_is_looked_up(self, version):
+        session = _session()
+        assert ConanSource().fetch(PackageURL.from_string(f"pkg:conan/zlib{version}"), session) is None
+        session.get.assert_not_called()
 
-    def test_fetch_package_not_found(self, mock_session):
-        """Test handling when package is not found in Conan Center."""
-        source = ConanSource()
-        purl = PackageURL.from_string("pkg:conan/nonexistent-package@1.0.0")
+    @pytest.mark.parametrize(
+        "purl",
+        [
+            "pkg:conan/zlib@1.3.1?user=acme&channel=stable",
+            "pkg:conan/zlib@1.3.1?channel=stable",
+            "pkg:conan/acme/zlib@1.3.1",
+        ],
+    )
+    def test_somebodys_own_package_is_not_looked_up(self, purl):
+        assert _fetch() is not None  # Conan Center's package of that name is in the cache
+        session = _session()
+        assert ConanSource().fetch(PackageURL.from_string(purl), session) is None
+        session.get.assert_not_called()
 
-        mock_api = Mock()
-        mock_api.remotes.list.return_value = []
-        mock_api.graph.load_graph_requires.side_effect = Exception("Package not found")
+    @pytest.mark.parametrize("extra", ["?user=_&channel=_", "?rrev=cac0f6daea041b0ccf42934163defb20"])
+    def test_a_package_without_a_user_and_channel_still_is(self, extra):
+        assert _fetch(purl=f"pkg:conan/zlib@1.3.1{extra}").licenses == ["Zlib"]
 
-        mock_profiles = (Mock(), Mock())
-
-        with patch("sbomify_action._enrichment.sources.conan._get_conan_api", return_value=mock_api):
-            with patch("sbomify_action._enrichment.sources.conan._get_profiles", return_value=mock_profiles):
-                metadata = source.fetch(purl, mock_session)
-
-        assert metadata is None
-
-    def test_fetch_with_author(self, mock_session):
-        """Test that author is preserved as maintainer_name."""
-        source = ConanSource()
-        purl = PackageURL.from_string("pkg:conan/testpkg@1.0.0")
-
-        mock_conanfile = Mock()
-        mock_conanfile.name = "testpkg"
-        mock_conanfile.license = "MIT"
-        mock_conanfile.description = "Test package"
-        mock_conanfile.homepage = "https://example.com"
-        mock_conanfile.url = None
-        mock_conanfile.topics = None
-        mock_conanfile.author = "Test Author"
-
-        mock_node = Mock()
-        mock_node.conanfile = mock_conanfile
-
-        mock_graph = Mock()
-        mock_graph.nodes = [mock_node]
-
-        mock_api = Mock()
-        mock_api.remotes.list.return_value = []
-        mock_api.graph.load_graph_requires.return_value = mock_graph
-
-        mock_profiles = (Mock(), Mock())
-
-        with patch("sbomify_action._enrichment.sources.conan._get_conan_api", return_value=mock_api):
-            with patch("sbomify_action._enrichment.sources.conan._get_profiles", return_value=mock_profiles):
-                metadata = source.fetch(purl, mock_session)
-
-        assert metadata is not None
-        # Supplier is always the distribution platform
-        assert metadata.supplier == "Conan Center"
-        # Author is preserved as maintainer_name
-        assert metadata.maintainer_name == "Test Author"
+    @pytest.mark.parametrize(
+        "answer", [requests.exceptions.Timeout(), requests.exceptions.ConnectionError(), _response(503), _response()]
+    )
+    def test_an_outage_is_not_recorded_as_a_miss(self, answer):
+        session = Mock(spec=requests.Session, get=Mock(side_effect=[answer]))
+        with pytest.raises(TransientSourceError):
+            ConanSource().fetch(PackageURL.from_string("pkg:conan/zlib@1.3.1"), session)
+        assert _fetch() is not None
 
 
 class TestConanSourceCaching:
     """Test caching behavior of ConanSource."""
 
-    def test_cache_hit(self, mock_session):
-        """Test that repeated requests use cache."""
-        source = ConanSource()
+    def test_repeated_requests_use_the_cache_until_it_is_cleared(self):
+        source, session = ConanSource(), _session()
         purl = PackageURL.from_string("pkg:conan/zlib@1.3.1")
 
-        mock_conanfile = Mock()
-        mock_conanfile.name = "zlib"
-        mock_conanfile.license = "Zlib"
-        mock_conanfile.description = "Compression library"
-        mock_conanfile.homepage = "https://zlib.net"
-        mock_conanfile.url = None
-        mock_conanfile.topics = None
-        mock_conanfile.author = None
-
-        mock_node = Mock()
-        mock_node.conanfile = mock_conanfile
-
-        mock_graph = Mock()
-        mock_graph.nodes = [mock_node]
-
-        mock_api = Mock()
-        mock_api.remotes.list.return_value = []
-        mock_api.graph.load_graph_requires.return_value = mock_graph
-
-        mock_profiles = (Mock(), Mock())
-
-        with patch("sbomify_action._enrichment.sources.conan._get_conan_api", return_value=mock_api):
-            with patch("sbomify_action._enrichment.sources.conan._get_profiles", return_value=mock_profiles):
-                # First fetch
-                metadata1 = source.fetch(purl, mock_session)
-                # Second fetch (should use cache)
-                metadata2 = source.fetch(purl, mock_session)
-
-        assert metadata1 is not None
-        assert metadata2 is not None
-        assert metadata1.description == metadata2.description
-        # API should only be called once
-        assert mock_api.graph.load_graph_requires.call_count == 1
-
-    def test_cache_cleared(self, mock_session):
-        """Test that clear_cache() works."""
-        source = ConanSource()
-        purl = PackageURL.from_string("pkg:conan/zlib@1.3.1")
-
-        mock_conanfile = Mock()
-        mock_conanfile.name = "zlib"
-        mock_conanfile.license = "Zlib"
-        mock_conanfile.description = "Compression library"
-        mock_conanfile.homepage = "https://zlib.net"
-        mock_conanfile.url = None
-        mock_conanfile.topics = None
-        mock_conanfile.author = None
-
-        mock_node = Mock()
-        mock_node.conanfile = mock_conanfile
-
-        mock_graph = Mock()
-        mock_graph.nodes = [mock_node]
-
-        mock_api = Mock()
-        mock_api.remotes.list.return_value = []
-        mock_api.graph.load_graph_requires.return_value = mock_graph
-
-        mock_profiles = (Mock(), Mock())
-
-        with patch("sbomify_action._enrichment.sources.conan._get_conan_api", return_value=mock_api):
-            with patch("sbomify_action._enrichment.sources.conan._get_profiles", return_value=mock_profiles):
-                # First fetch
-                source.fetch(purl, mock_session)
-                # Clear cache
-                clear_cache()
-                # Second fetch (should not use cache)
-                source.fetch(purl, mock_session)
-
-        # API should be called twice (cache was cleared)
-        assert mock_api.graph.load_graph_requires.call_count == 2
-
-
-class TestConanSourceFieldSources:
-    """Test field_sources attribution in ConanSource."""
-
-    def test_field_sources_populated(self, mock_session):
-        """Test that field_sources is populated correctly."""
-        source = ConanSource()
-        purl = PackageURL.from_string("pkg:conan/zlib@1.3.1")
-
-        mock_conanfile = Mock()
-        mock_conanfile.name = "zlib"
-        mock_conanfile.license = "Zlib"
-        mock_conanfile.description = "Compression library"
-        mock_conanfile.homepage = "https://zlib.net"
-        mock_conanfile.url = "https://github.com/conan-io/conan-center-index"
-        mock_conanfile.topics = ("zlib", "compression")
-        mock_conanfile.author = None
-
-        mock_node = Mock()
-        mock_node.conanfile = mock_conanfile
-
-        mock_graph = Mock()
-        mock_graph.nodes = [mock_node]
-
-        mock_api = Mock()
-        mock_api.remotes.list.return_value = []
-        mock_api.graph.load_graph_requires.return_value = mock_graph
-
-        mock_profiles = (Mock(), Mock())
-
-        with patch("sbomify_action._enrichment.sources.conan._get_conan_api", return_value=mock_api):
-            with patch("sbomify_action._enrichment.sources.conan._get_profiles", return_value=mock_profiles):
-                metadata = source.fetch(purl, mock_session)
-
-        assert metadata is not None
-        assert metadata.field_sources.get("description") == "conan.io"
-        assert metadata.field_sources.get("licenses") == "conan.io"
-        assert metadata.field_sources.get("homepage") == "conan.io"
-        assert metadata.field_sources.get("repository_url") == "conan.io"
+        assert source.fetch(purl, session) == source.fetch(purl, session)
+        requests_made = session.get.call_count
+        clear_cache()
+        source.fetch(purl, session)
+        assert session.get.call_count == 2 * requests_made
 
 
 class TestConanSourceRegistration:

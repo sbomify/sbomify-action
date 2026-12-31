@@ -43,6 +43,39 @@ def test_an_image_scan_drops_the_file_catalogers(tmp_path, monkeypatch):
     assert cmd[cmd.index("--select-catalogers") + 1] == "-file"
 
 
+@pytest.mark.parametrize(
+    ("docker_image", "from_images_only"),
+    [
+        ("alpine:3", True),
+        ("registry.example.com:5000/team/app@sha256:" + "a" * 64, True),
+        ("saved-image.tar", True),
+        ("dir:src", True),
+        ("file:src/main.py", True),
+        ("my-app", True),
+        # Syft does not look at a prefix when it is told where to look.
+        ("registry:ghcr.io/org/app:1.0", False),
+        ("docker-archive:saved-image.tar", False),
+        ("oci-registry:ghcr.io/org/app:1.0", False),
+        ("oci-model:ai/llama3.2", False),
+        ("Registry:ghcr.io/org/app:1.0", False),
+        ("docker", True),
+        ("registry", True),
+    ],
+)
+def test_an_image_scan_never_reads_a_directory_instead(tmp_path, monkeypatch, docker_image, from_images_only):
+    seen = _captured(monkeypatch)
+    out = tmp_path / "out.json"
+    out.write_text("{}")
+
+    SyftImageGenerator().generate(
+        GenerationInput(docker_image=docker_image, output_file=str(out), output_format="cyclonedx")
+    )
+
+    cmd = seen["cmd"]
+    assert cmd[2] == docker_image
+    assert (cmd[3:5] == ["--from", "image,registry"]) is from_images_only
+
+
 def test_a_lockfile_scan_drops_them_too(tmp_path, monkeypatch):
     """A lock file scan emits file entries as well -- fewer, but the same kind."""
     seen = _captured(monkeypatch)

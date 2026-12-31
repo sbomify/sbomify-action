@@ -3,6 +3,7 @@
 import hashlib
 import io
 import os
+import stat
 import tarfile
 from pathlib import Path
 
@@ -224,8 +225,31 @@ def test_cache_falls_back_when_home_is_unwritable(monkeypatch, tmp_path):
 
     root = cache_root()
 
-    assert root == tmp_path / "sbomify-runtimes"
-    assert root.is_dir()
+    assert root == tmp_path / f"sbomify-runtimes-{os.getuid()}"
+    assert stat.S_IMODE(root.stat().st_mode) == 0o700
+    assert cache_root() == root
+
+
+@pytest.mark.parametrize("planted", ["open to others", "of another user", "link", "file"])
+def test_the_temp_cache_has_to_be_ours_alone(monkeypatch, tmp_path, planted):
+    """Anybody may create it first, and a tool in the cache is run without another check."""
+    monkeypatch.delenv("SBOMIFY_TOOL_CACHE", raising=False)
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+    monkeypatch.delenv("HOME", raising=False)
+    monkeypatch.setattr(runtimes.tempfile, "gettempdir", lambda: str(tmp_path))
+    if planted == "of another user":
+        monkeypatch.setattr(runtimes.os, "getuid", lambda uid=os.getuid() + 1: uid)
+    cache = tmp_path / f"sbomify-runtimes-{os.getuid()}"
+    if planted == "link":
+        cache.symlink_to(tmp_path)
+    elif planted == "file":
+        cache.touch()
+    else:
+        cache.mkdir()
+        cache.chmod(0o777 if planted == "open to others" else 0o755)
+
+    with pytest.raises(SBOMGenerationError, match="SBOMIFY_TOOL_CACHE"):
+        cache_root()
 
 
 def test_cache_honours_explicit_override(monkeypatch, tmp_path):
@@ -420,8 +444,7 @@ class TestAttestationVerification:
         assert (bin_dir / "ourtool").read_bytes() == payload
         # The identity is the point of the check: without pinning the workflow
         # and issuer, any Sigstore-signed artifact at all would pass.
-        assert "--certificate-identity-regexp" in seen["cmd"]
-        identity = seen["cmd"][seen["cmd"].index("--certificate-identity-regexp") + 1]
+        identity = seen["cmd"][seen["cmd"].index("--certificate-identity") + 1]
         # The tools moved repositories; verifying against the old identity
         # would reject every bundle we now publish.
         assert "sbom-tools" in identity and "build" in identity
@@ -630,12 +653,10 @@ class TestBundleFileLock:
             pass
 
     def test_a_symlinked_lock_file_is_refused_not_followed(self, tmp_path, monkeypatch):
-        """cache_root() can be a world-writable tempdir.
+        """SBOMIFY_TOOL_CACHE can name a directory that others write to as well.
 
-        A container with no writable HOME falls back to one, so the lock file
-        is not always somewhere only we can create things. Following a symlink
-        there -- or opening it with "w" -- would let anyone who can plant
-        .bundle-jvm.lock have us truncate whatever it points at.
+        Following a symlink there -- or opening it with "w" -- would let anyone
+        who can plant .bundle-jvm.lock have us truncate whatever it points at.
         """
         pytest.importorskip("fcntl", reason="POSIX only")
         cache = tmp_path / "cache"
@@ -1069,6 +1090,23 @@ class TestBundleReleaseFallback:
         assert bin_dir.parent.name == f"bundle-syft-v26.10.3-{current_arch()}"
         assert any("/v26.10.3/" in url for url in fetched)
 
+    def test_a_bundle_cannot_write_or_link_outside_its_prefix(self, monkeypatch):
+        """Its members are named harmlessly here; the link they go through is not."""
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
+            link = tarfile.TarInfo("bin")
+            link.type, link.linkname = tarfile.SYMTYPE, "../../../outside"
+            tar.addfile(link)
+            tar.addfile(tarfile.TarInfo("bin/tool"))
+        monkeypatch.setattr(self, "_archive", buffer.getvalue)
+        bundle, _ = self._setup(monkeypatch, [], missing=())
+        outside = cache_root().parent / "outside"
+        outside.mkdir()
+
+        with pytest.raises(tarfile.FilterError):
+            runtimes.ensure_bundle(bundle)
+        assert not list(outside.iterdir())
+
     def test_the_pinned_release_is_used_when_it_has_the_bundle(self, monkeypatch):
         bundle, fetched = self._setup(monkeypatch, [], missing=())
 
@@ -1077,12 +1115,58 @@ class TestBundleReleaseFallback:
         assert bin_dir.parent.name == f"bundle-syft-{self.PINNED}-{current_arch()}"
         assert runtimes._BUNDLE_RELEASES_API not in fetched
 
+    @pytest.mark.parametrize(
+        ("release", "missing", "ref"),
+        [
+            ("rolling", (), "refs/heads/master"),
+            (PINNED, (), f"refs/tags/{PINNED}"),
+            (PINNED, (f"/{PINNED}/",), "refs/tags/v26.10.3"),  # The fallback, under its own name.
+        ],
+    )
+    def test_the_attestation_has_to_be_for_the_release_that_was_fetched(self, monkeypatch, release, missing, ref):
+        """The names are what sbom-tools signs with: checked against its published attestations."""
+        releases = [self._release(self.PINNED, []), self._release("v26.10.3", self._names())]
+        bundle, _ = self._setup(monkeypatch, releases, missing=missing)
+        checked: list[list[str]] = []
+        monkeypatch.setattr(
+            runtimes.subprocess,
+            "run",
+            lambda cmd, *a, **k: checked.append(cmd) or runtimes.subprocess.CompletedProcess(cmd, 0, "", ""),
+        )
+
+        runtimes.ensure_bundle(runtimes.replace(bundle, release=release))
+
+        assert [cmd[cmd.index("--certificate-identity") + 1] for cmd in checked] == [
+            f"https://github.com/sbomify/sbom-tools/.github/workflows/build.yml@{ref}"
+        ]
+
     def test_a_missing_attestation_also_falls_back(self, monkeypatch):
         names = self._names()
         releases = [self._release(self.PINNED, names[:1]), self._release("v26.10.3", names)]
         bundle, _ = self._setup(monkeypatch, releases, missing=(f"/{self.PINNED}/{names[1]}",))
 
         assert runtimes.ensure_bundle(bundle).parent.name == f"bundle-syft-v26.10.3-{current_arch()}"
+
+    def test_a_pin_older_than_the_listing_does_not_fall_forward(self, monkeypatch):
+        """Only the newest releases are listed, so one that is not among them is older."""
+        bundle, _ = self._setup(monkeypatch, [self._release("v26.12.0", self._names())])
+
+        with pytest.raises(SBOMGenerationError, match="404"):
+            runtimes.ensure_bundle(bundle)
+
+    def test_the_rolling_release_falls_back_to_the_newest_cut_release(self, monkeypatch):
+        """GitHub lists it at the date of the commit it was first tagged on, below newer releases."""
+        names = self._names()
+        releases = [
+            self._release("v26.12.0", names),
+            self._release("rolling", [], prerelease=True),
+            self._release("v26.10.3", names),
+        ]
+        bundle, _ = self._setup(monkeypatch, releases, missing=("/rolling/",))
+
+        bin_dir = runtimes.ensure_bundle(runtimes.replace(bundle, release="rolling"))
+
+        assert bin_dir.parent.name == f"bundle-syft-v26.12.0-{current_arch()}"
 
     def test_the_original_404_is_raised_when_no_release_has_the_bundle(self, monkeypatch):
         bundle, _ = self._setup(monkeypatch, [self._release(self.PINNED, [])])

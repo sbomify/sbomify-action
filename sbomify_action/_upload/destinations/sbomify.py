@@ -4,12 +4,11 @@ import gzip
 import json
 import os
 from pathlib import Path
-from typing import Any
 
 from sbomify_action import format_display_name
 from sbomify_action.exceptions import APIError, AuthError
 from sbomify_action.logging_config import logger
-from sbomify_action.sbomify_api import SbomifyApiClient, clean_validation_error
+from sbomify_action.sbomify_api import SbomifyApiClient, clean_validation_error, created_id, no_id_message
 
 from ..protocol import UploadInput
 from ..result import UploadResult
@@ -218,18 +217,16 @@ class SbomifyDestination:
                 validation_error=validation_error,
             )
 
-        # Extract SBOM ID from response
-        sbom_id = None
-        response_metadata: dict[str, Any] = {}
-        try:
-            response_data = response.json()
-            sbom_id = response_data.get("sbom_id") or response_data.get("id")
-            response_metadata = response_data
-            if sbom_id:
-                logger.info(f"SBOM ID: {sbom_id}")
-        except (ValueError, json.JSONDecodeError):
-            logger.warning("Could not extract SBOM ID from upload response")
+        sbom_id = created_id(response, "sbom_id", "id")
+        if sbom_id is None:
+            return UploadResult.failure_result(
+                destination_name=self.name,
+                error_message=no_id_message(artifact_kind, response),
+                validated=validated,
+                validation_error=validation_error,
+            )
 
+        logger.info(f"SBOM ID: {sbom_id}")
         logger.info("SBOM uploaded successfully to sbomify")
 
         return UploadResult.success_result(
@@ -237,7 +234,7 @@ class SbomifyDestination:
             sbom_id=sbom_id,
             validated=validated,
             validation_error=validation_error,
-            metadata=response_metadata,
+            metadata=response.json(),
         )
 
     def _validate_cyclonedx_sbom(self, sbom_file_path: str) -> bool:

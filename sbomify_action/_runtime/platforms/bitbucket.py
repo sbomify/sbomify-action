@@ -17,6 +17,7 @@ from pathlib import Path
 
 from ..formatters import PlainFormatter
 from ..protocol import LogFormatter, OidcProvider, VcsInfo
+from ..vcs_url import normalize_repo_url
 from .base import env_first, env_present
 
 logger = logging.getLogger("sbomify_action")
@@ -41,7 +42,10 @@ class BitbucketPlatform:
 
     def vcs(self) -> VcsInfo | None:
         """Read repository coordinates from the step's environment."""
-        vcs_url = env_first("BITBUCKET_GIT_HTTP_ORIGIN")
+        vcs_url = normalize_repo_url(env_first("BITBUCKET_GIT_HTTP_ORIGIN"))
+        if vcs_url:
+            # Bitbucket Cloud states it as http and redirects that to https.
+            vcs_url = vcs_url.replace("http://bitbucket.org/", "https://bitbucket.org/", 1)
 
         if not vcs_url:
             workspace = env_first("BITBUCKET_WORKSPACE")

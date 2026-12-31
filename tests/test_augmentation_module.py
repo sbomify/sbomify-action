@@ -2412,9 +2412,10 @@ class TestComponentPurlOverride:
         # Accept either form - both are valid PURLs
         assert purl in ["pkg:npm/@scope/new-package@2.0.0", "pkg:npm/%40scope/new-package@2.0.0"]
 
-    def test_cyclonedx_invalid_purl_is_skipped(self, tmp_path):
-        """Test that invalid PURL is skipped without crashing."""
+    def test_cyclonedx_invalid_purl_is_refused(self, tmp_path):
+        """An invalid PURL is an error, not an SBOM without the PURL that was asked for."""
         from sbomify_action.cli.main import _apply_sbom_purl_override
+        from sbomify_action.exceptions import SBOMValidationError
 
         # Create CycloneDX SBOM without PURL
         sbom = {
@@ -2427,12 +2428,10 @@ class TestComponentPurlOverride:
         sbom_file = tmp_path / "test.cdx.json"
         sbom_file.write_text(json.dumps(sbom))
 
-        # Should not raise
-        _apply_sbom_purl_override(str(sbom_file), MockPurlConfig("not-a-valid-purl"))
+        with pytest.raises(SBOMValidationError, match="COMPONENT_PURL 'not-a-valid-purl'"):
+            _apply_sbom_purl_override(str(sbom_file), MockPurlConfig("not-a-valid-purl"))
 
-        # Verify PURL was not added (invalid PURL was skipped)
-        result = json.loads(sbom_file.read_text())
-        assert "purl" not in result["metadata"]["component"]
+        assert json.loads(sbom_file.read_text()) == sbom
 
     def test_spdx_set_purl_when_none_exists(self, tmp_path):
         """Test adding PURL to SPDX package that has no PURL."""
@@ -2503,9 +2502,10 @@ class TestComponentPurlOverride:
         assert len(purl_refs) == 1
         assert purl_refs[0]["referenceLocator"] == "pkg:npm/@scope/new-package@2.0.0"
 
-    def test_spdx_invalid_purl_is_skipped(self, tmp_path):
-        """Test that invalid PURL is skipped without crashing for SPDX."""
+    def test_spdx_invalid_purl_is_refused(self, tmp_path):
+        """The same for SPDX."""
         from sbomify_action.cli.main import _apply_sbom_purl_override
+        from sbomify_action.exceptions import SBOMValidationError
 
         # Create minimal SPDX SBOM
         sbom = {
@@ -2525,13 +2525,10 @@ class TestComponentPurlOverride:
         sbom_file = tmp_path / "test.spdx.json"
         sbom_file.write_text(json.dumps(sbom))
 
-        # Should not raise
-        _apply_sbom_purl_override(str(sbom_file), MockPurlConfig("not-a-valid-purl"))
+        with pytest.raises(SBOMValidationError, match="COMPONENT_PURL 'not-a-valid-purl'"):
+            _apply_sbom_purl_override(str(sbom_file), MockPurlConfig("not-a-valid-purl"))
 
-        # Verify no PURL was added (invalid PURL was skipped)
-        result = json.loads(sbom_file.read_text())
-        purl_refs = [r for r in result["packages"][0].get("externalRefs", []) if r.get("referenceType") == "purl"]
-        assert len(purl_refs) == 0
+        assert json.loads(sbom_file.read_text()) == sbom
 
     def test_cyclonedx_creates_component_if_not_exists(self, tmp_path):
         """Test that component is created when setting PURL and no component exists."""

@@ -37,6 +37,7 @@ def _spdx_licensing_singleton() -> Licensing:
 
 # Lazy imports to avoid loading all versions upfront
 _CYCLONEDX_OUTPUTTERS: dict[str, type[Any] | None] = {
+    "1.2": None,  # JsonV1Dot2
     "1.3": None,  # JsonV1Dot3
     "1.4": None,  # JsonV1Dot4
     "1.5": None,  # JsonV1Dot5
@@ -74,7 +75,11 @@ def _get_cyclonedx_outputter(spec_version: str) -> type[Any]:
     # Lazy load the outputter class if not already loaded
     if major_minor in _CYCLONEDX_OUTPUTTERS and _CYCLONEDX_OUTPUTTERS[major_minor] is None:
         try:
-            if major_minor == "1.3":
+            if major_minor == "1.2":
+                from cyclonedx.output.json import JsonV1Dot2
+
+                _CYCLONEDX_OUTPUTTERS["1.2"] = JsonV1Dot2
+            elif major_minor == "1.3":
                 from cyclonedx.output.json import JsonV1Dot3
 
                 _CYCLONEDX_OUTPUTTERS["1.3"] = JsonV1Dot3
@@ -488,7 +493,8 @@ def get_spdx_json_root_package(data: dict[str, Any]) -> dict[str, Any] | None:
     """Return the package an SPDX 2 JSON document describes, or None.
 
     The root is what a DESCRIBES relationship from the document, or
-    ``documentDescribes``, points at. Never ``packages[0]``: syft lists a lock
+    ``documentDescribes``, points at, or what a DESCRIBED_BY relationship says
+    of itself to the document. Never ``packages[0]``: syft lists a lock
     file's dependencies first, so the first package is one of them, and the
     component overrides written there renamed it. With several described
     packages the first wins, as in ``get_spdx3_root_package``; dependency
@@ -499,11 +505,13 @@ def get_spdx_json_root_package(data: dict[str, Any]) -> dict[str, Any] | None:
     merges them in, so this agrees with the parsed document.
     """
     document_id = data.get("SPDXID", "SPDXRef-DOCUMENT")
-    described = [
-        relationship.get("relatedSpdxElement")
-        for relationship in data.get("relationships") or []
-        if relationship.get("spdxElementId") == document_id and relationship.get("relationshipType") == "DESCRIBES"
-    ]
+    described = []
+    for relationship in data.get("relationships") or []:
+        source, target = relationship.get("spdxElementId"), relationship.get("relatedSpdxElement")
+        if relationship.get("relationshipType") == "DESCRIBES" and source == document_id:
+            described.append(target)
+        elif relationship.get("relationshipType") == "DESCRIBED_BY" and target == document_id:
+            described.append(source)
     if isinstance(data.get("documentDescribes"), list):
         described += data["documentDescribes"]
     packages = {package.get("SPDXID"): package for package in data.get("packages") or []}
@@ -518,14 +526,14 @@ def get_spdx_root_package(document: Document) -> Package | None:
     """
     packages = {package.spdx_id: package for package in document.packages}
     for relationship in document.relationships:
+        ends: list[Any] = [relationship.spdx_element_id, relationship.related_spdx_element_id]
+        if relationship.relationship_type == RelationshipType.DESCRIBED_BY:
+            ends.reverse()
+        elif relationship.relationship_type != RelationshipType.DESCRIBES:
+            continue
+        source, target = ends
         # NOASSERTION and NONE targets are objects, and unhashable.
-        target = relationship.related_spdx_element_id
-        if (
-            relationship.relationship_type == RelationshipType.DESCRIBES
-            and relationship.spdx_element_id == document.creation_info.spdx_id
-            and isinstance(target, str)
-            and target in packages
-        ):
+        if source == document.creation_info.spdx_id and isinstance(target, str) and target in packages:
             return packages[target]
     return None
 
@@ -825,19 +833,13 @@ def _fix_purl_encoding_bugs_in_json(json_str: str) -> str:
     Returns:
         JSON string with fixed PURLs
     """
-    # Fix double-encoded %40 sequences in PURLs
-    result = _DOUBLE_ENCODED_AT_PATTERN.sub("%40", json_str)
 
-    # Fix double @@ in PURLs (e.g., before version separator)
-    # This regex targets @@ within PURL strings to avoid affecting other JSON content
     def fix_double_at(match: re.Match[str]) -> str:
-        purl = match.group(0)
+        purl = _DOUBLE_ENCODED_AT_PATTERN.sub("%40", match.group(0))
         return _DOUBLE_AT_PATTERN.sub("@", purl)
 
     # Use a more specific pattern to match valid PURLs and avoid unintended replacements
-    result = re.sub(r'"pkg:[a-z0-9+.-]+[:/][^"]*"', fix_double_at, result)
-
-    return result
+    return re.sub(r'"pkg:[a-z0-9+.-]+[:/][^"]*"', fix_double_at, json_str)
 
 
 def _add_compositions_if_missing(json_str: str) -> str:

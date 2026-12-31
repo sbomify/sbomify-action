@@ -1,5 +1,6 @@
 """Shared utilities for SBOM generation."""
 
+import hashlib
 import os
 import re
 import shutil
@@ -9,6 +10,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Optional
 
+from sbomify_action._runtime.child_env import child_environment
 from sbomify_action._runtime.git import git_safe_directory_env
 from sbomify_action.exceptions import DockerImageNotFoundError, ProjectResolutionError, SBOMGenerationError
 from sbomify_action.logging_config import ESCAPE_RE as _ANSI_RE
@@ -247,8 +249,8 @@ DEFAULT_TIMEOUT = 1800  # 30 minutes (large Maven projects can take a while)
 PROGRESS_INTERVAL = 60  # Log progress every minute
 
 
-def convert_to_spdx(cyclonedx: Path, output: Path, cwd: Path) -> None:
-    """Turn a native CycloneDX document into SPDX.
+def convert_to_spdx(cyclonedx: Path, output: Path, cwd: Path, spec_version: str) -> None:
+    """Turn a native CycloneDX document into SPDX 2.2 or 2.3.
 
     Measured on spring-petclinic: 106 components in, 108 packages out at 99%
     purl coverage. syft rather than cyclonedx-cli, which is marginally cleaner
@@ -265,7 +267,7 @@ def convert_to_spdx(cyclonedx: Path, output: Path, cwd: Path) -> None:
     # LOCK_FILE in a subdirectory and a relative OUTPUT_FILE, syft looked
     # for the staged document inside the project and failed.
     run_command(
-        ["syft", "convert", str(cyclonedx.resolve()), "-o", f"spdx-json={output.resolve()}"],
+        ["syft", "convert", str(cyclonedx.resolve()), "-o", f"spdx-json@{spec_version}={output.resolve()}"],
         "syft",
         timeout=600,
         cwd=str(cwd),
@@ -325,7 +327,10 @@ def _log_error_grouped(command_name: str, output: str, message: str) -> None:
         import sentry_sdk
 
         with sentry_sdk.new_scope() as scope:
-            scope.fingerprint = ["tool-error", command_name, error_signature(output)]
+            # Sentry receives the fingerprint, and the signature is a line of the
+            # tool's output. A hash of it groups just as well.
+            signature = hashlib.sha256(error_signature(output).encode()).hexdigest()[:16]
+            scope.fingerprint = ["tool-error", command_name, signature]
             logger.error(message)
             logged = True
     except Exception:  # noqa: BLE001 - deliberately broad; see above
@@ -545,7 +550,8 @@ def run_command(
             in the chain fails.
         env: Extra environment variables for the child, layered over the
             current environment rather than replacing it — the generators need
-            PATH, HOME and the proxy settings they were started with. Every
+            PATH, HOME and the proxy settings they were started with, but not
+            our own credentials (see ``child_environment``). Every
             child also gets ``safe.directory`` via git's environment
             configuration (see ``git_safe_directory_env``), since generators
             routinely shell out to tools that ask git about the workspace.
@@ -600,9 +606,16 @@ def run_command(
             shell=False,
             timeout=timeout,
             cwd=cwd,
+            # What a tool asks is captured with its output, so nobody could answer.
+            # Git and ssh ask on the terminal itself, where a user can still answer.
+            stdin=subprocess.DEVNULL,
             # The caller's own overrides win over the safe.directory default,
             # so a generator that deliberately configures git keeps control.
-            env={**os.environ, **git_safe_directory_env(), **(env or {})},
+            env={
+                **child_environment(for_image=docker_image is not None),
+                **git_safe_directory_env(),
+                **(env or {}),
+            },
         )
         return result
     except subprocess.CalledProcessError as e:
@@ -890,6 +903,7 @@ def resolve_npm_lockfile(directory: Path) -> Path | None:
             text=True,
             timeout=300,
             check=True,
+            env=child_environment(),
         )
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as e:
         # Offline, private registry, or a manifest bun will not resolve. The

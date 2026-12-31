@@ -354,6 +354,22 @@ class TestBitbucketPipelinesProvider(unittest.TestCase):
         os.environ,
         {
             "BITBUCKET_PIPELINE_UUID": "{12345}",
+            "BITBUCKET_GIT_HTTP_ORIGIN": "http://bitbucket.org/owner/repo",
+            "BITBUCKET_COMMIT": "abc123def456",
+        },
+        clear=True,
+    )
+    def test_the_http_address_is_recorded_as_https(self):
+        """Atlassian documents the variable with an http address."""
+        result = self.provider.fetch()
+
+        self.assertEqual(result.vcs_url, "https://bitbucket.org/owner/repo")
+        self.assertEqual(result.vcs_commit_url, "https://bitbucket.org/owner/repo/commits/abc123def456")
+
+    @patch.dict(
+        os.environ,
+        {
+            "BITBUCKET_PIPELINE_UUID": "{12345}",
             "BITBUCKET_WORKSPACE": "myworkspace",
             "BITBUCKET_REPO_SLUG": "myrepo",
             "BITBUCKET_COMMIT": "fedcba987654",
@@ -1336,6 +1352,63 @@ class TestTeamCityReviewRegressions(unittest.TestCase):
         )
         self.assertIsNotNone(result)
         self.assertEqual(result.vcs_url, "https://git.example.com/team/app")
+        self.assertEqual(result.vcs_commit_sha, _TC_SHA)
+
+    def test_operator_url_chooses_among_several_roots(self):
+        """The multi-root warning tells the user to set it."""
+        alpha, beta = "a" * 40, "b" * 40
+        for host in ("github.com", "git.example.com"):  # recognised as Git, and not
+            env = {
+                "TEAMCITY_VERSION": "2024.12",
+                "BUILD_VCS_NUMBER_Alpha": alpha,
+                "BUILD_VCS_NUMBER_Beta": beta,
+                "SBOMIFY_VCS_URL": f"git@{host}:acme/beta.git",
+            }
+            roots = [f"vcsroot.Alpha.url=https://{host}/acme/alpha", f"vcsroot.Beta.url=https://{host}/acme/beta"]
+            with self.subTest(host=host):
+                result = self._fetch(env, roots)
+                self.assertEqual(result.vcs_url, f"https://{host}/acme/beta")
+                self.assertEqual(result.vcs_commit_sha, beta)
+            with self.subTest(host=host, matches="no root"):
+                result = self._fetch({**env, "SBOMIFY_VCS_URL": f"https://{host}/acme/gamma"}, roots)
+                self.assertEqual(result.vcs_url, f"https://{host}/acme/gamma")
+                self.assertIsNone(result.vcs_commit_sha)
+
+    def test_the_branch_belongs_to_the_repository_the_operator_named(self):
+        env = {"TEAMCITY_VERSION": "2024.12", "SBOMIFY_VCS_URL": "https://github.com/acme/gamma"}
+        alpha = ["vcsroot.Alpha.url=https://github.com/acme/alpha", "teamcity.build.vcs.branch.Alpha=refs/heads/trunk"]
+        beta = ["vcsroot.Beta.url=https://github.com/acme/beta"]
+        feature, default = ["teamcity.build.branch=feature-x"], ["teamcity.build.branch=<default>"]
+        for roots, stated, expected in (
+            (alpha + beta + feature, None, None),  # the branch of repositories that are not recorded
+            (alpha + beta + feature, "refs/heads/main", "main"),
+            (alpha + feature, None, "feature-x"),  # a mirror of the only root
+            (alpha + feature, "main", "main"),
+            (alpha + default, "<default>", "trunk"),  # what TeamCity puts in for the parameter
+        ):
+            with self.subTest(roots=roots, stated=stated):
+                result = self._fetch({**env, **({"SBOMIFY_VCS_REF": stated} if stated else {})}, roots)
+                self.assertEqual(result.vcs_url, "https://github.com/acme/gamma")
+                self.assertEqual(result.vcs_ref, expected)
+
+    def test_a_stated_branch_alone_is_still_the_fallback(self):
+        result = self._fetch(
+            {"TEAMCITY_VERSION": "2024.12", "SBOMIFY_VCS_REF": "main"},
+            ["vcsroot.Main.url=https://github.com/acme/app.git", "teamcity.build.branch=feature-x"],
+        )
+        self.assertEqual(result.vcs_ref, "feature-x")
+
+    def test_operator_url_beats_the_only_root(self):
+        """A mirror, for example: the same commits under the address people can open."""
+        result = self._fetch(
+            {
+                "TEAMCITY_VERSION": "2024.12",
+                "BUILD_VCS_NUMBER": _TC_SHA,
+                "SBOMIFY_VCS_URL": "https://github.com/acme/app",
+            },
+            ["vcsroot.url=https://git.internal.example.com/acme/app.git"],
+        )
+        self.assertEqual(result.vcs_url, "https://github.com/acme/app")
         self.assertEqual(result.vcs_commit_sha, _TC_SHA)
 
     def test_multi_root_ignores_bare_revision(self):

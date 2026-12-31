@@ -21,6 +21,7 @@ from sbomify_action.tool_checks import check_tool_available
 from ..protocol import (
     CARGO_CYCLONEDX_DEFAULT,
     CARGO_CYCLONEDX_VERSIONS,
+    SPDX_VERSIONS,
     FormatVersion,
     GenerationInput,
 )
@@ -39,8 +40,8 @@ from ..utils import convert_to_spdx, has_required_manifest, run_command
 #: more packages for fd -- 122 against 65 -- but the extras are GitHub Actions
 #: read out of .github/workflows and crates for other target platforms,
 #: neither of which is in this build's closure.
-CARGO_SPDX_VERSIONS = ("SPDX-2.3",)
-CARGO_SPDX_DEFAULT = "SPDX-2.3"
+CARGO_SPDX_VERSIONS = SPDX_VERSIONS
+CARGO_SPDX_DEFAULT = "2.3"
 
 #: cargo-cyclonedx's last words when `cargo metadata` refused the project:
 #: a manifest that does not parse, a missing workspace member, a registry or
@@ -198,7 +199,7 @@ class CycloneDXCargoGenerator:
 
         # The tool only speaks CycloneDX. When SPDX was asked for, spec_version
         # names an SPDX version, which cargo-cyclonedx rejects outright with
-        # "Unsupported Spec Version 'SPDX-2.3'" -- so generate the CycloneDX at
+        # "Unsupported Spec Version" -- so generate the CycloneDX at
         # its own default and let the conversion produce the SPDX version.
         tool_version = CARGO_CYCLONEDX_DEFAULT if input.output_format == "spdx" else spec_version
 
@@ -264,7 +265,7 @@ class CycloneDXCargoGenerator:
 
             Path(output_file_abs).parent.mkdir(parents=True, exist_ok=True)
             if input.output_format == "spdx":
-                convert_to_spdx(produced[0], Path(output_file_abs), project_dir)
+                convert_to_spdx(produced[0], Path(output_file_abs), project_dir, spec_version)
             else:
                 shutil.move(str(produced[0]), output_file_abs)
         finally:

@@ -49,9 +49,8 @@ class TestCycloneDXCargoGenerator(unittest.TestCase):
         self.assertEqual(set(formats), {"cyclonedx", "spdx"})
         self.assertEqual(formats["cyclonedx"].versions, CARGO_CYCLONEDX_VERSIONS)
         self.assertEqual(formats["cyclonedx"].default_version, CARGO_CYCLONEDX_DEFAULT)
-        # SPDX comes from converting the CycloneDX above, so only the one
-        # version the converter emits is offered.
-        self.assertEqual(formats["spdx"].default_version, "SPDX-2.3")
+        # SPDX comes from converting the CycloneDX above.
+        self.assertEqual(formats["spdx"].default_version, "2.3")
 
     def test_supports_cargo_lock(self):
         """Test support for Cargo.lock files."""

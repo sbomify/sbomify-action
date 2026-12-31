@@ -12,6 +12,7 @@ everything else gets Rich styling.
 import codecs
 import contextvars
 import os
+import re
 import sys
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -485,6 +486,16 @@ def print_final_failure(message: str) -> None:
     console.print()
 
 
+def _on_one_line(text: str) -> str:
+    """Show line breaks and other control characters as escapes (``\\n``).
+
+    Names, licences and URLs in the audit trail come from the scanned project
+    and from package registries. Written as they are, one with a line break
+    could add a line of its own to a record that others rely on.
+    """
+    return re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", lambda c: c[0].encode("unicode_escape").decode(), text)
+
+
 @dataclass
 class AuditEntry:
     """A single audit trail entry recording an SBOM modification."""
@@ -515,7 +526,7 @@ class AuditEntry:
         if self.source:
             parts.append(f"(source: {self.source})")
 
-        return " ".join(parts)
+        return _on_one_line(" ".join(parts))
 
     def format_for_summary(self) -> str:
         """Format entry for stdout summary (shorter)."""

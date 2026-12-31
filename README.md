@@ -85,7 +85,7 @@ This tool wraps generation in three more steps — inject, augment, enrich — a
 - **Yocto/OpenEmbedded** — batch process SPDX SBOMs from Yocto builds
 - **Inject** additional packages not in lock files (vendored code, runtime deps, system libraries)
 - **Augment** with business metadata — supplier, authors, licenses, lifecycle phase — from a local config file or sbomify
-- **VCS auto-detection** on GitHub Actions, GitLab CI, Bitbucket, Jenkins, CircleCI, Travis CI and TeamCity (Git roots only), and from the git checkout itself everywhere else — Azure Pipelines, any other container runner and your own machine. `DISABLE_VCS_AUGMENTATION=true` turns it off
+- **VCS auto-detection** on GitHub Actions, GitLab CI, Bitbucket, Jenkins, CircleCI, Travis CI and TeamCity (Git roots only), and from the git checkout itself on every other CI system, such as Azure Pipelines. On your own machine, and in a plain `docker run` that is not passed the CI variables, the repository is left out unless you set `SBOMIFY_LOCAL_VCS=true`. `DISABLE_VCS_AUGMENTATION=true` turns it off
 - **Enrich** from PyPI, crates.io, pub.dev, Conan Center, deps.dev, ecosyste.ms and pre-computed distro license databases
 - **Hashes and lifecycle data** — integrity hashes pulled from your lock file, CLE end-of-support dates for OS packages and tracked runtimes
 - **Audit trail** — every modification logged with UTC timestamps, for attestation and compliance
@@ -250,9 +250,13 @@ In this repository:
 
 ## Notes
 
-**Tool runtimes.** Only `cyclonedx-py` ships with the package. Syft, cdxgen, the JVM toolchain, Go, Rust, PHP, .NET, `crane` and `cosign` are not baked into the image — they are downloaded on first use, verified against a digest pinned at build time, and cached. Set `SBOMIFY_TOOL_CACHE` to persist that cache across CI runs, or `SBOMIFY_FETCH_RUNTIMES=0` to opt out for air-gapped builds. See [tool runtimes](https://sbomify.com/sbomify-action/advanced/#tool-runtimes).
+**Tool runtimes.** Only `cyclonedx-py` ships with the package. Syft, cdxgen, the JVM toolchain, Go, Rust, PHP, .NET, `crane` and `cosign` are not baked into the image — they are downloaded on first use, verified against a digest pinned at build time, and cached. Set `SBOMIFY_TOOL_CACHE` to persist that cache across CI runs, or `SBOMIFY_FETCH_RUNTIMES=0` to opt out for air-gapped builds. The digest is checked at download and not again when a cached tool is used, so only jobs you trust should be able to write to that cache. See [tool runtimes](https://sbomify.com/sbomify-action/advanced/#tool-runtimes).
 
 **Trivy** is currently not shipped, after [compromised releases in March 2026](https://sbomify.com/2026/03/26/trivy-compromise-hardening-sbomify-action/). The remaining generators cover every supported ecosystem.
+
+**Your build's environment.** Gradle, Maven, sbt and Mix projects are resolved by running their build. It receives your environment variables, except the credentials that belong to the action itself (`TOKEN`, `SBOMIFY_TOKEN`, `DTRACK_API_KEY`, `SENTRY_DSN`, the OIDC request variables, and container registry logins when no image is scanned). That does not protect them from a build that looks for them on purpose. [SECURITY.md](https://github.com/sbomify/sbomify-action/blob/master/SECURITY.md#what-your-build-can-see) has the full list and says what to do with code you do not trust.
+
+**Error reports.** When the action fails because of a bug or a tool failure, it reports which step failed and where in its own code to sbomify's Sentry server. The report holds no command line, tool output, error text or file content, and names the repository only when it is public. Set `TELEMETRY=false` (or pass `--no-telemetry`) to turn it off. [SECURITY.md](https://github.com/sbomify/sbomify-action/blob/master/SECURITY.md#error-reports) lists every field.
 
 **Pinning.** Examples here use `@master` so they stay correct as the action moves. Do not ship that: pin to a release tag, or for production to a full 40-character commit SHA — see [SECURITY.md](https://github.com/sbomify/sbomify-action/blob/master/SECURITY.md). The wizard does this automatically for the workflows it generates.
 

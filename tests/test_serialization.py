@@ -1627,6 +1627,10 @@ class TestFixPurlEncodingBugsInJson:
         # Canonical encoding preserved
         assert data["purl"] == "pkg:npm/%40scope/pkg@1.0.0"
 
+    def test_an_address_with_the_same_characters_is_left_alone(self):
+        json_str = '{"url":"https://example.com/?q=%40%40me","text":"see pkg:npm/%40%40a and @@b"}'
+        assert _fix_purl_encoding_bugs_in_json(json_str) == json_str
+
 
 class TestSanitizeSpdxLicenses:
     """Tests for sanitize_spdx_licenses with various invalid license formats."""

@@ -9,10 +9,14 @@ zero, and contained nothing worth having.
 from __future__ import annotations
 
 import json
+from unittest.mock import patch
+
+import pytest
 
 from sbomify_action._generation.generators.gradle_lockfile import GradleLockfileGenerator, parse_lockfile
 from sbomify_action._generation.protocol import GenerationInput
-from sbomify_action._generation.registry import LOCKFILE_FOR_MANIFEST, promote_to_lockfile
+from sbomify_action._generation.registry import LOCKFILE_FOR_MANIFEST, GeneratorRegistry, promote_to_lockfile
+from sbomify_action.exceptions import SBOMGenerationError
 
 
 class TestManifestsDeferToTheirLockFile:
@@ -100,6 +104,46 @@ empty=testAnnotationProcessor
         purls = {component["purl"] for component in document["components"]}
         assert "pkg:maven/ch.qos.logback/logback-classic@1.3.14" in purls
         assert all(component["purl"].startswith("pkg:maven/") for component in document["components"])
+
+    @pytest.mark.parametrize("output_format", ["cyclonedx", "spdx"])
+    def test_a_root_project_without_dependencies_gets_an_empty_document(self, tmp_path, monkeypatch, output_format):
+        """In our image a generator that claims a file and fails ends the run."""
+        monkeypatch.setenv("SBOMIFY_IN_CONTAINER", "true")
+        path = tmp_path / "gradle.lockfile"
+        path.write_text(
+            "# This is a Gradle generated file for dependency locking.\nempty=classpath,annotationProcessor\n"
+        )
+        output = tmp_path / "sbom.json"
+
+        def convert(cyclonedx, target, cwd, version):
+            target.write_text(json.dumps({"spdxVersion": f"SPDX-{version}", "packages": [{"name": "root"}]}))
+
+        class Fails(GradleLockfileGenerator):
+            name, priority = "next-in-line", 20
+
+            def generate(self, input):
+                raise SBOMGenerationError("cannot run this build")
+
+        registry = GeneratorRegistry()
+        registry.register(GradleLockfileGenerator())
+        registry.register(Fails())
+        with patch("sbomify_action._generation.generators.gradle_lockfile.convert_to_spdx", convert):
+            result = registry.generate(
+                GenerationInput(lock_file=str(path), output_file=str(output), output_format=output_format),
+                validate=output_format == "cyclonedx",
+            )
+        assert result.success, result.error_message
+        assert result.generator_name == "gradle-lockfile"
+        document = json.loads(output.read_text())
+        assert not document.get("components") and len(document.get("packages", [])) <= 1
+
+    def test_a_file_that_is_not_understood_is_still_a_failure(self, tmp_path):
+        path = tmp_path / "gradle.lockfile"
+        path.write_text("<html>not found</html>\n")
+        result = GradleLockfileGenerator().generate(
+            GenerationInput(lock_file=str(path), output_file=str(tmp_path / "o.json"), output_format="cyclonedx")
+        )
+        assert not result.success
 
     def test_it_claims_gradle_lockfile_and_nothing_else(self, tmp_path):
         generator = GradleLockfileGenerator()

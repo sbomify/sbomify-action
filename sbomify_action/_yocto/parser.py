@@ -1,6 +1,5 @@
 """SPDX 2.2 parsing and package discovery for Yocto builds."""
 
-import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -9,12 +8,6 @@ from sbomify_action.exceptions import FileProcessingError
 from sbomify_action.logging_config import logger
 
 from .models import YoctoPackage
-
-
-def _compute_sha256(data: dict[str, Any]) -> str:
-    """Compute SHA256 of parsed JSON data with normalized content (sorted keys)."""
-    normalized = json.dumps(data, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(normalized.encode()).hexdigest()
 
 
 def _is_spdx_22(data: dict[str, Any]) -> bool:
@@ -59,7 +52,6 @@ def _categorize_document(file_path: Path, data: dict[str, Any]) -> str:
 def _extract_package_info(file_path: str, data: dict[str, Any]) -> YoctoPackage:
     """Extract package info from an SPDX 2.2 document."""
     name = data.get("name", Path(file_path).stem)
-    namespace = data.get("documentNamespace", "")
 
     # Extract version from the first package in the document
     version = ""
@@ -67,14 +59,10 @@ def _extract_package_info(file_path: str, data: dict[str, Any]) -> YoctoPackage:
     if packages:
         version = packages[0].get("versionInfo", "")
 
-    sha256 = _compute_sha256(data)
-
     return YoctoPackage(
         name=name,
         version=version,
         spdx_file=file_path,
-        document_namespace=namespace,
-        sha256=sha256,
     )
 
 
