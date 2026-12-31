@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import sqlite3
 import time
+from contextlib import closing
 from typing import List, Optional
 
 import pytest
@@ -24,6 +26,18 @@ def isolated_cache(tmp_path, monkeypatch):
     cache.close()
     yield
     cache.close()
+
+
+def test_answers_an_older_build_normalized_are_not_read():
+    """They have lost the operator between the licences, and would be used for a month."""
+    cache.cache_dir().mkdir(parents=True)
+    with closing(sqlite3.connect(cache.cache_dir() / "metadata.sqlite")) as conn:
+        conn.execute(cache._SCHEMA)
+        payload = cache._serialize(NormalizedMetadata(licenses=["GPL-2.0-only", "MIT"]))
+        conn.execute("INSERT INTO entries VALUES (?, ?, ?, ?)", ("deps.dev", "pkg:pypi/lib@1", payload, time.time()))
+        conn.commit()
+
+    assert cache.get("deps.dev", "pkg:pypi/lib@1") == (False, None)
 
 
 class RecordingSource:

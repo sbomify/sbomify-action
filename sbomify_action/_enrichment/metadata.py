@@ -3,6 +3,8 @@
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
+from .license_utils import validate_spdx_expression
+
 
 @dataclass
 class NormalizedMetadata:
@@ -126,6 +128,12 @@ class NormalizedMetadata:
                 merged_sources["hashes"] = f"{prior}, {other.source}"
 
         # Merge license_texts (combine both)
+        licenses = pick("licenses", self.licenses, other.licenses, is_list=True)
+        if not self.names_a_license and any(
+            validate_spdx_expression(lic) and "LicenseRef-" not in lic for lic in other.licenses
+        ):
+            # A text says less than the SPDX license another source knows it by
+            licenses = pick("licenses", [], other.licenses, is_list=True)
         merged_license_texts = dict(self.license_texts)
         for lic_id, text in other.license_texts.items():
             if lic_id not in merged_license_texts:
@@ -134,7 +142,7 @@ class NormalizedMetadata:
         return NormalizedMetadata(
             # Core fields - use self if present, otherwise other
             description=pick("description", self.description, other.description),
-            licenses=pick("licenses", self.licenses, other.licenses, is_list=True),
+            licenses=licenses,
             license_texts=merged_license_texts,
             supplier=pick("supplier", self.supplier, other.supplier),
             # URLs
@@ -160,6 +168,11 @@ class NormalizedMetadata:
             source=self.source or other.source,
             field_sources=merged_sources,
         )
+
+    @property
+    def names_a_license(self) -> bool:
+        """Whether a license is known by more than its text."""
+        return any(lic not in self.license_texts for lic in self.licenses)
 
     def has_data(self) -> bool:
         """Check if this metadata has any meaningful data."""

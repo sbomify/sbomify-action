@@ -1949,7 +1949,7 @@ class TestSPDXLicenseHandling:
         assert "license_declared" in " ".join(added_fields)
 
     def test_spdx_license_declared_with_multiple_licenses(self):
-        """Test that license_declared handles multiple licenses with OR operator."""
+        """Licenses from a source that does not say how they combine all apply."""
         metadata = NormalizedMetadata(licenses=["MIT", "Apache-2.0"], source="test")
         package = Package(
             spdx_id="SPDXRef-test",
@@ -1961,10 +1961,7 @@ class TestSPDXLicenseHandling:
         _apply_metadata_to_spdx_package(package, metadata)
 
         assert package.license_declared is not None
-        license_str = str(package.license_declared)
-        assert "MIT" in license_str
-        assert "Apache-2.0" in license_str
-        assert "OR" in license_str
+        assert str(package.license_declared) == "MIT AND Apache-2.0"
 
     def test_spdx_license_declared_not_override_existing(self):
         """Test that existing license_declared is not overridden."""

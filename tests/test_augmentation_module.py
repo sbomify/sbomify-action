@@ -20,6 +20,7 @@ from sbomify_action.augmentation import (
     augment_spdx_sbom,
     fetch_augmentation_metadata,
 )
+from sbomify_action.serialization import serialize_cyclonedx_bom
 
 
 class TestLicenseHandling:
@@ -99,12 +100,19 @@ class TestLicenseHandling:
         expression = licenses[0]["expression"]
         assert "MIT" in expression
         assert "Apache-2.0 OR GPL-3.0" in expression
-        assert "Custom Proprietary License" in expression
+        assert "LicenseRef-Custom-Proprietary-License" in expression
         assert " OR " in expression
 
+        # What the reference stands for is written as well
+        assert {p["name"]: p["value"] for p in bom_json["metadata"]["properties"]} == {
+            "sbomify:license:LicenseRef-Custom-Proprietary-License:text": "Custom license text here",
+            "sbomify:license:LicenseRef-Custom-Proprietary-License:name": "Custom Proprietary License",
+            "sbomify:license:LicenseRef-Custom-Proprietary-License:url": "https://test.com/license",
+        }
+
         # Verify the licenses are alternatives, not all required
-        # Should be: "MIT OR Apache-2.0 OR GPL-3.0 OR Custom Proprietary License"
-        # NOT: "MIT AND (Apache-2.0 OR GPL-3.0) AND Custom Proprietary License"
+        # Should be: "MIT OR Apache-2.0 OR GPL-3.0 OR LicenseRef-Custom-Proprietary-License"
+        # NOT: "MIT AND (Apache-2.0 OR GPL-3.0) AND LicenseRef-Custom-Proprietary-License"
 
         # Verify it's a valid LicenseExpression object
         license_obj = list(enriched_bom.metadata.licenses)[0]
@@ -1459,6 +1467,58 @@ class TestSupplierMerging:
 
         # Name should be replaced with backend
         assert enriched_bom.metadata.supplier.name == "Backend Supplier"
+
+
+class TestSupplierFromTheApi:
+    """The shapes the sbomify API answers with, rather than the ones CycloneDX uses."""
+
+    SUPPLIER = {
+        "name": "Acme",
+        "url": ["https://acme.test"],
+        "contacts": [{"name": "Security", "email": "security@acme.test", "phone": "+1"}, {"name": None}],
+    }
+
+    @staticmethod
+    def _bom(supplier: dict | None = None) -> Bom:
+        metadata = {"component": {"type": "application", "name": "app", "version": "1"}}
+        if supplier:
+            metadata["supplier"] = supplier
+        return Bom.from_json({"bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1, "metadata": metadata})
+
+    @staticmethod
+    def _supplier(bom: Bom) -> dict:
+        return json.loads(serialize_cyclonedx_bom(bom, "1.6"))["metadata"].get("supplier")
+
+    @pytest.mark.parametrize("key", ["contacts", "contact"])
+    def test_its_contacts_are_written(self, key):
+        supplier = {"name": "Acme", key: self.SUPPLIER["contacts"]}
+
+        bom = augment_cyclonedx_sbom(self._bom(), {"supplier": supplier}, spec_version="1.6")
+
+        assert self._supplier(bom) == {
+            "name": "Acme",
+            "contact": [{"name": "Security", "email": "security@acme.test", "phone": "+1"}],
+        }
+
+    def test_its_contacts_join_the_ones_already_there(self):
+        existing = {"name": "Existing", "contact": [{"name": "Support", "email": "support@existing.test"}]}
+
+        bom = augment_cyclonedx_sbom(self._bom(existing), {"supplier": self.SUPPLIER}, spec_version="1.6")
+
+        supplier = self._supplier(bom)
+        assert supplier["name"] == "Existing"
+        assert {c["name"] for c in supplier["contact"]} == {"Support", "Security"}
+
+    @pytest.mark.parametrize("override", [False, True])
+    @pytest.mark.parametrize("nothing", [{}, None, {"name": None, "url": None, "contacts": []}, {"contacts": [{}]}])
+    def test_an_empty_one_changes_nothing(self, nothing, override):
+        existing = {"name": "Existing", "url": ["https://existing.test"]}
+
+        with_one = augment_cyclonedx_sbom(self._bom(existing), {"supplier": nothing}, override, spec_version="1.6")
+        without = augment_cyclonedx_sbom(self._bom(), {"supplier": nothing}, override, spec_version="1.6")
+
+        assert self._supplier(with_one) == existing
+        assert self._supplier(without) is None
 
 
 class TestToolMetadataVersions:

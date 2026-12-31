@@ -309,6 +309,113 @@ def test_augmentation_of_a_document_describing_nothing_changes_no_package(caplog
 
 
 # ---------------------------------------------------------------------------
+# NOASSERTION and NONE state nothing, so what the action knows goes in their place.
+
+FILLED = {
+    "supplier": {"name": "sbomify", "url": ["https://sbomify.com"]},
+    "manufacturer": {"name": "Acme"},
+    "licenses": ["Apache-2.0"],
+    "vcs_url": "https://github.com/sbomify/action",
+}
+
+
+def root_fields(document) -> list[str]:
+    [root] = [p for p in document.packages if p.spdx_id == ROOT]
+    return [
+        str(f) for f in (root.supplier, root.originator, root.license_declared, root.homepage, root.download_location)
+    ]
+
+
+@pytest.mark.parametrize("nothing", ["NOASSERTION", "NONE", None])
+def test_augmentation_fills_what_the_generator_left_open(nothing):
+    from sbomify_action.augmentation import augment_spdx_sbom
+
+    document = syft_uv_lock()
+    root = document["packages"][-1]
+    for field in ("supplier", "originator", "licenseDeclared", "homepage"):
+        root.pop(field, None)
+        if nothing:
+            # NONE is not among the values of an actor.
+            root[field] = "NOASSERTION" if field in ("supplier", "originator") else nothing
+    root["downloadLocation"] = nothing or "NOASSERTION"
+    untouched = snapshot(parse(document))[:-1]
+
+    augmented = augment_spdx_sbom(parse(document), FILLED)
+
+    supplier, originator, licence, homepage, download_location = root_fields(augmented)
+    assert "sbomify" in supplier
+    assert "Acme" in originator
+    assert licence == "Apache-2.0"
+    assert homepage == "https://sbomify.com"
+    assert download_location == "git+https://github.com/sbomify/action"
+    assert snapshot(augmented)[:-1] == untouched
+
+
+def test_an_author_and_a_lockfile_are_filled_in_too():
+    from sbomify_action.augmentation import augment_spdx_sbom
+
+    document = syft_uv_lock()
+    document["packages"][-1]["originator"] = "NOASSERTION"
+    document["packages"].append({**package("SPDXRef-lock", "requirements.txt", "1"), "supplier": "NOASSERTION"})
+
+    augmented = augment_spdx_sbom(parse(document), {"supplier": {"name": "sbomify"}, "authors": [{"name": "Ann"}]})
+
+    assert "Ann" in root_fields(augmented)[1]
+    assert augmented.packages[-1].supplier.name == "sbomify"
+
+
+@pytest.mark.parametrize("override", [False, True])
+@pytest.mark.parametrize(
+    "licence", ["MIT", "MIT OR Apache-2.0", "MIT AND (Zlib OR GPL-2.0-only WITH Classpath-exception-2.0)"]
+)
+def test_augmentation_leaves_what_the_root_states_unless_told_to_override(licence, override):
+    from sbomify_action.augmentation import augment_spdx_sbom
+
+    document = syft_uv_lock()
+    document["packages"][-1] |= {
+        "supplier": "Organization: Theirs",
+        "originator": "Organization: Theirs",
+        "licenseDeclared": licence,
+        "homepage": "https://theirs.test",
+        "downloadLocation": "https://theirs.test/app.tgz",
+    }
+    before = root_fields(parse(document))
+
+    after = root_fields(augment_spdx_sbom(parse(document), FILLED, override_sbom_metadata=override))
+
+    # An address is only ever filled in, never replaced.
+    assert after[3:] == before[3:]
+    if override:
+        assert after[2] == "Apache-2.0"
+        assert "sbomify" in after[0] and "Acme" in after[1]
+    else:
+        assert after == before
+
+
+def test_enrichment_fills_what_the_generator_left_open():
+    from sbomify_action._enrichment.metadata import NormalizedMetadata
+    from sbomify_action.enrichment import _apply_metadata_to_spdx_package
+
+    document = syft_uv_lock()
+    document["packages"][0] |= {"homepage": "NOASSERTION", "originator": "NOASSERTION", "downloadLocation": "NONE"}
+    arrow = parse(document).packages[0]
+
+    _apply_metadata_to_spdx_package(
+        arrow,
+        NormalizedMetadata(
+            supplier="PyPI",
+            maintainer_name="Chris",
+            homepage="https://arrow.test",
+            registry_url="https://pypi.org/project/arrow/",
+            licenses=["Apache-2.0"],
+        ),
+    )
+
+    assert (arrow.supplier.name, arrow.originator.name) == ("PyPI", "Chris")
+    assert (arrow.homepage, arrow.download_location) == ("https://arrow.test", "https://pypi.org/project/arrow/")
+
+
+# ---------------------------------------------------------------------------
 # SPDX 3, where the root is the document's rootElement.
 
 
@@ -350,6 +457,55 @@ def test_spdx3_overrides_land_on_the_root_element(tmp_path, described):
     assert packages["urn:spdx.dev:pkg-test"] == expected
     [spdx_document] = [e for e in result["@graph"] if e.get("type") == "SpdxDocument"]
     assert spdx_document["name"] == NAME
+
+
+def rooted_on_an_sbom(roots: str | list[str]) -> dict:
+    """A document whose root is a software_Sbom that names the package, as Yocto writes it."""
+    document = spdx3_with_a_dependency_first(described=True)
+    document["@graph"][0]["rootElement"] = ["urn:spdx.dev:sbom"]
+    document["@graph"].append(
+        {
+            "type": "software_Sbom",
+            "spdxId": "urn:spdx.dev:sbom",
+            "creationInfo": "_:CreationInfo0",
+            "software_sbomType": ["build"],
+            "rootElement": roots,
+        }
+    )
+    return document
+
+
+@pytest.mark.parametrize("roots", ["urn:spdx.dev:pkg-test", ["urn:spdx.dev:gone", "urn:spdx.dev:pkg-test"]])
+def test_an_spdx3_root_is_found_through_the_sbom_that_names_it(tmp_path, roots):
+    from sbomify_action.augmentation import augment_spdx3_sbom
+
+    path = tmp_path / "sbom.spdx3.json"
+    path.write_text(json.dumps(rooted_on_an_sbom(roots)))
+    cli_main._apply_sbom_purl_override(str(path), Cfg())
+
+    augment_spdx3_sbom(str(path), str(path), BACKEND, component_name=NAME, component_version=VERSION)
+
+    result = json.loads(path.read_text())
+    packages = spdx3_packages(result)
+    assert packages["urn:spdx.dev:pkg-test"][:2] == (NAME, VERSION)
+    assert packages["urn:spdx.dev:pkg-dep"] == ("arrow", "1.4.0", "pkg:pypi/arrow@1.4.0")
+    [root] = [e for e in result["@graph"] if e.get("spdxId") == "urn:spdx.dev:pkg-test"]
+    [supplier] = [e for e in result["@graph"] if e.get("spdxId") == root["suppliedBy"]]
+    assert supplier["name"] == "sbomify"
+
+
+@pytest.mark.parametrize("roots", [[], ["urn:spdx.dev:gone"], ["urn:spdx.dev:sbom"]], ids=["none", "gone", "itself"])
+def test_augmenting_an_spdx3_document_without_a_root_package_says_so(tmp_path, caplog, roots):
+    from sbomify_action.augmentation import augment_spdx3_sbom
+
+    document = rooted_on_an_sbom(roots)
+    path = tmp_path / "sbom.spdx3.json"
+    path.write_text(json.dumps(document))
+
+    augment_spdx3_sbom(str(path), str(path), BACKEND, component_version=VERSION)
+
+    assert spdx3_packages(json.loads(path.read_text())) == spdx3_packages(document)
+    assert "names no root package" in caplog.text
 
 
 # ---------------------------------------------------------------------------

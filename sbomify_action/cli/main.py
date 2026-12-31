@@ -76,6 +76,7 @@ from ..serialization import (
     _fix_purl_encoding_bugs_in_json,
     get_spdx_json_root_package,
     load_cyclonedx_bom,
+    purl_at_version,
     sanitize_spdx_licenses,
     serialize_cyclonedx_bom,
 )
@@ -2986,15 +2987,10 @@ def _update_spdx_json_purl_version(package_json: dict[str, Any], new_version: st
         if ref.get("referenceType") == "purl":
             try:
                 old_purl = PackageURL.from_string(ref.get("referenceLocator", ""))
-                new_purl = PackageURL(
-                    type=old_purl.type,
-                    namespace=old_purl.namespace,
-                    name=old_purl.name,
-                    version=new_version,
-                    qualifiers=old_purl.qualifiers,
-                    subpath=old_purl.subpath,
-                )
-                ref["referenceLocator"] = str(new_purl)
+                new_purl = purl_at_version(old_purl, new_version)
+                if new_purl != old_purl:
+                    # Otherwise it stays as it is spelled, `sha256%3A` included.
+                    ref["referenceLocator"] = str(new_purl)
                 logger.debug(f"Updated SPDX package PURL version in JSON: {old_purl} -> {ref['referenceLocator']}")
                 return True
             except Exception as e:
@@ -3036,33 +3032,9 @@ def _apply_sbom_version_override(sbom_file: str, config: "Config") -> None:
                 # Apply version override to CycloneDX BOM object
                 if hasattr(parsed_object.metadata, "component") and parsed_object.metadata.component:
                     old_version = parsed_object.metadata.component.version
-                    old_bom_ref = (
-                        parsed_object.metadata.component.bom_ref.value
-                        if parsed_object.metadata.component.bom_ref
-                        else None
-                    )
                     parsed_object.metadata.component.version = config.component_version
                     # Also update the PURL version to maintain consistency
                     _update_component_purl_version(parsed_object.metadata.component, config.component_version)
-                    # Update dependency graph if bom_ref changed
-                    new_bom_ref = (
-                        parsed_object.metadata.component.bom_ref.value
-                        if parsed_object.metadata.component.bom_ref
-                        else None
-                    )
-                    if old_bom_ref and new_bom_ref and old_bom_ref != new_bom_ref:
-
-                        def _update_dep_refs(deps: Any) -> None:
-                            for dep in deps:
-                                dep_ref = getattr(dep, "ref", None)
-                                if dep_ref is not None and getattr(dep_ref, "value", None) == old_bom_ref:
-                                    dep_ref.value = new_bom_ref
-                                nested = getattr(dep, "dependencies", None)
-                                if nested:
-                                    _update_dep_refs(nested)
-
-                        if parsed_object.dependencies:
-                            _update_dep_refs(parsed_object.dependencies)
                 else:
                     # Create component if it doesn't exist
                     component_name = original_json.get("metadata", {}).get("component", {}).get("name", "unknown")

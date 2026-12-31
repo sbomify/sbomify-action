@@ -16,12 +16,14 @@ import copy
 import json
 import re
 import uuid
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from semantic_version import Version
 from spdx_tools.spdx.casing_tools import snake_case_to_camel_case as _s2c
+from spdx_tools.spdx.model import ExtractedLicensingInfo  # type: ignore[attr-defined]
 from spdx_tools.spdx3.model import (
     CreationInfo,
     ExternalIdentifier,
@@ -41,7 +43,6 @@ from spdx_tools.spdx3.model import (
 )
 from spdx_tools.spdx3.model.licensing import (
     CustomLicense,
-    DisjunctiveLicenseSet,
     ListedLicense,
     NoAssertionLicense,
     NoneLicense,
@@ -54,6 +55,7 @@ from spdx_tools.spdx3.writer.json_ld.json_ld_converter import (
     convert_payload_to_json_ld_list_of_elements,
 )
 
+from .carry_over import carry_over
 from .logging_config import logger
 
 # Explicitly re-export spdx_tools model types used by other modules
@@ -91,13 +93,18 @@ class Spdx3Payload(Payload):  # type: ignore[misc]
         # creationInfo's specVersion, which no producer wrote and no consumer
         # can resolve.
         self.context_url: str | None = None
-        # Values 3.0.1 defines and spdx-tools 0.8.5 does not, keyed by spdxId
-        # and written back verbatim. A typed field cannot hold a string its
-        # enum does not know, so without this the purposes Yocto emits
-        # (`specification`, `filesystemImage`) are dropped and 37 of 3.0.1's
-        # 59 relationship types, both licence relationships included, come out
-        # as `other`.
-        self.kept_raw_fields: dict[str, dict[str, Any]] = {}
+        # Relationship types 3.0.1 defines and spdx-tools 0.8.5 does not, keyed
+        # by spdxId. 37 of 59 are not in its enum, both licence relationships
+        # included, and read as `other`.
+        self.raw_relationship_types: dict[str, str] = {}
+        # What each LicenseRef stands for that the action uses in a licence.
+        self.license_refs: dict[str, ExtractedLicensingInfo] = {}
+        # The graph as it arrived, and as the model writes it when nothing has
+        # been edited. What differs between the second and what the model writes
+        # later is what the action changed; everything else is written back from
+        # the first. None for a payload that was not read from a document.
+        self.arrived: list[dict[str, Any]] | None = None
+        self.as_modelled: list[dict[str, Any]] = []
 
 
 # ---------------------------------------------------------------------------
@@ -155,12 +162,19 @@ _SOFTWARE_PROPERTY_RENAMES: dict[str, str] = {
     "contentIdentifier": "software_contentIdentifier",
 }
 
-# Map HashAlgorithm enum names (upper) to enum values
-_HASH_ALGORITHMS: dict[str, HashAlgorithm] = {a.name.lower(): a for a in HashAlgorithm}
-
 # The spdx_tools writer serializes enum names via snake_case_to_camel_case
 # (producing camelCase strings).  We build lookup dicts that accept both the
 # camelCase and raw snake_case forms.  _s2c is imported at module top.
+
+# Map HashAlgorithm enum names
+_HASH_ALGORITHMS: dict[str, HashAlgorithm] = {}
+for _e in HashAlgorithm:
+    _HASH_ALGORITHMS[_s2c(_e.name).lower()] = _e
+    _HASH_ALGORITHMS[_e.name.lower()] = _e
+
+# The algorithms 3.0.1 does not spell in camelCase: `sha3_256`, not `sha3256`,
+# and `blake2b256`, not `blake2B256`.
+_HASH_SPELLINGS = {_s2c(_e.name): _e.name.lower() for _e in HashAlgorithm if _e.name.startswith(("SHA3_", "BLAKE2B"))}
 
 # Map ExternalReferenceType enum names
 _EXT_REF_TYPES: dict[str, ExternalReferenceType] = {}
@@ -422,6 +436,7 @@ def _parse_common_fields(
     spdx_id = elem.get("@id") or elem.get("spdxId")
     if not spdx_id:
         spdx_id = f"urn:spdx.dev:{uuid.uuid4()}"
+        elem["spdxId"] = spdx_id
         logger.warning(f"Element missing @id/spdxId, generated fallback: {spdx_id}")
     result["spdx_id"] = spdx_id
 
@@ -592,56 +607,16 @@ def _parse_spdx_document(elem: dict[str, Any], ci_map: dict[str, CreationInfo] |
     return SpdxDocument(**fields)
 
 
-def _keep(payload: "Spdx3Payload", elem: dict[str, Any], kept: dict[str, Any]) -> None:
-    """Stash raw fields to write back verbatim, keyed by the element's id."""
-    spdx_id = elem.get("@id") or elem.get("spdxId")
-    if kept and isinstance(spdx_id, str) and spdx_id:
-        payload.kept_raw_fields.setdefault(spdx_id, {}).update(kept)
-
-
 def _capture_unmodelled_relationship_type(payload: "Spdx3Payload", elem: dict[str, Any]) -> None:
     """Keep a relationship type the library's enum predates.
 
-    spdx-tools 0.8.5 holds 62 relationship types and 37 of 3.0.1's 59 are not
-    among them, both licence relationships included. Its parser maps anything
-    it does not recognise to ``other``, which is itself a legal value, so the
-    rewritten document passes the schema while saying something different from
-    what the producer wrote: a package's declared licence, a static link and a
-    prerequisite all come back as an unspecified relationship to the same
-    target.
+    Its parser maps anything it does not recognise to ``other``, and the callers
+    that look for a package's licence need to know which of those it was.
     """
     rel_type = elem.get("relationshipType")
-    if isinstance(rel_type, str) and rel_type and rel_type.lower() not in _REL_TYPES:
-        _keep(payload, elem, {"relationshipType": rel_type})
-
-
-def _capture_unmodelled_purposes(payload: "Spdx3Payload", elem: dict[str, Any]) -> None:
-    """Keep purpose values the library's enum predates.
-
-    spdx-tools 0.8.5 models a pre-3.0.1 SoftwarePurpose, so a value the
-    producer wrote and the schema accepts would otherwise be logged and
-    dropped. Measured on the published Yocto 6.0.3 image SBOM: 38 packages
-    lost their primaryPurpose, the image itself among them.
-    """
-    kept: dict[str, Any] = {}
-
-    primary = _get_sw(elem, "primaryPurpose")
-    if isinstance(primary, str) and primary.lower() not in _SW_PURPOSES:
-        kept["software_primaryPurpose"] = primary
-
-    additional = _get_sw(elem, "additionalPurpose") or []
-    if isinstance(additional, str):
-        additional = [additional]
-    if isinstance(additional, list):
-        unknown = [a for a in additional if isinstance(a, str) and a.lower() not in _SW_PURPOSES]
-        if unknown:
-            # The whole list, not just the strangers. Restoring is a plain
-            # overwrite of the serialized value, so keeping only the unknown
-            # ones dropped every purpose the library did understand:
-            # ["library", "specification"] came back as ["specification"].
-            kept["software_additionalPurpose"] = [a for a in additional if isinstance(a, str)]
-
-    _keep(payload, elem, kept)
+    spdx_id = elem.get("@id") or elem.get("spdxId")
+    if isinstance(rel_type, str) and rel_type.lower() not in _REL_TYPES and isinstance(spdx_id, str):
+        payload.raw_relationship_types[spdx_id] = rel_type
 
 
 #: Where SPDX publishes the licence list. A bare id in the draft location means
@@ -848,10 +823,8 @@ def parse_spdx3_data(data: dict[str, Any]) -> Spdx3Payload:
                 _capture_document_fields(payload, elem, raw_creation_infos)
             elif elem_type == "Package":
                 payload.add_element(_parse_package(elem, ci_map))
-                _capture_unmodelled_purposes(payload, elem)
             elif elem_type == "File":
                 payload.add_element(_parse_file(elem, ci_map))
-                _capture_unmodelled_purposes(payload, elem)
             elif elem_type == "Organization":
                 payload.add_element(_parse_agent(elem, Organization, ci_map))
             elif elem_type == "Person":
@@ -877,12 +850,49 @@ def parse_spdx3_data(data: dict[str, Any]) -> Spdx3Payload:
             logger.warning(f"Failed to parse SPDX 3 element {spdx_id} (type={elem_type}): {e}")
             payload.passthrough_elements.append(elem)
 
+    payload.arrived = _as_it_arrived(payload, graph)
+    payload.as_modelled = _modelled_elements(payload)
     return payload
+
+
+def _as_it_arrived(payload: Spdx3Payload, graph: list[Any]) -> list[dict[str, Any]]:
+    """The input's own elements, spelled the way 3.0.1 spells them.
+
+    The older spellings are read and not written, so they are brought up to date
+    here as they are in what the model writes. Nothing else about them changes.
+    """
+    not_modelled = {id(elem) for elem in payload.passthrough_elements}
+    elements = []
+    for elem in graph:
+        if not isinstance(elem, dict):
+            continue
+        copied = copy.deepcopy(elem)
+        if id(elem) in not_modelled:
+            _normalize_passthrough_element(copied)
+        else:
+            _normalize_serialized_element(copied)
+        elements.append(copied)
+    _restore_document_fields(payload, elements)
+    return elements
 
 
 # ---------------------------------------------------------------------------
 # Writer  (Payload → JSON-LD file)
 # ---------------------------------------------------------------------------
+
+
+#: The properties the parser accepts a bare value for and 3.0.1 defines as arrays.
+_SET_VALUED = (
+    "element",
+    "rootElement",
+    "to",
+    "originatedBy",
+    "standardName",
+    "externalRef",
+    "externalIdentifier",
+    "verifiedUsing",
+    "software_additionalPurpose",
+)
 
 
 def _normalize_serialized_element(elem: dict[str, Any]) -> None:
@@ -938,6 +948,11 @@ def _normalize_serialized_element(elem: dict[str, Any]) -> None:
         else:
             del elem["suppliedBy"]
 
+    # The parser reads one value where a set belongs. The schema does not.
+    for key in _SET_VALUED:
+        if isinstance(elem.get(key), (str, dict)):
+            elem[key] = [elem[key]]
+
     _strip_draft_creation_info_fields(elem)
 
     # --- recurse into nested dicts / lists ---
@@ -973,6 +988,8 @@ def _normalize_nested_dict(d: dict[str, Any]) -> None:
         d["type"] = "ExternalRef"
     if "externalReferenceType" in d:
         d["externalRefType"] = d.pop("externalReferenceType")
+    if d.get("algorithm") in _HASH_SPELLINGS:
+        d["algorithm"] = _HASH_SPELLINGS[d["algorithm"]]
     _strip_draft_creation_info_fields(d)
     # Recurse for deeper nesting (e.g. ExternalIdentifier inside verifiedUsing)
     for value in d.values():
@@ -1009,18 +1026,7 @@ def _normalize_passthrough_element(elem: dict[str, Any]) -> None:
                     _normalize_nested_dict(item)
 
 
-def _restore_kept_raw_fields(payload: Payload, element_list: list[dict[str, Any]]) -> None:
-    """Put back every value the library's enums could not hold."""
-    if not isinstance(payload, Spdx3Payload) or not payload.kept_raw_fields:
-        return
-    for elem in element_list:
-        spdx_id = elem.get("spdxId") or elem.get("@id")
-        kept = payload.kept_raw_fields.get(spdx_id) if isinstance(spdx_id, str) else None
-        if kept:
-            elem.update(kept)
-
-
-def _restore_document_fields(payload: Payload, element_list: list[dict[str, Any]]) -> None:
+def _restore_document_fields(payload: Spdx3Payload, element_list: list[dict[str, Any]]) -> None:
     """Write dataLicense and profileConformance onto the SpdxDocument.
 
     3.0.1 puts both there; the draft model spdx-tools 0.8.5 implements has no
@@ -1028,8 +1034,6 @@ def _restore_document_fields(payload: Payload, element_list: list[dict[str, Any]
     that declared no profileConformance does not gain one: claiming a profile
     asserts that every contained element meets its restrictions.
     """
-    if not isinstance(payload, Spdx3Payload):
-        return
     for elem in element_list:
         if elem.get("type") != "SpdxDocument":
             continue
@@ -1137,7 +1141,9 @@ def _minted_license_id(kind: str, subject: str, relationship_type: str, expressi
     return f"urn:spdx.dev:{uuid.uuid5(uuid.NAMESPACE_URL, seed)}"
 
 
-def _licenses_as_relationships(element_list: list[dict[str, Any]]) -> None:
+def _licenses_as_relationships(
+    element_list: list[dict[str, Any]], defined: dict[str, ExtractedLicensingInfo] | None = None
+) -> None:
     """Express the licence fields the way 3.0.1 does, as relationships.
 
     3.0.1 has no ``declaredLicense`` or ``concludedLicense`` property: it
@@ -1150,6 +1156,8 @@ def _licenses_as_relationships(element_list: list[dict[str, Any]]) -> None:
     unreadable: a reader that follows the spec, sbomify's own included, looks
     for the relationship and finds nothing, so the licence the action just
     worked out is one nobody downstream can see.
+
+    *defined* says what the LicenseRefs in those fields stand for.
     """
     document = next((e for e in element_list if e.get("type") == "SpdxDocument"), None)
     added: list[dict[str, Any]] = []
@@ -1193,6 +1201,56 @@ def _licenses_as_relationships(element_list: list[dict[str, Any]]) -> None:
     # assert a completeness nobody wrote.
     if document and isinstance(document.get("element"), list):
         document["element"].extend(e["spdxId"] for e in added)
+    define_spdx3_license_refs(element_list, [e for e in added if e["type"] != "Relationship"], defined or {})
+
+
+def define_spdx3_license_refs(
+    element_list: list[Any], expressions: list[dict[str, Any]], defined: dict[str, ExtractedLicensingInfo]
+) -> None:
+    """Add what the LicenseRefs in *expressions* stand for to *element_list*.
+
+    3.0.1 has no table of them. The expression maps each reference it makes to
+    a SimpleLicensingText.
+
+    Args:
+        element_list: the graph
+        expressions: the LicenseExpression elements in it that the action wrote.
+            What the others refer to is for their author to say.
+        defined: what each reference stands for
+    """
+    if not (expressions and defined):
+        return
+    document = next((e for e in element_list if isinstance(e, dict) and e.get("type") == "SpdxDocument"), None)
+    ids = {e.get("spdxId") for e in element_list if isinstance(e, dict)}
+    for elem in expressions:
+        mapped = {entry.get("key") for entry in elem.get("simplelicensing_customIdToUri", [])}
+        for ref in re.findall(r"LicenseRef-[a-zA-Z0-9.-]+", elem["simplelicensing_licenseExpression"]):
+            if ref not in defined or ref in mapped:
+                continue
+            mapped.add(ref)
+            info = defined[ref]
+            text_id = _minted_license_id("text", ref, "", info.extracted_text or "")
+            elem.setdefault("simplelicensing_customIdToUri", []).append(
+                {"type": "DictionaryEntry", "key": ref, "value": text_id}
+            )
+            if text_id in ids:
+                continue
+            ids.add(text_id)
+            text = {
+                "type": "simplelicensing_SimpleLicensingText",
+                "spdxId": text_id,
+                "name": info.license_name or ref,
+                "simplelicensing_licenseText": info.extracted_text or "License text not provided",
+            }
+            if elem.get("creationInfo"):
+                text["creationInfo"] = copy.deepcopy(elem["creationInfo"])
+            if info.cross_references:
+                text["externalRef"] = [
+                    {"type": "ExternalRef", "externalRefType": "license", "locator": info.cross_references}
+                ]
+            element_list.append(text)
+            if document and isinstance(document.get("element"), list):
+                document["element"].append(text_id)
 
 
 def _creation_infos_in(node: Any) -> list[dict[str, Any]]:
@@ -1358,6 +1416,32 @@ def _add_the_action_agent(element_list: list[dict[str, Any]]) -> None:
     )
 
 
+def _modelled_elements(payload: Payload) -> list[dict[str, Any]]:
+    """The payload as the elements of a graph, holding what the model can hold."""
+    element_list: list[dict[str, Any]] = convert_payload_to_json_ld_list_of_elements(payload)
+
+    # Post-process serialized elements to fix spdx_tools converter output:
+    # 1. Normalize @type→type, @id→spdxId (context aliases)
+    # 2. Restore type prefixes (e.g. "Package" → "software_Package")
+    # 3. Add software_ prefix to property names (e.g. "packageVersion" → "software_packageVersion")
+    for elem in element_list:
+        _normalize_serialized_element(elem)
+
+    # Re-attach passthrough elements that were not parsed into model objects.
+    # Deep-copy to avoid mutating the originals (normalization modifies in place,
+    # so calling this twice on the same payload would corrupt data).
+    # Preserve blank-node @id values (e.g. "_:CreationInfo0") since spdxId must
+    # be an IRI per the spec.
+    passthrough = payload.passthrough_elements if isinstance(payload, Spdx3Payload) else []
+    if passthrough:
+        passthrough_copy = copy.deepcopy(passthrough)
+        for elem in passthrough_copy:
+            _normalize_passthrough_element(elem)
+        element_list.extend(passthrough_copy)
+
+    return element_list
+
+
 def write_spdx3_file(
     payload: Payload,
     file_path: str,
@@ -1378,30 +1462,17 @@ def write_spdx3_file(
     if context_url is None:
         context_url = getattr(payload, "context_url", None) or SPDX3_CONTEXT_URL
 
-    element_list = convert_payload_to_json_ld_list_of_elements(payload)
-
-    # Post-process serialized elements to fix spdx_tools converter output:
-    # 1. Normalize @type→type, @id→spdxId (context aliases)
-    # 2. Restore type prefixes (e.g. "Package" → "software_Package")
-    # 3. Add software_ prefix to property names (e.g. "packageVersion" → "software_packageVersion")
-    for elem in element_list:
-        _normalize_serialized_element(elem)
-
-    # Re-attach passthrough elements that were not parsed into model objects.
-    # Deep-copy to avoid mutating the originals (normalization modifies in place,
-    # so calling write_spdx3_file twice on the same payload would corrupt data).
-    # Preserve blank-node @id values (e.g. "_:CreationInfo0") since spdxId must
-    # be an IRI per the spec.
-    passthrough = payload.passthrough_elements if isinstance(payload, Spdx3Payload) else []
-    if passthrough:
-        passthrough_copy = copy.deepcopy(passthrough)
-        for elem in passthrough_copy:
-            _normalize_passthrough_element(elem)
-        element_list.extend(passthrough_copy)
-
-    _restore_kept_raw_fields(payload, element_list)
-    _restore_document_fields(payload, element_list)
-    _licenses_as_relationships(element_list)
+    element_list = _modelled_elements(payload)
+    if isinstance(payload, Spdx3Payload) and payload.arrived is not None:
+        # A copy, because what follows edits the elements and the payload keeps its own.
+        element_list = copy.deepcopy(carry_over(payload.arrived, payload.as_modelled, element_list))
+        # A document that did not list its elements does not start to, because a
+        # list of what the action added would say that this is all there is.
+        listing = {elem.get("spdxId") for elem in payload.arrived if "element" in elem}
+        for elem in element_list:
+            if elem.get("type") == "SpdxDocument" and elem.get("spdxId") not in listing:
+                elem.pop("element", None)
+    _licenses_as_relationships(element_list, payload.license_refs if isinstance(payload, Spdx3Payload) else None)
     _add_the_action_agent(element_list)
     # After the agent, so the one it mints for itself is aligned too.
     declared = _align_minted_spec_versions(element_list, context_url)
@@ -1434,73 +1505,112 @@ def get_spdx3_packages(payload: Payload) -> list[Package]:
 
 
 def get_spdx3_root_package(payload: Payload) -> Package | None:
-    """Find the root package (referenced by ``SpdxDocument.root_element``).
+    """Find the root package (what ``SpdxDocument.root_element`` leads to).
 
     Returns the first Package found among the document's ``root_element``
     references, or ``None``. Never the first package in the payload: that is
     a dependency as often as not, and callers write the component's name,
     version and PURL to whatever this returns.
+
+    A document may root on a ``software_Sbom`` that roots on the package, which
+    is what Yocto writes. The library does not model that element, so it is
+    looked up among the ones carried through.
     """
     doc = get_spdx3_document(payload)
     if doc is None:
         return None
 
-    for root_id in doc.root_element:
-        try:
-            element = payload.get_element(root_id)
-            if isinstance(element, Package):
-                return element
-        except KeyError:
+    elements: dict[str, Any] = payload.get_full_map()
+    collections: dict[str, Any] = {}
+    if isinstance(payload, Spdx3Payload):
+        collections = {elem.get("spdxId") or elem.get("@id") or "": elem for elem in payload.passthrough_elements}
+
+    queue, seen = list(doc.root_element), set()
+    for root_id in queue:
+        if not isinstance(root_id, str) or root_id in seen:
             continue
+        seen.add(root_id)
+        if isinstance(elements.get(root_id), Package):
+            return elements[root_id]
+        roots = collections.get(root_id, {}).get("rootElement", [])
+        queue.extend([roots] if isinstance(roots, str) else roots)
 
     return None
 
 
-def spdx3_ids_stating_a_license(payload: Payload, relationship_type: str = "hasDeclaredLicense") -> set[str]:
-    """Every spdxId that already states a licence through *relationship_type*.
+#: The individuals that stand for NOASSERTION and NONE, by term and by IRI.
+_NO_VALUE = re.compile(r"(?:https?://spdx\.org/rdf/.+/|expandedlicensing_)?(?:NoAssertion|None)(?:License|Element)?")
 
-    One pass over the payload, for callers asking about many packages.
-    :func:`spdx3_license_relationships` answers for one and returns the
-    relationship objects, which a caller replacing a licence needs; asking it
-    per package walks the whole payload each time, and an enrichment run over
-    a large document is packages times elements of that.
-    """
-    kept = payload.kept_raw_fields if isinstance(payload, Spdx3Payload) else {}
-    stating: set[str] = set()
-    for element in payload.get_full_map().values():
-        if not isinstance(element, Relationship):
-            continue
-        raw = kept.get(element.spdx_id, {}).get("relationshipType")
-        name = raw or _REL_TYPE_NAMES.get(element.relationship_type)
-        if name == relationship_type and isinstance(element.from_element, str):
-            stating.add(element.from_element)
-    return stating
+
+def spdx3_is_unset(references: Iterable[str]) -> bool:
+    """Whether *references* lead to nothing but NOASSERTION and NONE, or there are none."""
+    return all(_NO_VALUE.fullmatch(reference) for reference in references)
 
 
 def spdx3_license_relationships(
-    payload: Payload,
-    spdx_id: str,
-    relationship_type: str = "hasDeclaredLicense",
-) -> list[Relationship]:
-    """The relationships through which *spdx_id* already states a licence.
+    payload: Payload, relationship_type: str = "hasDeclaredLicense"
+) -> dict[str, list[Relationship]]:
+    """The relationships that name a license, by the spdxId of what they name it for.
 
     3.0.1 states a licence as a Relationship and spdx-tools has no field for
     it, so a package whose author declared one parses with declared_license
     unset. Read as "no licence", that is how the action came to add a second,
     possibly contradicting declaration to a package that already had one.
+
+    All of them at once, because asking per package walks the whole payload
+    each time.
     """
-    kept = payload.kept_raw_fields if isinstance(payload, Spdx3Payload) else {}
-    found = []
+    raw_types = payload.raw_relationship_types if isinstance(payload, Spdx3Payload) else {}
+    found: dict[str, list[Relationship]] = {}
     for element in payload.get_full_map().values():
-        if not isinstance(element, Relationship) or element.from_element != spdx_id:
+        if not isinstance(element, Relationship) or not isinstance(element.from_element, str):
             continue
-        raw = kept.get(element.spdx_id, {}).get("relationshipType")
+        raw = raw_types.get(element.spdx_id)
         # The raw value when the library's enum could not hold it, which is
         # the case for every licence relationship in 3.0.1; the enum's own
         # spelling otherwise, so this keeps working if that changes.
         if (raw or _REL_TYPE_NAMES.get(element.relationship_type)) == relationship_type:
-            found.append(element)
+            found.setdefault(element.from_element, []).append(element)
     return found
+
+
+def spdx3_ids_stating_a_license(payload: Payload, relationships: dict[str, list[Relationship]]) -> set[str]:
+    """Every spdxId that has a declared license, NOASSERTION and NONE not being one.
+
+    Args:
+        payload: the document
+        relationships: its declarations, from :func:`spdx3_license_relationships`
+    """
+    without_value, stating = set(), set()
+    if isinstance(payload, Spdx3Payload):
+        for element in payload.arrived or []:
+            expression = element.get("simplelicensing_licenseExpression")
+            if expression in ("NOASSERTION", "NONE"):
+                without_value.add(element.get("spdxId"))
+            # The field of the draft, which older versions of the action wrote.
+            if _license_expression_text(element.get("declaredLicense")) not in (None, "NOASSERTION", "NONE"):
+                stating.add(str(element.get("spdxId")))
+    for subject, declarations in relationships.items():
+        named = {target for relationship in declarations for target in relationship.to}
+        if not spdx3_is_unset(named - without_value):
+            stating.add(subject)
+    return stating
+
+
+def remove_spdx3_relationships(payload: Payload, relationships: Iterable[Relationship]) -> None:
+    """Take *relationships* out of the graph and out of the document's own inventory.
+
+    A document that lists its elements is asserting what it contains, so leaving
+    the id there would have it claim an element the graph no longer holds, which
+    no reader can resolve and no schema catches: JSON Schema cannot follow a
+    cross-reference.
+    """
+    gone = {relationship.spdx_id for relationship in relationships}
+    for spdx_id in gone:
+        payload.get_full_map().pop(spdx_id, None)
+    doc = get_spdx3_document(payload)
+    if doc and gone:
+        doc.element = [spdx_id for spdx_id in doc.element if spdx_id not in gone]
 
 
 def make_spdx3_creation_info(
@@ -1551,28 +1661,3 @@ def spdx3_license_from_string(license_str: str) -> ListedLicense | CustomLicense
         license_name=license_str,
         license_text=license_str,
     )
-
-
-def spdx3_licenses_from_list(
-    license_ids: list[str],
-) -> DisjunctiveLicenseSet | ListedLicense | CustomLicense | NoAssertionLicense | NoneLicense:
-    """Convert a list of license ID strings to an SPDX 3 license field.
-
-    Single license → :class:`ListedLicense`.
-    Multiple → :class:`DisjunctiveLicenseSet`.
-    """
-    if not license_ids:
-        return NoAssertionLicense()
-
-    members = [spdx3_license_from_string(lid) for lid in license_ids]
-    if len(members) == 1:
-        return members[0]
-
-    # Filter out NoAssertion/None for the set
-    valid = [m for m in members if not isinstance(m, (NoAssertionLicense, NoneLicense))]
-    if not valid:
-        return NoAssertionLicense()
-    if len(valid) == 1:
-        return valid[0]
-
-    return DisjunctiveLicenseSet(member=valid)

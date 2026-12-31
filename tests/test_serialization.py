@@ -5,12 +5,14 @@ import copy
 import json
 import os
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from cyclonedx.model import BomRef
 from cyclonedx.model.bom import Bom
 from cyclonedx.model.component import Component, ComponentType
 from cyclonedx.model.dependency import Dependency
+from license_expression import Licensing
 
 from sbomify_action.serialization import (
     _UNKNOWN_VERSION,
@@ -18,7 +20,9 @@ from sbomify_action.serialization import (
     _extract_component_info_from_purl,
     _fix_purl_encoding_bugs_in_json,
     _is_invalid_purl,
+    _spdx_licensing_singleton,
     link_root_dependencies,
+    load_cyclonedx_bom,
     normalize_purl,
     restore_spdx_document_describes,
     sanitize_cyclonedx_licenses,
@@ -29,6 +33,7 @@ from sbomify_action.serialization import (
     sanitize_spdx_purls,
     serialize_cyclonedx_bom,
 )
+from sbomify_action.validation import validate_sbom_data
 
 
 class TestExtractComponentInfoFromPurl:
@@ -291,6 +296,62 @@ class TestSanitizeDependencyGraph:
         stubs_added = sanitize_dependency_graph(bom)
         assert stubs_added == 0
         assert len(bom.components) == 0  # No stubs added
+
+    def test_a_component_is_known_wherever_it_sits(self):
+        """A stub for a component that is there, one level down, describes it a second time."""
+        document = {
+            "bomFormat": "CycloneDX",
+            "specVersion": "1.6",
+            "metadata": {
+                "component": {
+                    "type": "application",
+                    "name": "app",
+                    "bom-ref": "root",
+                    "components": [{"type": "library", "name": "module", "bom-ref": "module"}],
+                },
+                "tools": {
+                    "components": [{"type": "application", "name": "tool", "bom-ref": "tool"}],
+                    "services": [{"name": "scanner", "bom-ref": "scanner"}],
+                },
+            },
+            "components": [
+                {
+                    "type": "library",
+                    "name": "outer",
+                    "bom-ref": "outer",
+                    "components": [
+                        {
+                            "type": "library",
+                            "name": "inner",
+                            "bom-ref": "inner",
+                            "components": [{"type": "library", "name": "innermost", "bom-ref": "innermost"}],
+                        }
+                    ],
+                }
+            ],
+            "services": [{"name": "api", "bom-ref": "api", "services": [{"name": "auth", "bom-ref": "auth"}]}],
+            "dependencies": [
+                {"ref": "root", "dependsOn": ["module", "outer", "api"]},
+                {"ref": "inner", "dependsOn": ["innermost", "auth"]},
+                {"ref": "tool", "dependsOn": ["scanner"]},
+            ],
+        }
+        bom = load_cyclonedx_bom(json.loads(json.dumps(document)))
+
+        assert sanitize_dependency_graph(bom) == 0
+        assert json.loads(serialize_cyclonedx_bom(bom, "1.6")) == document
+
+    def test_stubs_are_added_in_the_same_order_every_time(self):
+        bom = Bom()
+        root = Dependency(ref=BomRef("root"))
+        root.dependencies.update(Dependency(ref=BomRef(f"pkg:npm/p{n}@1")) for n in range(20))
+        bom.dependencies.add(root)
+
+        with patch("sbomify_action.serialization.get_transformation_tracker") as tracker:
+            sanitize_dependency_graph(bom)
+
+        added = [call.args[0] for call in tracker.return_value.record_stub_added.call_args_list]
+        assert added == sorted(added)
 
     def test_bom_validates_after_sanitization(self):
         """Test that the BOM passes validation after sanitization."""
@@ -643,8 +704,12 @@ class TestLinkRootDependencies:
 
         assert linked == 0
 
-    def test_root_without_bomref_does_nothing(self):
-        """Test that root component without bom-ref is not modified."""
+    def test_root_without_bomref_gets_one_to_be_linked_by(self):
+        """The graph names components by bom-ref, so linking the root gives it one.
+
+        Linking used to skip it and leave it to the serializer, which writes a
+        random one, so that the next step linked it by that.
+        """
         bom = Bom()
 
         # Add root component without bom-ref
@@ -666,7 +731,8 @@ class TestLinkRootDependencies:
 
         linked = link_root_dependencies(bom)
 
-        assert linked == 0
+        assert linked == 1
+        assert root.bom_ref.value == "my-app@1.0.0"
 
     def test_creates_root_dep_entry_if_missing(self):
         """Test that root dependency entry is created if it doesn't exist."""
@@ -1816,6 +1882,21 @@ class TestSanitizeSpdxLicenses:
         assert count == 0
         assert data["packages"][0]["licenseConcluded"] == "GPL-2.0-only WITH Classpath-exception-2.0"
 
+    def test_the_license_list_is_loaded_once(self, monkeypatch):
+        """Loading it takes milliseconds, and a document has a license field or two per package."""
+        loads = []
+
+        def load(symbols):
+            loads.append(1)
+            return Licensing(symbols)
+
+        monkeypatch.setattr("sbomify_action.serialization.Licensing", load)
+        _spdx_licensing_singleton.cache_clear()
+        data = {"packages": [{"licenseConcluded": value} for value in ("MIT", "FakeLicense", "FakeLicense")]}
+
+        assert sanitize_spdx_licenses(data) == 2, "an unknown license must stay unknown the second time"
+        assert len(loads) == 1
+
 
 class TestRestoreSpdxDocumentDescribes:
     """Tests for restore_spdx_document_describes function."""
@@ -2193,8 +2274,9 @@ class TestSanitizeCycloneDXLicenses:
         assert data["components"][0]["licenses"][0]["expression"] == "MIT"
         assert "license" not in data["components"][0]["licenses"][0]
 
-    def test_mixed_metadata_licenses_consolidated(self):
-        """Mixed license/expression in metadata.licenses should be consolidated."""
+    def test_mixed_metadata_licenses_are_listed(self):
+        """An expression next to a listed licence is listed by name: the document
+        gives no operator between the two."""
         data = {
             "metadata": {
                 "licenses": [
@@ -2206,11 +2288,10 @@ class TestSanitizeCycloneDXLicenses:
         }
         count = sanitize_cyclonedx_licenses(data)
         assert count >= 2
-        licenses = data["metadata"]["licenses"]
-        assert len(licenses) == 1
-        assert "expression" in licenses[0]
-        assert "MIT" in licenses[0]["expression"]
-        assert "GPL-2.0-only" in licenses[0]["expression"]
+        assert data["metadata"]["licenses"] == [
+            {"license": {"id": "MIT"}},
+            {"license": {"name": "GPL-2.0-only OR Apache-2.0"}},
+        ]
 
     def test_nested_compound_with_parentheses(self):
         """Nested compound like (MIT OR BSD) AND Apache should move to expression."""
@@ -2226,44 +2307,71 @@ class TestSanitizeCycloneDXLicenses:
         assert count == 1
         assert data["components"][0]["licenses"][0]["expression"] == "(MIT OR BSD-2-Clause) AND Apache-2.0"
 
-    def test_mixed_valid_and_compound_consolidated(self):
-        """Component with valid ID + compound expression should consolidate."""
+    @pytest.mark.parametrize("version", ["1.4", "1.6"])
+    def test_mixed_licenses_keep_all_they_say(self, version):
+        """A listed licence, an expression, a compound id with a text, and a custom one."""
+        text = {"content": "The text"}
         data = {
+            "bomFormat": "CycloneDX",
+            "specVersion": version,
+            "version": 1,
             "components": [
                 {
+                    "type": "library",
                     "name": "pkg",
+                    "version": "1",
                     "licenses": [
-                        {"license": {"id": "MIT"}},
-                        {"license": {"id": "GPL-2.0-only OR LGPL-2.1-only"}},
-                    ],
-                }
-            ]
-        }
-        sanitize_cyclonedx_licenses(data)
-        licenses = data["components"][0]["licenses"]
-        assert len(licenses) == 1
-        assert "expression" in licenses[0]
-        assert "MIT" in licenses[0]["expression"]
-        assert "GPL-2.0-only" in licenses[0]["expression"]
-
-    def test_mixed_valid_compound_and_invalid_consolidated(self):
-        """Three-way mix: valid ID + compound + invalid should all consolidate."""
-        data = {
-            "components": [
-                {
-                    "name": "pkg",
-                    "licenses": [
-                        {"license": {"id": "MIT"}},
-                        {"license": {"id": "GPL-3.0-only OR LGPL-3.0-only"}},
+                        {"license": {"id": "MIT", "url": "https://mit.test"}},
+                        {"expression": "GPL-3.0-only AND LGPL-3.0-only"},
+                        {"license": {"id": "Zlib OR ISC", "text": text}},
                         {"license": {"id": "Custom License XYZ"}},
                     ],
                 }
+            ],
+        }
+        written = json.loads(serialize_cyclonedx_bom(load_cyclonedx_bom(data), version))
+        assert written["components"][0]["licenses"] == [
+            {"license": {"id": "MIT", "url": "https://mit.test"}},
+            {"license": {"name": "GPL-3.0-only AND LGPL-3.0-only"}},
+            {"license": {"name": "Zlib OR ISC", "text": text}},
+            {"license": {"name": "Custom License XYZ"}},
+        ]
+        assert validate_sbom_data(written, "cyclonedx", version).valid
+
+    def test_a_listed_expression_keeps_the_names_in_it(self):
+        data = {
+            "components": [
+                {"name": "pkg", "licenses": [{"license": {"id": "MIT"}}, {"expression": "GPLv2+ AND ISC"}]},
             ]
         }
         sanitize_cyclonedx_licenses(data)
-        licenses = data["components"][0]["licenses"]
-        assert len(licenses) == 1
-        assert "expression" in licenses[0]
+        assert data["components"] == [
+            {"name": "pkg", "licenses": [{"license": {"id": "MIT"}}, {"license": {"name": "GPLv2+ AND ISC"}}]}
+        ]
+
+    def test_two_expressions_are_listed_too(self):
+        data = {"components": [{"name": "pkg", "licenses": [{"expression": "MIT OR ISC"}, {"expression": "Zlib"}]}]}
+        sanitize_cyclonedx_licenses(data)
+        assert data["components"][0]["licenses"] == [{"license": {"name": "MIT OR ISC"}}, {"license": {"id": "Zlib"}}]
+
+    def test_mixed_licenses_stay_as_they_are_in_1_7(self):
+        """1.7 allows an expression next to a listed licence."""
+        licenses = [{"license": {"id": "MIT"}}, {"expression": "Zlib OR ISC"}]
+        data = {
+            "bomFormat": "CycloneDX",
+            "specVersion": "1.7",
+            "version": 1,
+            "components": [{"type": "library", "name": "pkg", "licenses": copy.deepcopy(licenses)}],
+        }
+        written = json.loads(serialize_cyclonedx_bom(load_cyclonedx_bom(data), "1.7"))
+        assert written["components"][0]["licenses"] == licenses
+        assert validate_sbom_data(written, "cyclonedx", "1.7").valid
+
+    def test_a_compound_id_keeps_its_ref_and_acknowledgement(self):
+        rest = {"bom-ref": "lic", "acknowledgement": "declared"}
+        data = {"components": [{"name": "pkg", "licenses": [{"license": {"id": "MIT OR ISC", **rest}}]}]}
+        sanitize_cyclonedx_licenses(data)
+        assert data["components"][0]["licenses"] == [{"expression": "MIT OR ISC", **rest}]
 
     def test_multiple_valid_ids_not_consolidated(self):
         """Multiple valid single IDs should NOT be consolidated (no mixing)."""
@@ -2562,7 +2670,11 @@ class TestSanitizeSpdx3Licenses:
 
     @staticmethod
     def _expressions(document: dict) -> list[str]:
-        return [e["simplelicensing_licenseExpression"] for e in document["@graph"]]
+        return [
+            e["simplelicensing_licenseExpression"]
+            for e in document["@graph"]
+            if e["type"] == "simplelicensing_LicenseExpression"
+        ]
 
     @pytest.mark.parametrize("invalid", ["GPLv2+", "ASL 2.0", "Public Domain", "BSD-like"])
     def test_an_invalid_expression_is_repaired(self, invalid):

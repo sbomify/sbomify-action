@@ -25,6 +25,7 @@ from pathlib import Path
 
 import jsonschema
 import pytest
+from spdx_tools.spdx3.model.licensing import DisjunctiveLicenseSet
 
 from sbomify_action.spdx3 import (
     _ACTION_AGENT_ID,
@@ -34,7 +35,6 @@ from sbomify_action.spdx3 import (
     parse_spdx3_data,
     parse_spdx3_file,
     spdx3_license_from_string,
-    spdx3_licenses_from_list,
     write_spdx3_file,
 )
 
@@ -490,7 +490,8 @@ class TestLicencesAreRelationshipsNotProperties:
         assert self._licence_of(written, "hasDeclaredLicense") == "MIT OR Apache-2.0"
 
     def test_a_licence_set_composes_back_into_one_expression(self, tmp_path):
-        written = self._write_with_licence(spdx3_licenses_from_list(["MIT", "Apache-2.0"]), tmp_path)
+        members = [spdx3_license_from_string("MIT"), spdx3_license_from_string("Apache-2.0")]
+        written = self._write_with_licence(DisjunctiveLicenseSet(member=members), tmp_path)
 
         assert self._licence_of(written, "hasDeclaredLicense") == "MIT OR Apache-2.0"
 
@@ -678,6 +679,57 @@ class TestEnrichAndAugmentProduceValidDocuments:
 
     def test_augment_does_not_second_guess_either(self, tmp_path):
         assert self._declared(self._augmented(json.loads(FIXTURE.read_text()), tmp_path)) == ["MIT"]
+
+    @pytest.mark.parametrize("step", ["_enriched", "_augmented"])
+    @pytest.mark.parametrize(
+        "nothing",
+        [
+            "https://spdx.org/rdf/3.0.1/terms/Licensing/NoAssertion",
+            "https://spdx.org/rdf/3.0.1/terms/Licensing/None",
+            "expandedlicensing_NoAssertionLicense",
+            "expandedlicensing_NoneLicense",
+            "NOASSERTION",
+            "NONE",
+        ],
+    )
+    def test_no_assertion_is_no_declaration(self, nothing, step, tmp_path, validator):
+        source = json.loads(FIXTURE.read_text())
+        declared = next(e for e in source["@graph"] if e.get("relationshipType") == "hasDeclaredLicense")
+        if nothing.isupper():
+            expression = {
+                "type": "simplelicensing_LicenseExpression",
+                "spdxId": "urn:acme:nothing",
+                "creationInfo": "_:creationinfo",
+                "simplelicensing_licenseExpression": nothing,
+            }
+            source["@graph"].append(expression)
+        declared["to"] = ["urn:acme:nothing" if nothing.isupper() else nothing]
+        _elements(source, "SpdxDocument")[0]["element"] = ["urn:acme:pkg1", declared["spdxId"]]
+        assert _errors(validator, source) == []
+
+        written = getattr(self, step)(source, tmp_path)
+
+        assert self._declared(written) == [self.LICENCE if step == "_enriched" else "MIT"]
+        assert declared["spdxId"] not in _elements(written, "SpdxDocument")[0]["element"]
+        assert _errors(validator, written) == []
+
+    @pytest.mark.parametrize("step", ["_enriched", "_augmented"])
+    def test_a_licence_stated_the_way_the_draft_does_is_a_declaration(self, step, tmp_path):
+        source = self._undeclared()
+        _elements(source, "software_Package")[0]["declaredLicense"] = {"type": "ListedLicense", "licenseId": "ISC"}
+
+        assert self._declared(getattr(self, step)(source, tmp_path)) == ["ISC"]
+
+    @pytest.mark.parametrize("step", ["_enriched", "_augmented"])
+    def test_no_assertion_is_no_supplier(self, step, tmp_path):
+        source = json.loads(FIXTURE.read_text())
+        nobody = "https://spdx.org/rdf/3.0.1/terms/Core/NoAssertionElement"
+        _elements(source, "software_Package")[0]["suppliedBy"] = nobody
+
+        written = getattr(self, step)(source, tmp_path)
+
+        by_id = {e.get("spdxId"): e for e in written["@graph"]}
+        assert by_id[_elements(written, "software_Package")[0]["suppliedBy"]]["name"] == "Acme Corp"
 
     def test_overriding_replaces_the_declaration_rather_than_adding_one(self, tmp_path):
         """Two hasDeclaredLicense relationships that disagree are worse than

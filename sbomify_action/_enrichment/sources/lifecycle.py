@@ -14,6 +14,7 @@ Supports: Packages matching PACKAGE_LIFECYCLE patterns only
 """
 
 import fnmatch
+import re
 from typing import Dict, Optional
 
 import requests
@@ -28,6 +29,16 @@ from ..lifecycle_data import (
     extract_version_cycle,
 )
 from ..metadata import NormalizedMetadata
+
+# In these the namespace of a PURL is the distribution a package comes from, or a
+# part of it. In every other type it is a part of what the package is called.
+_DISTRIBUTION_TYPES = {"alpm", "apk", "conda", "deb", "ebuild", "opkg", "qpkg", "rpm", "yocto"}
+
+# Where Docker publishes its official images, those for one architecture included.
+_OFFICIAL_IMAGES = re.compile(
+    r"(?:(?:index\.)?docker\.io/)?"
+    r"(?:library|amd64|arm32v[567]|arm64v8|i386|mips64le|ppc64le|riscv64|s390x)"
+)
 
 # Simple in-memory cache for lifecycle lookups
 _cache: Dict[str, Optional[NormalizedMetadata]] = {}
@@ -165,10 +176,8 @@ class LifecycleSource:
         """
         Find the PACKAGE_LIFECYCLE entry matching the given PURL.
 
-        Checks name patterns, namespace (for composer packages), and PURL type filters.
-
-        For composer packages (like Laravel), the namespace is significant:
-        - pkg:composer/laravel/framework matches patterns against both "laravel" and "framework"
+        Compares the whole name of the package. "@types/node" is another package
+        than "node", and "laravel/scout" is not Laravel.
 
         Args:
             purl: Parsed PackageURL object
@@ -176,40 +185,21 @@ class LifecycleSource:
         Returns:
             PackageLifecycleEntry if found, None otherwise
         """
-        name_lower = purl.name.lower()
-        namespace_lower = (purl.namespace or "").lower()
+        name = purl.name.lower()
+        namespace = (purl.namespace or "").lower()
         purl_type = purl.type.lower()
+        if purl_type in _DISTRIBUTION_TYPES or (purl_type == "docker" and _OFFICIAL_IMAGES.fullmatch(namespace)):
+            namespace = ""
 
-        # Build list of names to check (name + namespace for namespaced packages)
-        names_to_check = [name_lower]
-        if namespace_lower:
-            names_to_check.append(namespace_lower)
-            # Also check combined namespace/name format
-            names_to_check.append(f"{namespace_lower}/{name_lower}")
-
-        for entry_key, entry in PACKAGE_LIFECYCLE.items():
-            # Check name patterns against all possible name variations
-            patterns = entry.get("name_patterns", [])
-            name_matches = False
-
-            for pattern in patterns:
-                pattern_lower = pattern.lower()
-                for name in names_to_check:
-                    if fnmatch.fnmatch(name, pattern_lower):
-                        name_matches = True
-                        break
-                if name_matches:
-                    break
-
-            if not name_matches:
-                continue
-
+        for entry in PACKAGE_LIFECYCLE.values():
             # Check PURL type filter
             allowed_types = entry.get("purl_types")
-            if allowed_types is not None:
-                if purl_type not in [t.lower() for t in allowed_types]:
-                    continue
+            if allowed_types is not None and purl_type not in [t.lower() for t in allowed_types]:
+                continue
 
-            return entry
+            for pattern in entry.get("name_patterns", []):
+                pattern_namespace, _, pattern_name = pattern.lower().rpartition("/")
+                if namespace == pattern_namespace and fnmatch.fnmatch(name, pattern_name):
+                    return entry
 
         return None

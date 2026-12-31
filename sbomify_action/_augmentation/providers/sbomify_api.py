@@ -67,6 +67,12 @@ class SbomifyApiProvider:
             if not data:
                 return None
 
+            # The API sends a supplier with nothing in it when none is configured.
+            # Left in, it hides the one in the contact profile or another provider.
+            for role in ("supplier", "manufacturer"):
+                if role in data and not any((data[role] or {}).values()):
+                    del data[role]
+
             # Extract data from contact_profile structure if direct fields are not present
             # The API may provide data via contact_profile instead of direct fields
             self._extract_from_contact_profile(data)
