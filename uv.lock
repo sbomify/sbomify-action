@@ -1936,6 +1936,7 @@ dependencies = [
     { name = "sentry-sdk" },
     { name = "spdx-tools" },
     { name = "textual" },
+    { name = "urllib3" },
     { name = "zstandard" },
 ]
 
@@ -1972,6 +1973,7 @@ requires-dist = [
     { name = "sentry-sdk", specifier = ">=3.0.2,<4" },
     { name = "spdx-tools", specifier = ">=0.8.3" },
     { name = "textual", specifier = ">=0.85.0" },
+    { name = "urllib3", specifier = ">=2.2,<3" },
     { name = "zstandard", specifier = ">=0.25.0" },
 ]
 

@@ -1,5 +1,6 @@
 """The session that the sources are asked with, and the time there is for it."""
 
+import io
 import threading
 import time
 from collections.abc import Iterator
@@ -9,7 +10,8 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import requests
-from urllib3.exceptions import InvalidHeader
+from urllib3 import HTTPResponse
+from urllib3.exceptions import HTTPError, InvalidHeader
 from urllib3.util import Retry
 
 from sbomify_action.http_client import USER_AGENT
@@ -74,20 +76,30 @@ def _requested_pause(response: requests.Response) -> float | None:
         return None
 
 
-def _read(response: requests.Response) -> requests.Response:
+def _read(response: requests.Response, *args: Any, **kwargs: Any) -> None:
     """Read the body, as long as there is time.
 
     The timeout of a request is for each piece of its answer, so it does not end
-    an answer that keeps coming.
+    an answer that keeps coming. What is left without a limit is the headers:
+    http.client reads up to 100 lines of 64 KB each, and only that timeout is
+    between two pieces of them.
     """
+    raw = response.raw
     body = []
-    for piece in response.iter_content(16 * 1024):
-        body.append(piece)
+    while True:
+        try:
+            # What is there already. read() would wait until there is as much as it was asked
+            # for, and so would decoding: a compressed body can take long to give its first byte.
+            piece = raw.read1(16 * 1024, decode_content=False)
+        except HTTPError as e:
+            raise requests.exceptions.ConnectionError(e) from None
         if time_left() <= 0:
             response.close()
             raise OutOfTimeError("The time for enrichment is used up")
-    response._content = b"".join(body)
-    return response
+        if not piece:
+            break
+        body.append(piece)
+    response.raw = HTTPResponse(io.BytesIO(b"".join(body)), headers=raw.headers, preload_content=False)
 
 
 class SourceSession(requests.Session):
@@ -98,6 +110,8 @@ class SourceSession(requests.Session):
         self.headers["User-Agent"] = USER_AGENT
         # No source needs a cookie, and a jar is not safe to read while another thread fills it.
         self.cookies.set_policy(DefaultCookiePolicy(allowed_domains=[]))
+        # A hook, because requests reads the body of a redirect itself on its way to the next address.
+        self.hooks["response"].append(_read)
         self._not_before: dict[str, float] = {}
         self._lock = threading.Lock()
 
@@ -108,11 +122,10 @@ class SourceSession(requests.Session):
             OutOfTimeError: If the time for enrichment is used up
             TransientSourceError: If the host asked for a pause that is too long to wait for
         """
-        kwargs["stream"] = True
         host = str(urlsplit(str(url)).netloc)
         for _ in range(2):
             self._wait_for(host)
-            response = _read(super().request(method, url, *args, **kwargs))
+            response = super().request(method, url, *args, **kwargs)
             pause = _requested_pause(response)
             if pause is None:
                 break

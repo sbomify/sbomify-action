@@ -1,12 +1,17 @@
 """The sources are public services: one that asks for a pause gets it, and one that is slow ends the wait."""
 
+import gzip
 import io
 import json
 import logging
+import threading
+import time
 from email.utils import formatdate
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 import requests
+from urllib3 import HTTPResponse
 
 from sbomify_action._enrichment import cache
 from sbomify_action._enrichment import session as session_module
@@ -44,6 +49,10 @@ def clock(monkeypatch):
     return clock
 
 
+def _body(content):
+    return HTTPResponse(io.BytesIO(content), preload_content=False)
+
+
 class _Host(requests.adapters.BaseAdapter):
     """Gives the answers in turn, each a status and headers, and keeps when it was asked."""
 
@@ -56,7 +65,7 @@ class _Host(requests.adapters.BaseAdapter):
         response = requests.Response()
         response.status_code, headers = self.answers.pop(0)
         response.headers.update(headers)
-        response.raw, response.url, response.request = io.BytesIO(b"{}"), request.url, request
+        response.raw, response.url, response.request = _body(b"{}"), request.url, request
         return response
 
     def close(self):
@@ -124,7 +133,7 @@ class _SlowHost(_Host):
         self.answers.append((200, {}))
         response = super().send(request, **kwargs)
         self.clock.sleep(self.seconds)
-        response.raw = io.BytesIO(b'{"licenses": ["MIT"]}')
+        response.raw = _body(b'{"licenses": ["MIT"]}')
         return response
 
 
@@ -202,27 +211,39 @@ def test_a_limit_that_is_none_is_the_usual_one(monkeypatch, raw):
     assert session_module.time_left() == DEFAULT_TIME_LIMIT_SECONDS
 
 
-def test_an_answer_that_never_ends_is_not_read_to_the_end(clock, monkeypatch):
+@pytest.mark.parametrize("path", ["/plain", "/gzip", "/moved"])
+def test_an_answer_that_comes_slowly_is_not_read_to_the_end(monkeypatch, path):
     """Each piece comes before the timeout of the request, so that does not end it."""
+    body = gzip.compress(bytes(range(100))) if path == "/gzip" else b" " * 100
+    sent = []
 
-    class _Drip(io.RawIOBase):
-        def read(self, size=-1):
-            clock.sleep(9)
-            return b" "
+    class _Slow(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(302 if self.path == "/moved" else 200)
+            self.send_header("Location", "/plain")
+            self.send_header("Content-Encoding", "gzip" if self.path == "/gzip" else "identity")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                for i in range(len(body)):
+                    self.wfile.write(body[i : i + 1])
+                    sent.append(self.path)
+                    time.sleep(0.05)
+            except OSError:
+                pass  # Nobody listens any more, which is the point.
 
-    monkeypatch.setenv(TIME_LIMIT_ENV_VAR, "60")
-    host = _SlowHost(clock, 0)
-    send = host.send
+        def log_message(self, *args):
+            pass
 
-    def drip(request, **kwargs):
-        response = send(request, **kwargs)
-        response.raw = _Drip()
-        return response
-
-    host.send = drip
-    with enriching(), pytest.raises(OutOfTimeError):
-        _session(host).get("https://a.test/1")
-    assert clock.now == 1000 + 7 * 9
+    monkeypatch.setenv(TIME_LIMIT_ENV_VAR, "1")
+    with ThreadingHTTPServer(("127.0.0.1", 0), _Slow) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        with enriching(), SourceSession() as session, pytest.raises(OutOfTimeError):
+            session.get(f"http://127.0.0.1:{server.server_port}{path}", timeout=5)
+        received = list(sent)
+        server.shutdown()
+    assert 0 < len(received) < len(body)
+    assert set(received) == {path}
 
 
 def test_a_pause_is_not_longer_than_the_time_that_is_left(clock, monkeypatch):
