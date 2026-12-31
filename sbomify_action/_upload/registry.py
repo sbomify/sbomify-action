@@ -2,6 +2,7 @@
 
 from typing import Any, Dict, FrozenSet, List, Optional
 
+from sbomify_action._runtime.redaction import scrub_secrets
 from sbomify_action.logging_config import logger
 
 from .protocol import Destination, UploadInput
@@ -126,10 +127,11 @@ class DestinationRegistry:
                 logger.warning(f"Upload to {destination.name} failed: {result.error_message}")
             return result
         except Exception as e:
-            logger.error(f"Destination {destination.name} raised exception: {e}")
+            message = scrub_secrets(str(e))
+            logger.error(f"Destination {destination.name} raised exception: {message}")
             return UploadResult.failure_result(
                 destination_name=destination.name,
-                error_message=str(e),
+                error_message=message,
             )
 
     def list_destinations(self) -> List[Dict[str, Any]]:

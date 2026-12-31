@@ -18,6 +18,7 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Security",
     "Topic :: Software Development :: Build Tools",
     "Topic :: Software Development :: Quality Assurance",
@@ -32,12 +33,14 @@ dependencies = [
     "rich>=14.2.0",
     "zstandard>=0.25.0",
     "packageurl-python>=0.17.6",
-    "conan>=2.0,<3",
     "pipdeptree>=2.0.0",
     "textual>=0.85.0",
     "defusedxml>=0.7.1",
     "jsonschema>=4.25.1",
     "referencing>=0.28.4",
+    "license-expression>=30",
+    "pyyaml>=6.0",
+    "semantic-version>=2.10",
 ]
 
 [project.urls]
@@ -84,7 +87,6 @@ core-metadata-version = "2.3"
 [tool.hatch.build.targets.wheel]
 packages = ["sbomify_action"]
 core-metadata-version = "2.3"
-sbom-files = ["sbomify-action.cdx.json"]
 
 [tool.hatch.build]
 include = [
@@ -101,8 +103,20 @@ exclude = ["sbomify_action/tools.toml"]
 path = "hatch_build.py"
 
 [build-system]
-requires = ["hatchling>=1.28.0"]
+requires = ["hatchling>=1.29.0"]
 build-backend = "hatchling.build"
+
+# uv.lock does not cover the packages that build the wheel. They only change
+# here, so a new release of one cannot get into a release build unseen.
+[tool.uv]
+build-constraint-dependencies = [
+    "hatchling==1.33.0",
+    "packaging==26.4",
+    "pathspec==1.1.1",
+    "pluggy==1.7.0",
+    "tomlkit==0.15.3",
+    "trove-classifiers==2026.9.21.13",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

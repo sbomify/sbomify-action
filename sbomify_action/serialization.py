@@ -488,7 +488,8 @@ def get_spdx_json_root_package(data: dict[str, Any]) -> dict[str, Any] | None:
     """Return the package an SPDX 2 JSON document describes, or None.
 
     The root is what a DESCRIBES relationship from the document, or
-    ``documentDescribes``, points at. Never ``packages[0]``: syft lists a lock
+    ``documentDescribes``, points at, or what a DESCRIBED_BY relationship says
+    of itself to the document. Never ``packages[0]``: syft lists a lock
     file's dependencies first, so the first package is one of them, and the
     component overrides written there renamed it. With several described
     packages the first wins, as in ``get_spdx3_root_package``; dependency
@@ -499,11 +500,13 @@ def get_spdx_json_root_package(data: dict[str, Any]) -> dict[str, Any] | None:
     merges them in, so this agrees with the parsed document.
     """
     document_id = data.get("SPDXID", "SPDXRef-DOCUMENT")
-    described = [
-        relationship.get("relatedSpdxElement")
-        for relationship in data.get("relationships") or []
-        if relationship.get("spdxElementId") == document_id and relationship.get("relationshipType") == "DESCRIBES"
-    ]
+    described = []
+    for relationship in data.get("relationships") or []:
+        source, target = relationship.get("spdxElementId"), relationship.get("relatedSpdxElement")
+        if relationship.get("relationshipType") == "DESCRIBES" and source == document_id:
+            described.append(target)
+        elif relationship.get("relationshipType") == "DESCRIBED_BY" and target == document_id:
+            described.append(source)
     if isinstance(data.get("documentDescribes"), list):
         described += data["documentDescribes"]
     packages = {package.get("SPDXID"): package for package in data.get("packages") or []}
@@ -518,14 +521,14 @@ def get_spdx_root_package(document: Document) -> Package | None:
     """
     packages = {package.spdx_id: package for package in document.packages}
     for relationship in document.relationships:
+        ends: list[Any] = [relationship.spdx_element_id, relationship.related_spdx_element_id]
+        if relationship.relationship_type == RelationshipType.DESCRIBED_BY:
+            ends.reverse()
+        elif relationship.relationship_type != RelationshipType.DESCRIBES:
+            continue
+        source, target = ends
         # NOASSERTION and NONE targets are objects, and unhashable.
-        target = relationship.related_spdx_element_id
-        if (
-            relationship.relationship_type == RelationshipType.DESCRIBES
-            and relationship.spdx_element_id == document.creation_info.spdx_id
-            and isinstance(target, str)
-            and target in packages
-        ):
+        if source == document.creation_info.spdx_id and isinstance(target, str) and target in packages:
             return packages[target]
     return None
 

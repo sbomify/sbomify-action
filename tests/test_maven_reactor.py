@@ -38,7 +38,7 @@ class TestMavenAggregateBomKeepsTheReactor:
             "sbomify_action._generation.generators.cyclonedx_jvm.bundle_wrappers",
             lambda _provider: {"maven": {"script": "mvnw", "tool": "mvn"}},
         )
-        CycloneDXMavenGenerator()._run(tmp_path, tmp_path / "out.json")
+        CycloneDXMavenGenerator()._run(tmp_path, tmp_path / "out.json", "1.6")
         return captured["cmd"]
 
     def test_the_reactor_is_not_restricted_to_the_aggregator(self, tmp_path, monkeypatch):

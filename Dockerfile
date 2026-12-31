@@ -5,7 +5,7 @@ ARG UV_VERSION=0.13.13
 FROM ghcr.io/astral-sh/uv:${UV_VERSION}@sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af AS uv-fetcher
 
 # Python builder stage
-FROM python:3.14-slim-trixie AS builder
+FROM python:3.14-slim-trixie@sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0 AS builder
 
 ARG VERSION=0.0.0
 
@@ -20,6 +20,9 @@ RUN sed -i "s/^version = [\"'].*/version = \"${VERSION}\"/" pyproject.toml
 # Build and install using UV
 ENV VIRTUAL_ENV=/opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
+# A container never keeps bytecode it writes, so without this every start
+# compiles all imports again
+ENV UV_COMPILE_BYTECODE=1
 
 RUN uv venv /opt/venv
 # Use --active so uv installs into the existing VIRTUAL_ENV (/opt/venv) instead of .venv
@@ -42,7 +45,7 @@ RUN rm -rf dist/ && uv build
 RUN uv pip install dist/sbomify_action-*.whl
 
 # Final stage
-FROM python:3.14-slim-trixie
+FROM python:3.14-slim-trixie@sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0
 
 # Build arguments for dynamic labels (passed at build time)
 ARG VERSION=0.0.0
@@ -92,10 +95,6 @@ RUN apt-get update && \
 COPY --from=builder /opt/venv /opt/venv
 
 ENV PATH="/opt/venv/bin:$PATH"
-
-# Initialize Conan profile for C/C++ package metadata lookups
-# This creates a default profile based on the container's compiler/OS settings
-RUN conan profile detect --force
 
 # Marks our own image, which two behaviours key off:
 #   - runtime tools are fetched on demand only in here, where we decide the

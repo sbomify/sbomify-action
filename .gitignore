@@ -1,6 +1,7 @@
 .DS_Store
 __pycache__
 venv
+.env
 enriched_sbom.cdx.json
 *.augmented.json
 *.enriched.json

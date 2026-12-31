@@ -11,6 +11,9 @@ on:
     branches:
       - master
 
+permissions:
+  contents: read
+
 env:
   IMAGE_NAME: sbomify-action
 
@@ -23,6 +26,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Extract tool versions
         run: |
@@ -53,19 +57,25 @@ jobs:
             uv run mypy sbomify_action
 
   integration-tests:
-    name: Integration Tests
+    name: Integration Tests (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest version we support, and the one the image runs
+        python-version: ['3.11', '3.14']
     steps:
       - name: Code Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Set up Python
         id: setup-python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.11'
+          python-version: ${{ matrix.python-version }}
 
       - name: Extract tool versions
         run: |
@@ -107,10 +117,19 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Build container
         run: |
           docker build . -t gha
+
+      - name: Check that a start does not compile the packages again
+        run: |
+          docker run --rm gha python -c "
+          import os, sys, sbomify_action.cli.main
+          files = [m.__spec__ for m in list(sys.modules.values()) if (getattr(m, '__file__', None) or '').startswith('/opt/venv/')]
+          uncompiled = [s.name for s in files if s.origin.endswith('.py') and not os.path.exists(s.cached)]
+          sys.exit(f'{len(uncompiled)} of {len(files)} modules have no bytecode' if uncompiled or not files else 0)"
 
       - name: Run enrichment test
         run: |
@@ -131,6 +150,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Extract tool versions
         run: |
@@ -414,6 +434,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Extract tool versions
         run: |
@@ -533,6 +554,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Extract tool versions
         run: |
@@ -1049,6 +1071,8 @@ jobs:
       build_date: ${{ steps.meta.outputs.build_date }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Prepare build metadata
         id: meta
@@ -1115,6 +1139,8 @@ jobs:
             runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -1215,6 +1241,16 @@ jobs:
       - name: Create and push multi-arch manifests
         working-directory: ${{ runner.temp }}/digests
         run: |
+          # Runs can finish in another order than they started, and an old one can be
+          # re-run. Each image is labelled with its run id, and those only go up.
+          if [[ "${IMAGE_TAG}" == "latest" ]]; then
+            CURRENT=$(docker buildx imagetools inspect "${GHCR_REPO}:latest" \
+              --format '{{index (index .Image "linux/amd64").Config.Labels "runnumber"}}' || true)
+            if [ "${CURRENT:-0}" -gt "${GITHUB_RUN_ID}" ]; then
+              echo "::notice::Run ${CURRENT} is newer and has already moved :latest, so this run leaves it alone."
+              exit 0
+            fi
+          fi
           shopt -s nullglob
           digests=(*)
           if [ "${#digests[@]}" -eq 0 ]; then

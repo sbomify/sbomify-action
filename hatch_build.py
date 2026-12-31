@@ -31,6 +31,7 @@ from hatchling.builders.hooks.plugin.interface import BuildHookInterface
 
 MANIFEST_PATH = "sbomify_action/tools.toml"
 FREEZER = "scripts/freeze_tool_versions.py"
+SBOM = "sbomify-action.cdx.json"
 
 
 class FreezeToolVersionsHook(BuildHookInterface):
@@ -64,6 +65,11 @@ class FreezeToolVersionsHook(BuildHookInterface):
             raise
 
         build_data.setdefault("force_include", {})[str(frozen)] = MANIFEST_PATH
+
+        # PEP 770. Only a release build has generated one; every other wheel
+        # carries none, because one that lists nothing would be a wrong answer.
+        if (root / SBOM).is_file():
+            build_data.setdefault("sbom_files", []).append(SBOM)
 
     def finalize(self, version: str, build_data: dict[str, Any], artifact_path: str) -> None:
         """Drop the staged manifest once the artifact has been written."""
