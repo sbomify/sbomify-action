@@ -120,7 +120,11 @@ def test_a_wheel_carries_the_generated_sbom_or_none(tmp_path, generated):
 
     with zipfile.ZipFile(next((tmp_path / "dist").glob("*.whl"))) as wheel:
         found = {Path(name).name: wheel.read(name).decode() for name in wheel.namelist() if "/sboms/" in name}
+        about = wheel.read(next(name for name in wheel.namelist() if name.endswith(".dist-info/WHEEL"))).decode()
     assert found == ({"sbomify-action.cdx.json": sbom} if generated else {})
+
+    pins = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["tool"]["uv"]["build-constraint-dependencies"]
+    assert f"Generator: {pins[0].replace('==', ' ')}\n" in about
 
 
 def test_ci_jobs_get_a_read_only_token_and_do_not_leave_it_on_disk():
