@@ -319,6 +319,43 @@ class TestAugmentationMetadata:
         # Internal field name should take precedence
         assert metadata.support_period_end == "2027-06-30"
 
+    @pytest.mark.parametrize(
+        "key, value, used",
+        [
+            ("licenses", "MIT", ["MIT"]),
+            ("licenses", {"name": "Acme EULA"}, [{"name": "Acme EULA"}]),
+            ("licenses", ["MIT", 5], ["MIT"]),
+            ("authors", {"name": "Jane"}, [{"name": "Jane"}]),
+            (
+                "supplier",
+                {"name": "Acme", "contacts": {"name": "Jane"}},
+                {"name": "Acme", "contacts": [{"name": "Jane"}]},
+            ),
+            ("supplier", {"name": "Acme", "contacts": "Jane"}, {"name": "Acme", "contacts": []}),
+            ("lifecycle_phase", 5, "5"),
+            ("vcs_ref", 2026, "2026"),
+        ],
+    )
+    def test_from_dict_takes_what_it_can_read(self, key, value, used):
+        assert getattr(AugmentationMetadata.from_dict({key: value}), key) == used
+
+    @pytest.mark.parametrize(
+        "key, value",
+        [
+            ("supplier", "Acme"),
+            ("manufacturer", ["Acme"]),
+            ("authors", ["Jane"]),
+            ("licenses", 5),
+            ("release_date", {"year": 2026}),
+        ],
+    )
+    def test_from_dict_leaves_out_what_it_cannot_read_and_names_it(self, key, value, caplog):
+        metadata = AugmentationMetadata.from_dict({key: value, "end_of_life": "2028-12-31"}, source="json-config")
+
+        assert not getattr(metadata, key)
+        assert metadata.end_of_life == "2028-12-31"
+        assert f"json-config: left out what does not have the documented form in {key}" in caplog.text
+
 
 class TestJsonConfigProvider:
     """Tests for JsonConfigProvider."""

@@ -3,6 +3,28 @@
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
+from sbomify_action.logging_config import logger
+
+
+def _usable(key: str, value: Any, source: str | None) -> Any:
+    """The value in the form augmentation reads it in. What has another one is left out, with a warning."""
+    if not value:
+        return value
+    usable = None
+    name = key.rpartition(".")[2]
+    if name in ("supplier", "manufacturer") and isinstance(value, dict):
+        return {k: _usable(f"{key}.{k}", v, source) if k in ("contacts", "contact") else v for k, v in value.items()}
+    if name in ("authors", "contacts", "contact", "licenses"):
+        # One that is not in a list is a list of one
+        entries = value if isinstance(value, list) else [value]
+        usable = [entry for entry in entries if isinstance(entry, (dict, str) if name == "licenses" else dict)]
+        if len(usable) == len(entries):
+            return usable
+    elif name not in ("supplier", "manufacturer") and not isinstance(value, (dict, list)):
+        return str(value)
+    logger.warning(f"Augmentation data from {source}: left out what does not have the documented form in {key}")
+    return usable
+
 
 @dataclass
 class AugmentationMetadata:
@@ -220,6 +242,8 @@ class AugmentationMetadata:
             "name",  # Component name from API
         }
         extra = {k: v for k, v in data.items() if k not in known_keys}
+        used = {*cls.__dataclass_fields__, "end_of_support"}
+        data = {k: _usable(k, v, source) for k, v in data.items() if k in used}
 
         # Map API field names to internal names
         # API uses 'end_of_support', we use 'support_period_end'
