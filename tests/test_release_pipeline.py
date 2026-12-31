@@ -46,25 +46,55 @@ def _run_step(job: dict, name: str, cwd: Path, stand_ins: dict[str, str], **env:
     )
 
 
+@pytest.mark.skipif(shutil.which("jq") is None, reason="jq is not installed")
 @pytest.mark.parametrize(
-    ("gh", "publishes"),
-    [("echo true", True), ("echo false", False), ("exit 1", False), ("true", False)],
-    ids=["green", "not green", "GitHub does not answer", "empty answer"],
+    ("answers", "publishes", "asks"),
+    [
+        ([["success"]], True, 1),
+        ([[None], [None], ["success"]], True, 3),
+        ([[None], ["failure"]], False, 2),
+        ([["cancelled"]], False, 1),
+        ([["failure", None], ["failure", "success"]], True, 2),
+        ([[]], False, 1),
+        ([[None]] * 99, False, 40),
+        (["Bad Gateway", ["success"]], True, 2),
+        ([], False, 40),
+    ],
+    ids=[
+        "green",
+        "in progress, then green",
+        "in progress, then red",
+        "cancelled",
+        "red, but run once more",
+        "no run on master",
+        "never finishes",
+        "one bad answer",
+        "GitHub does not answer",
+    ],
 )
-def test_pypi_takes_only_a_commit_that_passed_ci_on_master(tmp_path, gh, publishes):
+def test_pypi_takes_only_a_commit_that_passed_ci_on_master(tmp_path, answers, publishes, asks):
+    """Each answer lists the conclusions of the runs of this commit; a run in progress has none."""
+    lines = [
+        answer if isinstance(answer, str) else json.dumps({"workflow_runs": [{"conclusion": c} for c in answer]})
+        for answer in answers
+    ]
+    (tmp_path / "answers").write_text("".join(f"{line}\n" for line in lines))
     result = _run_step(
         _jobs("pypi.yaml")["build-and-publish-pypi"],
         "Require a green CI run on master",
         tmp_path,
-        {"gh": f'echo "$2" > asked\n{gh}'},
+        {"gh": 'echo "$2" >> asked\nsed -n "$(($(wc -l < asked)))p" answers | jq -r "$4"', "sleep": ""},
         GITHUB_REPOSITORY="sbomify/sbomify-action",
         GITHUB_SHA="abc123",
     )
     assert (result.returncode == 0) is publishes, result.stdout + result.stderr
+    assert ("::error::" in result.stdout) is not publishes
 
-    path, _, query = (tmp_path / "asked").read_text().strip().partition("?")
+    asked = (tmp_path / "asked").read_text().split()
+    assert len(asked) == asks
+    path, _, query = asked[0].partition("?")
     assert path == "repos/sbomify/sbomify-action/actions/workflows/sbomify.yaml/runs"
-    assert set(query.split("&")) == {"head_sha=abc123", "branch=master", "event=push", "status=success"}
+    assert set(query.split("&")) == {"head_sha=abc123", "branch=master", "event=push"}
 
 
 @pytest.mark.skipif(shutil.which("jq") is None, reason="jq is not installed")

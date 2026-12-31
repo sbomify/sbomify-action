@@ -91,11 +91,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/sbomify.yaml/runs?head_sha=${GITHUB_SHA}&branch=master&event=push&status=success" \
-            --jq '.total_count > 0' | grep -qx true || {
-              echo "::error::The CI/CD Pipeline has not passed on master for ${GITHUB_SHA}. Wait for it or fix it, then re-run this job."
-              exit 1
-            }
+          # A release is often published while that run is still going, so wait for it.
+          # No answer from GitHub counts as "ask again", never as a pass.
+          for _ in {1..40}; do
+            CI=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/sbomify.yaml/runs?head_sha=${GITHUB_SHA}&branch=master&event=push" \
+              --jq '[.workflow_runs[].conclusion] | if any(. == "success") then "passed" elif any(. == null) then "running" else "failed" end' || true)
+            if [ "${CI}" = passed ]; then exit 0; fi
+            if [ "${CI}" = failed ]; then break; fi
+            echo "The CI/CD Pipeline has no result for ${GITHUB_SHA} yet, asking again in a minute."
+            sleep 60
+          done
+          echo "::error::The CI/CD Pipeline has not passed on master for ${GITHUB_SHA}. Get it green, then re-run this job."
+          exit 1
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
