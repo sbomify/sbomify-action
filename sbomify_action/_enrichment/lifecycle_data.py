@@ -852,6 +852,7 @@ PACKAGE_LIFECYCLE: Dict[str, PackageLifecycleEntry] = {
             "php85",
             "php85-*",
             "libphp*",  # Shared libraries
+            "php/php-src",  # GitHub
         ],
         "purl_types": None,  # Match all types (composer, deb, rpm, apk, etc.)
         "version_extract": "major.minor",
@@ -927,6 +928,8 @@ PACKAGE_LIFECYCLE: Dict[str, PackageLifecycleEntry] = {
             "golang-1.*-go",
             "golang-1.*-src",
             "golang-1.*-doc",
+            "golang/go",  # GitHub
+            "github.com/golang/go",  # The same repository as a Go module
         ],
         "purl_types": None,  # Match all types (golang, deb, rpm, apk, etc.)
         "version_extract": "major.minor",
@@ -1372,6 +1375,8 @@ PACKAGE_LIFECYCLE: Dict[str, PackageLifecycleEntry] = {
             "swift",
             "swift-lang",
             "swiftlang",
+            "swiftlang/swift",  # GitHub
+            "apple/swift",  # Where it was before
         ],
         "purl_types": None,
         "version_extract": "major.minor",

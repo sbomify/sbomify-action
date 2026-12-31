@@ -14,6 +14,7 @@ Supports: Packages matching PACKAGE_LIFECYCLE patterns only
 """
 
 import fnmatch
+import re
 from typing import Dict, Optional
 
 import requests
@@ -29,9 +30,15 @@ from ..lifecycle_data import (
 )
 from ..metadata import NormalizedMetadata
 
-# In these the namespace of a PURL is the distribution a package comes from. In
-# every other type it is a part of what the package is called.
-_DISTRIBUTION_TYPES = {"alpm", "apk", "deb", "rpm"}
+# In these the namespace of a PURL is the distribution a package comes from, or a
+# part of it. In every other type it is a part of what the package is called.
+_DISTRIBUTION_TYPES = {"alpm", "apk", "conda", "deb", "ebuild", "opkg", "qpkg", "rpm", "yocto"}
+
+# Where Docker publishes its official images, those for one architecture included.
+_OFFICIAL_IMAGES = re.compile(
+    r"(?:(?:index\.)?docker\.io/)?"
+    r"(?:library|amd64|arm32v[567]|arm64v8|i386|mips64le|ppc64le|riscv64|s390x)"
+)
 
 # Simple in-memory cache for lifecycle lookups
 _cache: Dict[str, Optional[NormalizedMetadata]] = {}
@@ -181,7 +188,7 @@ class LifecycleSource:
         name = purl.name.lower()
         namespace = (purl.namespace or "").lower()
         purl_type = purl.type.lower()
-        if purl_type in _DISTRIBUTION_TYPES or (purl_type == "docker" and namespace == "library"):
+        if purl_type in _DISTRIBUTION_TYPES or (purl_type == "docker" and _OFFICIAL_IMAGES.fullmatch(namespace)):
             namespace = ""
 
         for entry in PACKAGE_LIFECYCLE.values():
