@@ -2389,12 +2389,11 @@ def run_pipeline(config: Config) -> None:
                     audience=config.oidc_audience,
                 )
                 config.token_is_oidc_minted = True
-            except OIDCBindingMissingError as exc:
-                logger.error(str(exc), extra=USER_ERROR)
-                sys.exit(1)
-            except OIDCExchangeError as exc:
-                logger.error(f"OIDC trusted publishing failed: {exc}", extra=USER_ERROR)
-                sys.exit(1)
+            except (OIDCBindingMissingError, OIDCExchangeError) as exc:
+                if config.requires_sbomify_api:
+                    logger.error(f"OIDC trusted publishing failed: {exc}", extra=USER_ERROR)
+                    sys.exit(1)
+                logger.warning(f"Going on without the metadata kept in sbomify. OIDC trusted publishing failed: {exc}")
         elif config.requires_sbomify_api:
             # validate() let this config through assuming OIDC would be
             # available at run-time. Env state drifted (caller bypassed
