@@ -4,7 +4,9 @@ Steps are taken from the workflow files and run with stand-ins for ``gh`` and
 ``docker``, so what is tested is the script that will run.
 """
 
+import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -55,3 +57,36 @@ def test_pypi_takes_only_a_commit_that_passed_ci_on_master(tmp_path, gh, publish
     path, _, query = (tmp_path / "asked").read_text().strip().partition("?")
     assert path == "repos/sbomify/sbomify-action/actions/workflows/sbomify.yaml/runs"
     assert set(query.split("&")) == {"head_sha=abc123", "branch=master", "event=push", "status=success"}
+
+
+@pytest.mark.skipif(shutil.which("jq") is None, reason="jq is not installed")
+@pytest.mark.parametrize("job", ["build-and-publish-testpypi", "build-and-publish-pypi"])
+def test_publish_jobs_take_one_filled_sbom_and_nothing_else_from_the_artifact(tmp_path, job):
+    steps = _jobs("pypi.yaml")[job]
+    download = next(s for s in steps["steps"] if s.get("name") == "Download SBOM (PEP 770)")
+    assert download["with"]["path"] == "${{ runner.temp }}/pep770-sbom"
+
+    checkout, artifact = tmp_path / "checkout", tmp_path / "temp" / "pep770-sbom"
+    checkout.mkdir()
+    artifact.mkdir(parents=True)
+    (checkout / "hatch_build.py").write_text("ours")
+    (artifact / "hatch_build.py").write_text("not ours")
+    sbom = artifact / "sbomify-action.cdx.json"
+
+    def take() -> int:
+        name = "Take only the SBOM from the artifact"
+        return _run_step(steps, name, checkout, {}, RUNNER_TEMP=str(tmp_path / "temp")).returncode
+
+    assert take() != 0, "no SBOM in the artifact"
+    for unusable in ("not json", '{"components": []}', "{}"):
+        sbom.write_text(unusable)
+        assert take() != 0, unusable
+
+    sbom.write_text(json.dumps({"components": [{"name": "click"}]}))
+    assert take() == 0
+    assert (checkout / sbom.name).read_text() == sbom.read_text()
+    assert (checkout / "hatch_build.py").read_text() == "ours"
+
+    sbom.unlink()
+    sbom.mkdir()
+    assert take() != 0, "a directory where the SBOM should be"
