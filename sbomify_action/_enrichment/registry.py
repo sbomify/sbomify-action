@@ -1,11 +1,15 @@
 """Source registry for managing data source plugins."""
 
+import os
+import re
 import time
 from collections import Counter, deque
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from fnmatch import fnmatchcase
 from functools import partial
 from typing import Any, Dict, List, Optional
+from urllib.parse import unquote
 
 import requests
 from packageurl import PackageURL
@@ -30,6 +34,9 @@ _CORE_FIELDS = ("description", "licenses", "supplier")
 #: What is skipped is not stored, so the next run asks for it.
 FAILURE_LIMIT = 5
 
+#: Names the packages no service is asked about, by any part of their PURL.
+EXCLUDE_ENV_VAR = "SBOMIFY_ENRICHMENT_EXCLUDE"
+
 #: How often to say how far a source is. One that answers quickly says nothing.
 PROGRESS_SECONDS = 30
 
@@ -46,6 +53,12 @@ def clear_failures() -> None:
     """Ask every source again, whatever it did before."""
     _failures.clear()
     _throttled.clear()
+
+
+def _is_excluded(purl: PackageURL) -> bool:
+    entries = re.split(r"[\s,]+", os.environ.get(EXCLUDE_ENV_VAR, "").lower())
+    text = unquote(purl.to_string()).lower()
+    return any(fnmatchcase(text, f"*{unquote(entry)}*") for entry in entries if entry)
 
 
 def _still_missing(result: Optional[NormalizedMetadata]) -> set[str]:
@@ -171,12 +184,17 @@ class SourceRegistry:
         """
         results: List[Optional[NormalizedMetadata]] = [None] * len(purls)
         late: set[int] = set()
+        excluded = {i for i, purl in enumerate(purls) if _is_excluded(purl)}
+        if excluded:
+            logger.info(f"{len(excluded)} package(s) match {EXCLUDE_ENV_VAR} and are not looked up in any service")
 
         for source in sorted(self._sources, key=lambda s: s.priority):
             due = []
             for i, purl in enumerate(purls):
                 result = results[i]
                 if not source.supports(purl) or (result and not merge_results):
+                    continue
+                if i in excluded and not getattr(source, "local", False):
                     continue
 
                 # Stop early if we already have all core NTIA fields

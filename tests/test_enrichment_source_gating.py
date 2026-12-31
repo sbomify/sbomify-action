@@ -22,8 +22,8 @@ import requests
 from packageurl import PackageURL
 
 from sbomify_action._enrichment.metadata import NormalizedMetadata
-from sbomify_action._enrichment.registry import SourceRegistry, _can_contribute, _still_missing
-from sbomify_action._enrichment.sources import clearlydefined
+from sbomify_action._enrichment.registry import EXCLUDE_ENV_VAR, SourceRegistry, _can_contribute, _still_missing
+from sbomify_action._enrichment.sources import PURLSource, clearlydefined
 
 
 class _Source:
@@ -135,6 +135,37 @@ def test_clearlydefined_is_asked_only_for_what_it_can_add(known, requests_sent):
     _registry(primary, clearlydefined.ClearlyDefinedSource()).fetch_metadata(PURL, session)
 
     assert session.get.call_count == requests_sent
+
+
+SCOPED = "pkg:npm/%40acme/ui@1.0"
+PLAIN = "pkg:npm/acme-tools@1.0"
+SYSTEM = "pkg:deb/debian/lib@1"
+HOSTED = "pkg:npm/lib@1?repository_url=https://npm.corp.example/"
+
+
+@pytest.mark.parametrize(
+    "exclude, asked",
+    [
+        ("", [SCOPED, PLAIN, SYSTEM, HOSTED]),
+        (" , ", [SCOPED, PLAIN, SYSTEM, HOSTED]),
+        ("pkg:npm/@acme/", [PLAIN, SYSTEM, HOSTED]),
+        ("pkg:npm/%40Acme/*, debian", [PLAIN, HOSTED]),
+        ("pkg:npm/*tools\npkg:npm/@acme/ui", [SYSTEM, HOSTED]),
+        ("npm.corp.example", [SCOPED, PLAIN, SYSTEM]),
+    ],
+)
+def test_no_service_is_asked_about_an_excluded_package(monkeypatch, exclude, asked):
+    monkeypatch.setenv(EXCLUDE_ENV_VAR, exclude)
+    service = Mock(priority=1, max_parallel=1, provides=None, local=False)
+    service.name = "service"
+    service.fetch.return_value = None
+    purls = [PackageURL.from_string(purl) for purl in (SCOPED, PLAIN, SYSTEM, HOSTED)]
+
+    found = _registry(service, PURLSource()).fetch_all(purls, Mock())
+
+    assert [call.args[0] for call in service.fetch.call_args_list] == [PackageURL.from_string(purl) for purl in asked]
+    # What ships with the action needs no service
+    assert [bool(metadata) for metadata in found] == [False, False, True, False]
 
 
 def test_can_contribute_is_permissive_without_a_declaration():
