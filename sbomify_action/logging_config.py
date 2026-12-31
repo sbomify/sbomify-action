@@ -97,13 +97,14 @@ def setup_logging(level: str = "INFO", structured: bool = False, use_rich: bool 
     if logger.handlers:
         return logger
 
+    # On the logger alone: a level on the handler would outlast --verbose, which
+    # lowers this one.
     logger.setLevel(getattr(logging, level.upper()))
 
     handler: logging.Handler
     if structured:
         # Structured JSON logging for production/parsing
         handler = logging.StreamHandler(sys.stdout)
-        handler.setLevel(getattr(logging, level.upper()))
         formatter: logging.Formatter = StructuredFormatter()
         handler.setFormatter(formatter)
     elif use_rich:
@@ -128,11 +129,9 @@ def setup_logging(level: str = "INFO", structured: bool = False, use_rich: bool 
             # parse it: ``[link=...]`` would become a terminal hyperlink.
             markup=False,
         )
-        handler.setLevel(getattr(logging, level.upper()))
     else:
         # Fallback to simple formatter
         handler = logging.StreamHandler(sys.stdout)
-        handler.setLevel(getattr(logging, level.upper()))
         formatter = logging.Formatter(
             "[%(asctime)s] %(levelname)s - %(name)s - %(message)s", datefmt="%Y-%m-%d %H:%M:%S"
         )

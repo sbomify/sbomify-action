@@ -271,12 +271,12 @@ class PipdeptreeExpander:
 
                 # Skip URL/VCS requirements (git+https://..., https://..., etc.)
                 if "://" in line:
-                    logger.debug(f"Skipping URL requirement: {line}")
+                    logger.debug("Skipping a requirement given by its URL, which may hold a login")
                     continue
 
                 # Skip PEP 508 direct references (pkg @ https://...)
                 if " @ " in line:
-                    logger.debug(f"Skipping direct reference requirement: {line}")
+                    logger.debug(f"Skipping direct reference requirement: {line.partition(' @ ')[0]}")
                     continue
 
                 # Handle environment markers (e.g., requests; python_version >= "3.6")

@@ -28,6 +28,7 @@ from sbomify_action.cli.main import (
     evaluate_boolean,
 )
 from sbomify_action.exceptions import ConfigurationError
+from sbomify_action.logging_config import logger
 
 # Import the module object explicitly so we can patch its attributes (e.g. logger).
 # sbomify_action.cli.__init__.py re-exports the `main` function, so
@@ -672,6 +673,14 @@ class TestCLIVerboseQuiet(unittest.TestCase):
 
             self.assertNotEqual(result.exit_code, 0)
             self.assertIn("Cannot use both --verbose and --quiet", result.output)
+
+    @patch("sbomify_action.cli.main.run_pipeline")
+    def test_debug_messages_are_shown_with_verbose_only(self, _run):
+        """The handler had a level of its own, INFO, which --verbose did not lower."""
+        self.addCleanup(logger.setLevel, logger.level)
+        for flags, shown in ([], False), (["--verbose"], True):
+            result = self.runner.invoke(cli, [*flags, "--source-dir", ".", "--no-upload", "--no-telemetry"])
+            self.assertEqual("Telemetry disabled via --no-telemetry flag" in result.output, shown, result.output)
 
 
 class TestDeprecatedEnvVars(unittest.TestCase):

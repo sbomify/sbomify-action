@@ -822,18 +822,21 @@ class TestEnrichSPDX:
 class TestParseRequirementsEdgeCases:
     """Tests for requirements.txt parsing edge cases."""
 
-    def test_skips_url_requirements(self, tmp_path):
-        """Test that URL/VCS requirements are skipped."""
+    def test_skips_url_requirements(self, tmp_path, caplog):
+        """Test that URL/VCS requirements are skipped, and a login in one is not logged."""
         req_file = tmp_path / "requirements.txt"
         req_file.write_text(
-            "git+https://github.com/user/repo.git\nhttps://example.com/package.tar.gz\nrequests==2.31.0\n"
+            "git+https://user:canary@github.com/user/repo.git\n"
+            "pkg @ https://canary@example.com/package.tar.gz\nrequests==2.31.0\n"
         )
 
         expander = PipdeptreeExpander()
-        deps = expander._parse_requirements(req_file)
+        with caplog.at_level("DEBUG", logger="sbomify_action"):
+            deps = expander._parse_requirements(req_file)
 
         assert len(deps) == 1
         assert "requests" in deps
+        assert "canary" not in caplog.text
 
     def test_skips_pep508_direct_references(self, tmp_path):
         """Test that PEP 508 direct references are skipped."""
