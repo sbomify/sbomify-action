@@ -282,6 +282,64 @@ def test_a_cyclonedx_expression_without_an_spdx_licence_is_a_name(name):
     assert validate_sbom_data(document, "cyclonedx", "1.6").valid
 
 
+EULA = {"licenseIdentifier": "Acme-EULA", "text": {"content": "All rights reserved."}, "url": "https://acme.test/eula"}
+ACME_EULA = EULA | {"licenseIdentifier": "LicenseRef-Acme-EULA"}
+NAMED = {"name": "sbomify:license:LicenseRef-Acme-EULA:name", "value": "Acme-EULA"}
+TEXTED = {"name": "sbomify:license:LicenseRef-Acme-EULA:text", "value": "Acme-EULA"}
+
+
+@pytest.mark.parametrize(
+    ("licence", "expected", "properties"),
+    [
+        (
+            {"expression": "Acme-EULA", "expressionDetails": [EULA]},
+            {"expression": "LicenseRef-Acme-EULA", "expressionDetails": [ACME_EULA]},
+            [NAMED],
+        ),
+        (
+            {"expression": "MIT AND Acme-EULA", "expressionDetails": [{"licenseIdentifier": "MIT"}, EULA]},
+            {
+                "expression": "MIT AND LicenseRef-Acme-EULA",
+                "expressionDetails": [{"licenseIdentifier": "MIT"}, ACME_EULA],
+            },
+            [NAMED],
+        ),
+        (
+            {"expression": "Acme-EULA", "expressionDetails": [{"licenseIdentifier": "Acme-EULA", "bom-ref": "e"}]},
+            {
+                "expression": "LicenseRef-Acme-EULA",
+                "expressionDetails": [{"licenseIdentifier": "LicenseRef-Acme-EULA", "bom-ref": "e"}],
+            },
+            [TEXTED],
+        ),
+        (
+            {
+                "expression": "Acme-EULA",
+                "licensing": {"purchaseOrder": "1"},
+                "properties": [{"name": "a", "value": "b"}],
+            },
+            {
+                "license": {
+                    "name": "Acme-EULA",
+                    "licensing": {"purchaseOrder": "1"},
+                    "properties": [{"name": "a", "value": "b"}],
+                }
+            },
+            None,
+        ),
+    ],
+)
+def test_what_a_1_7_document_says_about_an_expression_stays_with_it(licence, expected, properties, tmp_path):
+    document = _cyclonedx(copy.deepcopy(licence), "1.7")
+    assert validate_sbom_data(document, "cyclonedx", "1.7").valid
+
+    # Which validates what it writes.
+    [component] = _augment(tmp_path / "sbom.json", document, [])["components"]
+
+    assert component["licenses"] == [expected]
+    assert component.get("properties") == properties
+
+
 def test_a_cyclonedx_expression_keeps_a_reference_apart_from_a_licence_of_that_name():
     document = _cyclonedx({"expression": "LicenseRef-Acme AND Acme"})
 

@@ -1237,7 +1237,7 @@ def _name_instead_of_expression(choice: dict[str, Any]) -> None:
     """Turn a CycloneDX licence expression into a listed licence of that name."""
     choice["license"] = {
         "name": choice.pop("expression"),
-        **{key: choice.pop(key) for key in ("bom-ref", "acknowledgement") if key in choice},
+        **{key: choice.pop(key) for key in ("bom-ref", "acknowledgement", "licensing", "properties") if key in choice},
     }
 
 
@@ -1365,7 +1365,8 @@ def sanitize_cyclonedx_licenses(data: dict[str, Any]) -> int:
             if expression and isinstance(expression, str):
                 sanitized_expr = sanitize_license_expression(expression, defined)
                 if sanitized_expr != expression:
-                    if sanitized_expr in defined:
+                    details = [d for d in choice.get("expressionDetails") or [] if isinstance(d, dict)]
+                    if sanitized_expr in defined and not details:
                         # Nothing in it is an SPDX licence, so it is the name of one
                         # licence, and a listed licence has room for a name.
                         _name_instead_of_expression(choice)
@@ -1373,6 +1374,14 @@ def sanitize_cyclonedx_licenses(data: dict[str, Any]) -> int:
                     else:
                         choice["expression"] = sanitized_expr
                         refs = license_refs_in(sanitized_expr, defined)
+                        for detail in details:
+                            identifier = str(detail.get("licenseIdentifier"))
+                            ref = sanitize_license_expression(identifier, dict(defined))
+                            if ref in refs:
+                                detail["licenseIdentifier"] = ref
+                                if detail.get("text"):
+                                    # The text is here, so what is left to say is the name.
+                                    refs[ref] = ExtractedLicensingInfo(ref, license_name=identifier)
                         owner.setdefault("properties", []).extend(
                             {"name": name, "value": value} for name, value in license_ref_properties(refs).items()
                         )
@@ -1511,7 +1520,8 @@ def license_ref_properties(refs: LicenseRefs) -> dict[str, str]:
     # ponytail: 1.7 has expressionDetails for it. Use that once it is the oldest version written.
     properties = {}
     for ref, info in refs.items():
-        properties[f"sbomify:license:{ref}:text"] = info.extracted_text or ""
+        if info.extracted_text is not None:
+            properties[f"sbomify:license:{ref}:text"] = info.extracted_text
         if isinstance(info.license_name, str) and info.license_name != info.extracted_text:
             properties[f"sbomify:license:{ref}:name"] = info.license_name
         if info.cross_references:
