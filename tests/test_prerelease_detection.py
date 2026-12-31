@@ -62,6 +62,7 @@ class TestWeldedMarkers:
             ("6.1rc1", "django"),
             ("0.92RC0", "hadoop"),
             ("1.0m1", "a milestone build"),
+            ("1.2.20260101a1", "a dated alpha"),
         ],
     )
     def test_recognised(self, version, project):
@@ -85,6 +86,20 @@ class TestFinalReleases:
         ],
     )
     def test_not_a_prerelease(self, version):
+        assert not is_prerelease(version)
+
+    @pytest.mark.parametrize(
+        "version",
+        [
+            "3fa2b41",
+            "d4c3b2a1",
+            "0d6be5a0a4b8c0b0c1f5b7f0c3c9d1e2f3a4b5a6",
+            "v1.2.3-14-gabc1b23",
+            "main-3fa2b41",
+        ],
+    )
+    def test_a_commit_is_not_a_beta(self, version):
+        """Nobody chose its last letters. One in eight ends in digit, a or b, digits."""
         assert not is_prerelease(version)
 
     def test_a_trailing_letter_is_not_a_beta(self):

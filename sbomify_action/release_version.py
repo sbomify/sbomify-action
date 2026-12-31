@@ -61,6 +61,10 @@ _PRERELEASE = re.compile(
 #: read as stable to anything checking for a hyphen.
 _WELDED_PRERELEASE = re.compile(r"\d(?:a|b|rc|m)\d+$", re.IGNORECASE)
 
+#: A commit instead of a version, as in ``3fa2b41``, ``main-3fa2b41`` and the
+#: ``v1.2.3-14-gabc1b23`` of git describe. One in eight ends like a welded beta.
+_COMMIT = re.compile(r"(?:^|[-_]g?)[0-9a-f]{7,64}$")
+
 
 def tag_from_ci() -> str | None:
     """The tag this build was triggered by, according to the CI system.
@@ -183,7 +187,9 @@ def is_prerelease(version: str | None) -> bool:
     # recorded as prereleases: a GA release vanishing from any view that
     # filters prereleases out, which is the mirror of the bug this fixes.
     release_part = text.split("+", 1)[0]
-    return bool(_PRERELEASE.search(release_part) or _WELDED_PRERELEASE.search(release_part))
+    if _PRERELEASE.search(release_part):
+        return True
+    return bool(_WELDED_PRERELEASE.search(release_part)) and not _COMMIT.search(release_part)
 
 
 def normalize_release_version(tag: str, repo_name: str | None = None) -> str | None:
