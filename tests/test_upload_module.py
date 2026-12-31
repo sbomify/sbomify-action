@@ -33,6 +33,7 @@ from sbomify_action._upload import (
     UploadResult,
     create_registry_with_sbomify,
 )
+from sbomify_action.sbomify_api import SbomifyApiClient
 from sbomify_action.upload import upload_sbom, upload_to_all
 
 
@@ -47,7 +48,6 @@ class TestUploadInput(unittest.TestCase):
         )
         self.assertEqual(input.sbom_file, "sbom.json")
         self.assertEqual(input.sbom_format, "cyclonedx")
-        self.assertTrue(input.validate_before_upload)
 
     def test_valid_spdx_format(self):
         """Test creating input with SPDX format."""
@@ -89,31 +89,16 @@ class TestUploadInput(unittest.TestCase):
 class TestUploadResult(unittest.TestCase):
     """Tests for UploadResult dataclass."""
 
-    def test_success_result_with_validation(self):
-        """Test creating a successful result with validated=True."""
+    def test_success_result(self):
+        """Test creating a successful result."""
         result = UploadResult.success_result(
             destination_name="sbomify",
             sbom_id="sbom-123",
-            validated=True,
         )
         self.assertTrue(result.success)
         self.assertEqual(result.destination_name, "sbomify")
         self.assertEqual(result.sbom_id, "sbom-123")
         self.assertIsNone(result.error_message)
-        self.assertTrue(result.validated)
-
-    def test_success_result_without_validation(self):
-        """Test creating a successful result with validated=False."""
-        result = UploadResult.success_result(
-            destination_name="sbomify",
-            sbom_id="sbom-456",
-            validated=False,
-        )
-        self.assertTrue(result.success)
-        self.assertEqual(result.destination_name, "sbomify")
-        self.assertEqual(result.sbom_id, "sbom-456")
-        self.assertIsNone(result.error_message)
-        self.assertFalse(result.validated)
 
     def test_failure_result(self):
         """Test creating a failed result."""
@@ -426,7 +411,6 @@ class TestSbomifyDestination(unittest.TestCase):
         input = UploadInput(
             sbom_file="/nonexistent/path/sbom.json",
             sbom_format="cyclonedx",
-            validate_before_upload=False,
         )
 
         result = dest.upload(input)
@@ -1255,38 +1239,6 @@ class TestPublicUploadAPI(unittest.TestCase):
             Path(sbom_file).unlink()
 
 
-class TestSbomifyValidation(unittest.TestCase):
-    """Tests for SBOM validation in SbomifyDestination."""
-
-    def test_valid_cyclonedx_validation(self):
-        """Test validation of valid CycloneDX SBOM."""
-        dest = SbomifyDestination(token="test", component_id="test")
-
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
-            json.dump({"bomFormat": "CycloneDX", "specVersion": "1.6", "components": []}, f)
-            sbom_file = f.name
-
-        try:
-            result = dest._validate_cyclonedx_sbom(sbom_file)
-            self.assertTrue(result)
-        finally:
-            Path(sbom_file).unlink()
-
-    def test_invalid_cyclonedx_validation(self):
-        """Test validation of invalid CycloneDX SBOM."""
-        dest = SbomifyDestination(token="test", component_id="test")
-
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
-            json.dump({"invalid": "sbom"}, f)
-            sbom_file = f.name
-
-        try:
-            result = dest._validate_cyclonedx_sbom(sbom_file)
-            self.assertFalse(result)
-        finally:
-            Path(sbom_file).unlink()
-
-
 class TestDependencyTrackErrors(unittest.TestCase):
     """Tests for Dependency Track error handling."""
 
@@ -1413,7 +1365,6 @@ class TestDependencyTrackErrors(unittest.TestCase):
         input = UploadInput(
             sbom_file="/nonexistent/path/sbom.json",
             sbom_format="cyclonedx",
-            validate_before_upload=False,
         )
 
         result = dest.upload(input)
@@ -1534,7 +1485,7 @@ class TestSbomifyGzipCompression(unittest.TestCase):
 
                 client = _stub_client(mock_client_cls)
 
-                input_data = UploadInput(sbom_file=path, sbom_format="cyclonedx", validate_before_upload=False)
+                input_data = UploadInput(sbom_file=path, sbom_format="cyclonedx")
                 dest.upload(input_data)
 
                 client.upload_sbom.assert_called_once()
@@ -1616,6 +1567,20 @@ def test_a_malformed_credential_is_never_shown(tmp_path, caplog, monkeypatch, cr
     assert "can\\nary" not in shown
     # With nothing but a line break after it, the credential is used.
     assert ("Failed to connect" in shown) == (credential.strip() == "canary")
+
+
+def test_an_upload_does_not_parse_the_sbom(tmp_path, monkeypatch):
+    """The pipeline validated it in step 1, and a failure here stopped nothing."""
+    sbom = tmp_path / "sbom.json"
+    sbom.write_text('{"bomFormat": "CycloneDX", "specVersion": "1.6"}')
+    monkeypatch.setattr(SbomifyApiClient, "upload_sbom", Mock(return_value=_ok_upload_response()))
+    monkeypatch.setattr(requests, "put", Mock(return_value=Mock(ok=True, json=Mock(return_value={"token": "t"}))))
+    parse = Mock(side_effect=json.loads)
+    monkeypatch.setattr(json, "loads", parse)  # json.load calls it too.
+    dtrack = DependencyTrackConfig(api_key="key", api_url="https://dtrack.example.com/api", project_id="project")
+    for destination in SbomifyDestination("token", "comp-1"), DependencyTrackDestination(dtrack):
+        assert destination.upload(UploadInput(sbom_file=str(sbom), sbom_format="cyclonedx")).success
+    assert parse.call_count == 0
 
 
 def test_a_failed_connection_says_why(tmp_path, monkeypatch):

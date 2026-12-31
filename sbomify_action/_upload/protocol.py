@@ -37,7 +37,6 @@ class UploadInput:
             uploads as a plain SBOM; non-SBOM types are sent verbatim.
         component_name: Name of the component (used by destinations like Dependency Track)
         component_version: Version of the component (used by destinations like Dependency Track)
-        validate_before_upload: Whether to validate SBOM before uploading
     """
 
     sbom_file: str
@@ -45,7 +44,6 @@ class UploadInput:
     bom_type: Optional[str] = None
     component_name: Optional[str] = None
     component_version: Optional[str] = None
-    validate_before_upload: bool = True
 
     def __post_init__(self) -> None:
         """Validate input parameters."""

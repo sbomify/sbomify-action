@@ -15,8 +15,6 @@ class UploadResult:
         sbom_id: ID of the uploaded SBOM (if destination returns one)
         error_message: Error message if upload failed
         error_code: API-specific error code (e.g., DUPLICATE_ARTIFACT)
-        validated: Whether the SBOM was validated before upload
-        validation_error: Validation error message if validation failed
         metadata: Additional destination-specific metadata from the response
     """
 
@@ -25,8 +23,6 @@ class UploadResult:
     sbom_id: Optional[str] = None
     error_message: Optional[str] = None
     error_code: Optional[str] = None
-    validated: bool = False
-    validation_error: Optional[str] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -46,8 +42,6 @@ class UploadResult:
         cls,
         destination_name: str,
         sbom_id: Optional[str] = None,
-        validated: bool = False,
-        validation_error: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> "UploadResult":
         """Create a successful upload result."""
@@ -56,8 +50,6 @@ class UploadResult:
             destination_name=destination_name,
             sbom_id=sbom_id,
             error_message=None,
-            validated=validated,
-            validation_error=validation_error,
             metadata=metadata or {},
         )
 
@@ -67,8 +59,6 @@ class UploadResult:
         destination_name: str,
         error_message: str,
         error_code: Optional[str] = None,
-        validated: bool = False,
-        validation_error: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> "UploadResult":
         """Create a failed upload result."""
@@ -78,7 +68,5 @@ class UploadResult:
             sbom_id=None,
             error_message=error_message,
             error_code=error_code,
-            validated=validated,
-            validation_error=validation_error,
             metadata=metadata or {},
         )

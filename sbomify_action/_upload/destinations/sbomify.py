@@ -1,7 +1,6 @@
 """sbomify API destination for SBOM uploads."""
 
 import gzip
-import json
 import os
 from pathlib import Path
 
@@ -80,16 +79,6 @@ class SbomifyDestination:
                 error_message="sbomify destination not configured (missing token or component_id)",
             )
 
-        # Validate SBOM before uploading if requested
-        validated = False
-        validation_error = None
-        if input.validate_before_upload and input.sbom_format == "cyclonedx":
-            validated = True
-            validation_result = self._validate_cyclonedx_sbom(input.sbom_file)
-            if not validation_result:
-                validation_error = "SBOM validation failed"
-                logger.warning("SBOM validation failed, but proceeding with upload")
-
         # Read SBOM file
         try:
             with Path(input.sbom_file).open("rb") as f:
@@ -98,15 +87,11 @@ class SbomifyDestination:
             return UploadResult.failure_result(
                 destination_name=self.name,
                 error_message=f"SBOM file not found: {input.sbom_file}",
-                validated=validated,
-                validation_error=validation_error,
             )
         except IOError as e:
             return UploadResult.failure_result(
                 destination_name=self.name,
                 error_message=f"Failed to read SBOM file: {e}",
-                validated=validated,
-                validation_error=validation_error,
             )
 
         format_display = format_display_name(input.sbom_format)
@@ -147,15 +132,11 @@ class SbomifyDestination:
                 destination_name=self.name,
                 error_message=str(e),
                 error_code="AUTH_FAILED",
-                validated=validated,
-                validation_error=validation_error,
             )
         except APIError as e:
             return UploadResult.failure_result(
                 destination_name=self.name,
                 error_message=str(e),
-                validated=validated,
-                validation_error=validation_error,
             )
 
         # Handle response
@@ -166,8 +147,6 @@ class SbomifyDestination:
                     destination_name=self.name,
                     error_message="The specified component does not exist. Verify your COMPONENT_ID is correct and the component exists in your sbomify dashboard.",
                     error_code="COMPONENT_NOT_FOUND",
-                    validated=validated,
-                    validation_error=validation_error,
                 )
 
             error_code = None
@@ -193,8 +172,6 @@ class SbomifyDestination:
                         destination_name=self.name,
                         error_message=duplicate_msg,
                         error_code=error_code,
-                        validated=validated,
-                        validation_error=validation_error,
                     )
             except (ValueError, AttributeError):
                 pass
@@ -203,8 +180,6 @@ class SbomifyDestination:
                 destination_name=self.name,
                 error_message=err_msg,
                 error_code=error_code,
-                validated=validated,
-                validation_error=validation_error,
             )
 
         sbom_id = created_id(response, "sbom_id", "id")
@@ -212,8 +187,6 @@ class SbomifyDestination:
             return UploadResult.failure_result(
                 destination_name=self.name,
                 error_message=no_id_message(artifact_kind, response),
-                validated=validated,
-                validation_error=validation_error,
             )
 
         logger.info(f"SBOM ID: {sbom_id}")
@@ -222,39 +195,5 @@ class SbomifyDestination:
         return UploadResult.success_result(
             destination_name=self.name,
             sbom_id=sbom_id,
-            validated=validated,
-            validation_error=validation_error,
             metadata=response.json(),
         )
-
-    def _validate_cyclonedx_sbom(self, sbom_file_path: str) -> bool:
-        """
-        Validate CycloneDX SBOM structure.
-
-        Args:
-            sbom_file_path: Path to the SBOM JSON file to validate
-
-        Returns:
-            True if valid, False if invalid
-        """
-        try:
-            with Path(sbom_file_path).open("r", encoding="utf-8") as f:
-                sbom_data = json.load(f)
-
-            # Check for basic CycloneDX structure
-            if sbom_data.get("bomFormat") == "CycloneDX" and sbom_data.get("specVersion"):
-                logger.debug("SBOM basic validation successful")
-                return True
-            else:
-                logger.warning("SBOM basic validation failed: missing bomFormat or specVersion")
-                return False
-
-        except json.JSONDecodeError as e:
-            logger.warning(f"SBOM validation failed: Invalid JSON - {e}")
-            return False
-        except FileNotFoundError:
-            logger.warning(f"SBOM validation failed: File not found - {sbom_file_path}")
-            return False
-        except Exception as e:
-            logger.warning(f"SBOM validation error: {e}")
-            return False

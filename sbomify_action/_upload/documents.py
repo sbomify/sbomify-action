@@ -112,10 +112,8 @@ class DocumentUploadResult:
     """Result of a document upload.
 
     Deliberately separate from :class:`~sbomify_action._upload.result.UploadResult`:
-    that one carries ``sbom_id``, ``validated`` and ``validation_error``, none of
-    which mean anything for a PDF, and stuffing a document id into a field named
-    ``sbom_id`` is exactly the kind of thing that later gets tagged into a
-    release as the wrong artifact kind.
+    stuffing a document id into its ``sbom_id`` is exactly the kind of thing that
+    later gets tagged into a release as the wrong artifact kind.
     """
 
     success: bool

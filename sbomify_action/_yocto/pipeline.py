@@ -76,7 +76,6 @@ def _process_single_package(
         token=config.token,
         component_id=component_id,
         api_base_url=config.api_base_url,
-        validate_before_upload=False,
     )
 
     if result.success and result.sbom_id:

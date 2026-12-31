@@ -325,6 +325,5 @@ class DependencyTrackDestination:
         return UploadResult.success_result(
             destination_name=self.name,
             sbom_id=token,  # Use token as sbom_id for consistency
-            validated=False,
             metadata=response_data,
         )
