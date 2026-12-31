@@ -38,6 +38,9 @@ from ..result import UploadResult
 # Upload timeout in seconds
 UPLOAD_TIMEOUT = 120
 
+# Dependency Track takes 20,000,000 characters of base64 in JSON, which is this many bytes.
+MAX_JSON_BOM_SIZE = 15_000_000
+
 
 @dataclass
 class DependencyTrackConfig(DestinationConfig):
@@ -183,8 +186,7 @@ class DependencyTrackDestination:
 
         # Read SBOM file
         try:
-            with Path(input.sbom_file).open("r", encoding="utf-8") as f:
-                sbom_data = f.read()
+            sbom_data = Path(input.sbom_file).read_bytes()
         except FileNotFoundError:
             return UploadResult.failure_result(
                 destination_name=self.name,
@@ -202,15 +204,9 @@ class DependencyTrackDestination:
         # Prepare headers
         headers = {
             "X-Api-Key": clean_credential(self._config.api_key, "DTRACK_API_KEY"),
-            "Content-Type": "application/json",
         }
 
-        # Prepare payload
-        # Dependency Track expects base64-encoded BOM
-        bom_base64 = base64.b64encode(sbom_data.encode()).decode()
-
         payload: Dict[str, Any] = {
-            "bom": bom_base64,
             "autoCreate": self._config.auto_create,
             "isLatest": self._config.is_latest,
         }
@@ -249,14 +245,26 @@ class DependencyTrackDestination:
                 ),
             )
 
+        body: Dict[str, Any]
+        if len(sbom_data) <= MAX_JSON_BOM_SIZE:
+            send = requests.put
+            body = {"json": {**payload, "bom": base64.b64encode(sbom_data).decode()}}
+        else:
+            # The same fields as a form, which has no list of objects for the tags.
+            send = requests.post
+            form = {key: str(value).lower() if isinstance(value, bool) else value for key, value in payload.items()}
+            if self._config.project_tags:
+                form["projectTags"] = ",".join(self._config.project_tags)
+            body = {"data": form, "files": {"bom": sbom_data}}
+
         # Execute the upload
         try:
-            response = requests.put(
+            response = send(
                 url,
                 headers=headers,
-                json=payload,
                 timeout=UPLOAD_TIMEOUT,
                 hooks={"response": _report_redirect},
+                **body,
             )
         except requests.exceptions.ConnectionError:
             return UploadResult.failure_result(

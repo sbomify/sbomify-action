@@ -7,9 +7,11 @@ GET, a login page with status 200, a body that names nothing.
 
 from __future__ import annotations
 
+import base64
 import json
 import threading
 from collections.abc import Callable, Iterator
+from email import message_from_bytes
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -18,6 +20,7 @@ from uuid import uuid4
 
 import pytest
 
+from sbomify_action._upload.destinations import dependency_track
 from sbomify_action._upload.published import _content, find_published_sbom
 from sbomify_action.cli.main import build_config, run_pipeline
 
@@ -63,8 +66,15 @@ class Server:
                 if "Authorization" not in self.headers and call + WITHOUT_TOKEN in outer.routes:
                     call += WITHOUT_TOKEN
                 outer.calls.append(call)
-                if self.headers.get("Content-Type") == "application/json":
+                content_type = self.headers.get("Content-Type", "")
+                if content_type == "application/json":
                     outer.bodies[call] = json.loads(sent)
+                elif content_type.startswith("multipart/form-data"):
+                    form = message_from_bytes(f"Content-Type: {content_type}\n\n".encode() + sent)
+                    outer.bodies[call] = {
+                        part.get_param("name", header="Content-Disposition"): part.get_payload(decode=True).decode()
+                        for part in form.get_payload()
+                    }
                 route = outer.routes.get(call, answer(404, {"detail": "Not Found"}))
                 status, headers, body = route() if callable(route) else route
                 self.send_response(status)
@@ -150,6 +160,25 @@ def test_an_answer_that_names_the_artifact_is_a_successful_upload(server, dtrack
     server.routes = {upload: answer(201, {key: "artifact-1"})}
 
     assert run(server, **options) == 0
+
+
+def test_an_sbom_too_large_for_json_goes_to_dependency_track_as_a_form(server, dtrack, monkeypatch):
+    """The server refuses more than 20,000,000 characters of base64."""
+    assert len(base64.b64encode(bytes(dependency_track.MAX_JSON_BOM_SIZE))) == 20_000_000
+    monkeypatch.setattr(dependency_track, "MAX_JSON_BOM_SIZE", 100)
+    monkeypatch.setenv("DTRACK_AUTO_CREATE", "true")
+    monkeypatch.setenv("DTRACK_PROJECT_TAGS", "one, two")
+    upload = "POST /dtrack/v1/bom"
+    server.routes = {upload: answer(200, {"token": "t"})}
+
+    assert run(server, upload_destinations=["dependency-track"]) == 0
+    assert server.bodies[upload] == {
+        "project": "11111111-1111-1111-1111-111111111111",
+        "autoCreate": "true",
+        "isLatest": "false",
+        "projectTags": "one,two",
+        "bom": Path("out.cdx.json").read_text(),
+    }
 
 
 def test_a_redirect_of_a_dependency_track_upload_is_followed_and_reported(server, dtrack, caplog):
