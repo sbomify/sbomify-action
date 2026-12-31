@@ -14,11 +14,11 @@ from typing import Any, Dict, List, Optional
 import requests
 from packageurl import PackageURL
 
-from sbomify_action.http_client import USER_AGENT
 from sbomify_action.logging_config import logger
 
 from .metadata import NormalizedMetadata
 from .registry import SourceRegistry, clear_failures
+from .session import SourceSession
 from .sources import (
     ClearlyDefinedSource,
     ConanSource,
@@ -127,8 +127,7 @@ class Enricher:
     def _get_session(self) -> requests.Session:
         """Get or create a requests session."""
         if self._session is None:
-            self._session = requests.Session()
-            self._session.headers.update({"User-Agent": USER_AGENT})
+            self._session = SourceSession()
         return self._session
 
     def close(self) -> None:
