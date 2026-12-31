@@ -139,11 +139,26 @@ jobs:
               echo "product_release_id=Engh9j4XTTwD"
             } >> "$GITHUB_OUTPUT"
           fi
+      # On staging the version is this run's commit, but :latest may hold the image
+      # of a newer master run. That run files its own SBOM, so leave this one out.
+      - name: Check that :latest is the image of this run
+        id: image
+        if: matrix.kind == 'container' && steps.cfg.outputs.is_prod == 'false'
+        env:
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          CURRENT=$(docker buildx imagetools inspect ghcr.io/sbomify/sbomify-action:latest \
+            --format '{{index (index .Image "linux/amd64").Config.Labels "runnumber"}}')
+          if [ "${CURRENT}" != "${RUN_ID}" ]; then
+            echo "::notice::The image at :latest is from run ${CURRENT}, not ${RUN_ID}, so this run files no SBOM for it."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
       # ./ runs the action.yml of the commit checked out above (head_sha), not
       # whatever master's says. That action.yml still pulls the :latest image,
       # i.e. master's newest build, even on a tag run; pinning the image by
       # digest is tracked separately.
       - uses: ./
+        if: steps.image.outputs.skip != 'true'
         env:
           API_BASE_URL: ${{ steps.cfg.outputs.api_base_url }}
           OIDC_AUDIENCE: ${{ steps.cfg.outputs.oidc_audience }}
@@ -178,5 +193,6 @@ jobs:
       # GitHub Enterprise Cloud, make the repo public, or remove this step.
       # Reference: https://github.com/actions/attest-build-provenance
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        if: steps.image.outputs.skip != 'true'
         with:
           subject-path: '${{ github.workspace }}/${{ matrix.output_file }}'

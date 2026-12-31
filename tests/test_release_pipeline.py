@@ -206,6 +206,32 @@ def test_latest_never_goes_back_to_an_older_run(tmp_path, tag, current_run, move
     assert pushed == ([f"ghcr.io/x:{tag}", f"hub/x:{tag}"] if moves else [])
 
 
+@pytest.mark.parametrize(
+    ("current_run", "fails", "output"),
+    [("echo 100", False, ""), ("echo 101", False, "skip=true\n"), ("echo", False, "skip=true\n"), ("exit 1", True, "")],
+    ids=["own image", "image of a newer run", "image without a label", "registry does not answer"],
+)
+def test_staging_files_no_sbom_for_the_image_of_another_run(tmp_path, current_run, fails, output):
+    job = _jobs("sboms.yml")["sbom"]
+    (tmp_path / "output").touch()
+    result = _run_step(
+        job,
+        "Check that :latest is the image of this run",
+        tmp_path,
+        {"docker": current_run},
+        RUN_ID="100",
+        GITHUB_OUTPUT=str(tmp_path / "output"),
+    )
+    assert (result.returncode != 0) is fails, result.stderr
+    assert (tmp_path / "output").read_text() == output
+
+    # Everything after the check depends on it, the upload and the attestation alike
+    steps = job["steps"]
+    after = steps[next(i for i, step in enumerate(steps) if step.get("id") == "image") + 1 :]
+    assert [step["uses"].partition("@")[0] for step in after] == ["./", "actions/attest-build-provenance"]
+    assert {step["if"] for step in after} == {"steps.image.outputs.skip != 'true'"}
+
+
 def test_every_base_image_is_pinned_by_digest():
     images = re.findall(r"^FROM (\S+)", (REPO_ROOT / "Dockerfile").read_text(), re.MULTILINE)
     assert images
