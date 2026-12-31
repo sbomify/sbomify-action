@@ -14,7 +14,7 @@ Strategy:
 2. Download from the sbom-tools release this build pins (tools.toml), the
    same release its bundles come from
 3. Fall back to recent sbomify-action releases (checks up to 5 releases)
-4. Cache the result locally for future use
+4. Cache the result locally, and look for a newer one after 30 days
 """
 
 import atexit
@@ -24,9 +24,11 @@ import io
 import json
 import os
 import re
+import secrets
 import shutil
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
@@ -36,6 +38,7 @@ from packageurl import PackageURL
 from sbomify_action.logging_config import logger
 from sbomify_action.tool_manifest import tools_release
 
+from .. import cache
 from ..exceptions import OutOfTimeError, TransientSourceError, UnansweredError
 from ..metadata import NormalizedMetadata
 from ..session import pause_after
@@ -426,7 +429,8 @@ class LicenseDBSource:
         2. Acquire lock to prevent race conditions
         3. Double-check cache after acquiring lock
         4. Check local file cache
-        5. Try to download from GitHub releases
+        5. Try to download from GitHub releases, also when the file is old. It is
+           still used if there is no newer one to be had
 
         Args:
             distro: Distribution name (ubuntu, rocky, etc.)
@@ -456,26 +460,34 @@ class LicenseDBSource:
 
             # Check local file cache
             cache_file = self._cache_dir / f"{distro}-{version}.json.gz"
+            old_db = None
             if cache_file.exists():
                 try:
                     cached_db = self._load_from_file(cache_file)
-                    _db_cache[cache_key] = cached_db
                     logger.debug(f"Loaded license database from cache: {cache_file}")
-                    return cached_db
+                    if time.time() - cache_file.stat().st_mtime < cache.DEFAULT_HIT_TTL_SECONDS:
+                        _db_cache[cache_key] = cached_db
+                        return cached_db
+                    old_db = cached_db
                 except Exception as e:
                     logger.warning(f"Failed to load cached database {cache_file}: {e}")
                     cache_file.unlink(missing_ok=True)
 
             # Try to download from GitHub Releases
             failures = 0
+            downloaded_db = None
             while True:
                 try:
                     downloaded_db = self._download_from_release(distro, version, session)
                     break
                 except OutOfTimeError as e:
+                    if old_db:
+                        break
                     _db_failures[cache_key] = e
                     raise
                 except TransientSourceError as e:
+                    if old_db:
+                        break
                     failures += 1
                     if failures == DOWNLOAD_ATTEMPTS:
                         _db_failures[cache_key] = UnansweredError(str(e))
@@ -491,9 +503,10 @@ class LicenseDBSource:
                     logger.warning(f"Failed to save database to cache: {e}")
                 return downloaded_db
 
-            logger.debug(f"No license database available for {distro}-{version}")
-            _db_cache[cache_key] = {}
-            return None
+            if not old_db:
+                logger.debug(f"No license database available for {distro}-{version}")
+            _db_cache[cache_key] = old_db or {}
+            return old_db
 
     def _load_from_file(self, path: Path) -> Dict[str, Any]:
         """Load a gzipped JSON database from file."""
@@ -504,8 +517,14 @@ class LicenseDBSource:
     def _save_to_file(self, path: Path, db: Dict[str, Any]) -> None:
         """Save a database to gzipped JSON file."""
         path.parent.mkdir(parents=True, exist_ok=True)
-        with gzip.open(path, "wt", encoding="utf-8") as f:
-            json.dump(db, f)
+        # Another run may be reading the old one.
+        new = path.with_name(f"{path.name}.{secrets.token_hex(4)}")
+        try:
+            with gzip.open(new, "wt", encoding="utf-8") as f:
+                json.dump(db, f)
+            new.replace(path)
+        finally:
+            new.unlink(missing_ok=True)
 
     def _download_from_release(self, distro: str, version: str, session: requests.Session) -> Optional[Dict[str, Any]]:
         """

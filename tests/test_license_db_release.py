@@ -10,6 +10,7 @@ import gzip
 import io
 import json
 import os
+import time
 from collections.abc import Iterator
 from unittest.mock import Mock, patch
 
@@ -19,6 +20,7 @@ from packageurl import PackageURL
 
 import sbomify_action._enrichment.sources.license_db as mod
 from sbomify_action._enrichment import cache
+from sbomify_action._enrichment.exceptions import OutOfTimeError
 from sbomify_action._enrichment.registry import SourceRegistry
 from sbomify_action.tool_manifest import tools_release
 
@@ -230,3 +232,35 @@ def test_the_earlier_releases_are_still_used_when_sbom_tools_is_down(ask):
     )
     assert [hit for hit, _ in stored] == [True] * 3
     assert stored[1][1].licenses == ["MIT"]
+
+
+# --- a database that is on disk already -----------------------------------
+
+
+NEW_DB = {"packages": {"pkg:apk/alpine/lib@1": {"name": "lib", "spdx": "MIT"}}}
+
+
+@pytest.mark.parametrize(
+    "days, published, used, requests_sent",
+    [
+        (29, _Resp(content=_gz(NEW_DB)), DB, 0),
+        (31, _Resp(content=_gz(NEW_DB)), NEW_DB, 1),
+        # And the old one is used if there is no newer one, after one attempt
+        (31, _Resp(503), DB, 2),
+        (31, OutOfTimeError("no time left"), DB, 2),
+        (31, _Resp(404), DB, 2),
+    ],
+)
+def test_an_old_database_is_replaced_when_there_is_a_newer_one(tmp_path, days, published, used, requests_sent):
+    source = mod.LicenseDBSource(cache_dir=tmp_path)
+    file = tmp_path / "alpine-3.20.json.gz"
+    source._save_to_file(file, DB)
+    written = time.time() - days * 24 * 3600
+    os.utime(file, (written, written))
+    session = _FailingSession({_sbom_tools_url(tools_release()): published, mod.GITHUB_RELEASES_API: _Resp(payload=[])})
+
+    assert [source._load_database("alpine", "3.20", session) for _ in range(2)] == [used] * 2
+
+    assert source._load_from_file(file) == used
+    assert len(session.urls) == requests_sent
+    assert os.listdir(tmp_path) == [file.name]
