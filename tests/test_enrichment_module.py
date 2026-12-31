@@ -3915,6 +3915,40 @@ class TestLicenseDBSourceArchAgnostic:
         assert "distro" in qualifiers
         assert qualifiers["distro"] == "debian-12"
 
+    def test_name_lookup_gives_the_first_match_of_the_database(self, license_db_source):
+        """The name a package states goes before the one in its PURL, whichever comes first."""
+        packages = {
+            "pkg:deb/debian/zlib@1": {"name": "zlib-source", "spdx": "in the PURL only"},
+            "pkg:deb/debian/zlib1g@1": {"name": "zlib", "spdx": "stated"},
+            "pkg:deb/debian/zlib1g@2": {"name": "zlib", "spdx": "stated, but later"},
+            "pkg:deb/debian/curl@2": {"spdx": "first"},
+            "pkg:deb/debian/openssl@1": {"spdx": "between"},
+            "pkg:deb/debian/curl@1": {"spdx": "second"},
+            "pkg:deb/debian/curl@2?arch=arm64": {"spdx": "third"},
+            "not a purl": {"name": "odd", "spdx": "no PURL"},
+        }
+        db = {"packages": packages}
+
+        def spdx(name):
+            found = license_db_source._lookup_by_name(db, name)
+            return found and found["spdx"]
+
+        assert spdx("zlib") == "stated"
+        assert spdx("zlib-source") == "in the PURL only"
+        assert spdx("zlib1g") == "stated"
+        assert spdx("curl") == "first"
+        assert spdx("odd") == "no PURL"
+        assert spdx("missing") is None
+
+    def test_name_lookups_read_the_database_once(self, license_db_source, sample_db):
+        """A name that is not there cost a parse of every PURL in the database, for each package."""
+        with patch(
+            "sbomify_action._enrichment.sources.license_db.PackageURL.from_string", side_effect=PackageURL.from_string
+        ) as parse:
+            for i in range(5):
+                assert license_db_source._lookup_by_name(sample_db, f"missing-{i}") is None
+        assert parse.call_count == len(sample_db["packages"])
+
 
 class TestBSIEnrichmentFields:
     """Tests for BSI TR-03183-2 enrichment: manufacturer + filename."""

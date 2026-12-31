@@ -698,7 +698,8 @@ class LicenseDBSource:
         """
         Look up package by name when exact PURL match fails.
 
-        Searches through all packages to find a name match.
+        A name that several packages have gives the first of them, and the name
+        a package states goes before the one in its PURL.
 
         Args:
             db: Loaded database
@@ -707,23 +708,14 @@ class LicenseDBSource:
         Returns:
             Package data dict or None
         """
-        packages: Dict[str, Any] = db.get("packages", {})
+        if "_name_index" not in db:
+            names: Dict[str, Any] = {}
+            for pkg_data in db.get("packages", {}).values():
+                names.setdefault(pkg_data.get("name"), pkg_data)
+            # Both indexes keep the order of the database, so the first is the first there too.
+            for key, candidates in self._build_arch_agnostic_index(db).items():
+                names.setdefault(key[2], candidates[0][1])
+            db["_name_index"] = names
 
-        # First pass: look for exact name match in the data
-        for purl_str, pkg_data in packages.items():
-            if pkg_data.get("name") == name:
-                result: Dict[str, Any] = pkg_data
-                return result
-
-        # Second pass: try to extract name from PURL keys
-        for purl_str, pkg_data in packages.items():
-            try:
-                purl = PackageURL.from_string(purl_str)
-                if purl.name == name:
-                    result2: Dict[str, Any] = pkg_data
-                    return result2
-            except Exception as e:
-                logger.debug(f"Failed to parse PURL during name lookup: {purl_str}: {e}")
-                continue
-
-        return None
+        result: Optional[Dict[str, Any]] = db["_name_index"].get(name)
+        return result
