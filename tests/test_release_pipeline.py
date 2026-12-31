@@ -135,3 +135,32 @@ def test_the_suite_runs_on_the_python_that_the_image_ships():
     tested = _jobs("sbomify.yaml")["integration-tests"]["strategy"]["matrix"]["python-version"]
     assert image
     assert set(image) <= set(tested)
+
+
+@pytest.mark.parametrize(
+    ("tag", "current_run", "moves"),
+    [
+        ("latest", "echo 99", True),
+        ("latest", "echo 100", True),
+        ("latest", "echo 101", False),
+        ("latest", "exit 1", True),
+        ("latest", "echo", True),
+        ("26.12.0", "echo 101", True),
+    ],
+    ids=["older", "this run again", "newer", "no image yet", "image without a label", "release tag"],
+)
+def test_latest_never_goes_back_to_an_older_run(tmp_path, tag, current_run, moves):
+    (tmp_path / "d1gest").touch()
+    result = _run_step(
+        _jobs("sbomify.yaml")["push-images"],
+        "Create and push multi-arch manifests",
+        tmp_path,
+        {"docker": f'[[ "$3" == inspect ]] && {{ {current_run}; exit; }}\necho "$5" >> pushed'},
+        IMAGE_TAG=tag,
+        GHCR_REPO="ghcr.io/x",
+        DOCKERHUB_REPO="hub/x",
+        GITHUB_RUN_ID="100",
+    )
+    assert result.returncode == 0, result.stderr
+    pushed = (tmp_path / "pushed").read_text().split() if (tmp_path / "pushed").exists() else []
+    assert pushed == ([f"ghcr.io/x:{tag}", f"hub/x:{tag}"] if moves else [])

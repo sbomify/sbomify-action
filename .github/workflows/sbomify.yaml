@@ -1233,6 +1233,16 @@ jobs:
       - name: Create and push multi-arch manifests
         working-directory: ${{ runner.temp }}/digests
         run: |
+          # Runs can finish in another order than they started, and an old one can be
+          # re-run. Each image is labelled with its run id, and those only go up.
+          if [[ "${IMAGE_TAG}" == "latest" ]]; then
+            CURRENT=$(docker buildx imagetools inspect "${GHCR_REPO}:latest" \
+              --format '{{index (index .Image "linux/amd64").Config.Labels "runnumber"}}' || true)
+            if [ "${CURRENT:-0}" -gt "${GITHUB_RUN_ID}" ]; then
+              echo "::notice::Run ${CURRENT} is newer and has already moved :latest, so this run leaves it alone."
+              exit 0
+            fi
+          fi
           shopt -s nullglob
           digests=(*)
           if [ "${#digests[@]}" -eq 0 ]; then
