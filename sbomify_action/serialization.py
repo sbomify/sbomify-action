@@ -37,6 +37,7 @@ def _spdx_licensing_singleton() -> Licensing:
 
 # Lazy imports to avoid loading all versions upfront
 _CYCLONEDX_OUTPUTTERS: dict[str, type[Any] | None] = {
+    "1.2": None,  # JsonV1Dot2
     "1.3": None,  # JsonV1Dot3
     "1.4": None,  # JsonV1Dot4
     "1.5": None,  # JsonV1Dot5
@@ -74,7 +75,11 @@ def _get_cyclonedx_outputter(spec_version: str) -> type[Any]:
     # Lazy load the outputter class if not already loaded
     if major_minor in _CYCLONEDX_OUTPUTTERS and _CYCLONEDX_OUTPUTTERS[major_minor] is None:
         try:
-            if major_minor == "1.3":
+            if major_minor == "1.2":
+                from cyclonedx.output.json import JsonV1Dot2
+
+                _CYCLONEDX_OUTPUTTERS["1.2"] = JsonV1Dot2
+            elif major_minor == "1.3":
                 from cyclonedx.output.json import JsonV1Dot3
 
                 _CYCLONEDX_OUTPUTTERS["1.3"] = JsonV1Dot3

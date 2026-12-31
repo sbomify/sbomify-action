@@ -210,7 +210,15 @@ def test_a_converted_document_without_components_still_counts_as_empty(tmp_path,
     assert (result.success, result.generator_name) == (True, "scanner")
 
 
-def test_a_version_that_cannot_be_converted_to_is_a_failure(tmp_path, monkeypatch):
+@pytest.fixture
+def no_conversion(monkeypatch):
+    def refuse(_bom, _version):
+        raise ValueError("not possible")
+
+    monkeypatch.setattr("sbomify_action._generation.registry.serialize_cyclonedx_bom", refuse)
+
+
+def test_a_version_that_cannot_be_converted_to_is_a_failure(no_conversion, tmp_path, monkeypatch):
     # The second one writes nothing: the first one's document must not pass for its own.
     monkeypatch.setenv("SBOMIFY_ALLOW_GENERATOR_FALLBACK", "1")
     generators = _Writes("stubborn", 10, "1.6"), _Writes("broken", 20, None)
@@ -224,7 +232,7 @@ def test_a_version_that_cannot_be_converted_to_is_a_failure(tmp_path, monkeypatc
         _generate(tmp_path, monkeypatch, "1.2", *generators)
 
 
-def test_a_refused_version_does_not_take_an_empty_document_along(tmp_path, monkeypatch):
+def test_a_refused_version_does_not_take_an_empty_document_along(no_conversion, tmp_path, monkeypatch):
     """A project without dependencies is entitled to the empty document it got."""
     monkeypatch.setenv("SBOMIFY_ALLOW_GENERATOR_FALLBACK", "1")
     result = _generate(
@@ -280,9 +288,23 @@ def test_an_sbom_of_additional_packages_has_the_version_that_was_asked_for(
     assert (checked.sbom_format, checked.spec_version, checked.valid) == (sbom_format, written, True)
 
 
+def test_cyclonedx_1_2_takes_what_a_run_adds_to_it(tmp_path, monkeypatch):
+    """On its own because no 1.2 schema ships here to check it against."""
+    _from_additional_packages(tmp_path, monkeypatch, "cyclonedx", "1.2")
+
+    document = json.loads((tmp_path / "out.json").read_text())
+    root = document["metadata"]["component"]
+    assert (document["specVersion"], root["name"], root["version"]) == ("1.2", "app", "1.0.0")
+    assert [component["name"] for component in document["components"]] == ["requests"]
+
+
 @pytest.mark.parametrize(
     ("sbom_format", "asked_for", "supported"),
-    [("cyclonedx", "1.2", "1.3, 1.4, 1.5, 1.6, 1.7"), ("spdx", "2.1", "2.2, 2.3, 3.0.1"), ("spdx", "3.0.0", "3.0.1")],
+    [
+        ("cyclonedx", "1.1", "1.2, 1.3, 1.4, 1.5, 1.6, 1.7"),
+        ("spdx", "2.1", "2.2, 2.3, 3.0.1"),
+        ("spdx", "3.0.0", "3.0.1"),
+    ],
 )
 def test_a_version_that_additional_packages_cannot_have_is_refused(monkeypatch, sbom_format, asked_for, supported):
     monkeypatch.setenv("ADDITIONAL_PACKAGES", "pkg:pypi/requests@2.31.0")
