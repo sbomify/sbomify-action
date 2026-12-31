@@ -453,6 +453,9 @@ class Config:
             )
         if self.source_dir and not Path(self.source_dir).is_dir():
             raise ConfigurationError(f"SOURCE_DIR '{self.source_dir}' is not a directory")
+        if self.docker_image and self.docker_image.startswith("-"):
+            # The scanners would take it for one of their options.
+            raise ConfigurationError(f"DOCKER_IMAGE '{self.docker_image}' is not an image reference")
 
         if self.is_document_upload:
             self._validate_document_upload()

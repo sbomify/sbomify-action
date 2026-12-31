@@ -106,6 +106,29 @@ def _swift_manifest_without_resolved(input: GenerationInput) -> GenerationResult
 #: special-case.
 _NO_FILE_CATALOGERS = "-file"
 
+#: The prefixes that say where syft finds an image. It also reads directories
+#: and single files, by prefix or by path: with DOCKER_IMAGE=my-app and a
+#: directory my-app beside it, the SBOM described the directory.
+_IMAGE_SCHEMES = frozenset(
+    {
+        "docker",
+        "podman",
+        "containerd",
+        "registry",
+        "docker-archive",
+        "oci-archive",
+        "oci-dir",
+        "singularity",
+        "oci-model-registry",
+    }
+)
+
+
+def _only_images(docker_image: str) -> list[str]:
+    """The arguments that keep syft to images. A prefix is not read next to ``--from``."""
+    return [] if docker_image.partition(":")[0] in _IMAGE_SCHEMES else ["--from", "image,registry"]
+
+
 #: Lock files syft will only read as part of a directory, never on their own.
 #:
 #: Measured on erlang/rebar3 -- same binary, same tree:
@@ -391,6 +414,7 @@ class SyftImageGenerator:
             "syft",
             "scan",
             input.docker_image,
+            *_only_images(input.docker_image),
             "-o",
             output_spec,
             "--select-catalogers",

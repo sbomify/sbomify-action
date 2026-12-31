@@ -54,6 +54,15 @@ class TestConfig(unittest.TestCase):
 
         self.assertIn("Component ID is not defined", str(cm.exception))
 
+    def test_a_docker_image_is_never_an_option(self):
+        """The scanners get it as an argument of its own."""
+        for image in ("--version", "-v"):
+            with self.assertRaises(ConfigurationError) as cm:
+                Config(token="", component_id="", docker_image=image, upload=False).validate()
+            self.assertIn("DOCKER_IMAGE", str(cm.exception))
+        for image in ("alpine", "localhost:5000/a/b_c:1.0-rc.1", "registry:ghcr.io/org/app:1", "./saved-image.tar"):
+            Config(token="", component_id="", docker_image=image, upload=False).validate()
+
     def test_config_validation_multiple_inputs(self):
         """Test that Config raises ConfigurationError when multiple input types are provided."""
         config = Config(
