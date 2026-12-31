@@ -1091,6 +1091,34 @@ class TestLifecyclePhasePrecedence:
             assert metadata is not None
             assert metadata.lifecycle_phase == "build"
 
+    @pytest.mark.parametrize(
+        "image, in_sbomify, phase",
+        [
+            (None, "operations", "operations"),
+            (None, None, "pre-build"),
+            # What an image is scanned for is known, not assumed
+            ("ubuntu:24.04", "operations", "post-build"),
+        ],
+    )
+    def test_the_phase_set_in_sbomify_goes_before_the_one_assumed_on_ci(
+        self, tmp_path, monkeypatch, image, in_sbomify, phase
+    ):
+        monkeypatch.chdir(tmp_path)
+        registry = self._registry_no_api()
+        registry.register(SbomifyApiProvider())
+        env = {"GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "owner/repo", "GITHUB_SHA": "a" * 40}
+        env.update({"DOCKER_IMAGE": image} if image else {})
+        answer = {"supplier": {"name": "Acme"}, "lifecycle_phase": in_sbomify}
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(SbomifyApiProvider, "_fetch_backend_metadata", return_value=answer),
+        ):
+            metadata = registry.fetch_metadata(component_id="c", api_base_url="https://api.example", token="t")
+
+        assert metadata.lifecycle_phase == phase
+        assert metadata.supplier == {"name": "Acme"}
+        assert metadata.vcs_commit_sha == "a" * 40
+
     def test_gitlab_defaults_to_pre_build(self):
         """Same spec-alignment applies to GitLab CI and Bitbucket
         Pipelines — parametrise-style coverage without the pytest

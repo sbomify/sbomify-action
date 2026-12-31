@@ -64,6 +64,7 @@ class AugmentationMetadata:
     licenses: Optional[List[Any]] = None
     lifecycle_phase: Optional[str] = None
     source: Optional[str] = None
+    lifecycle_phase_assumed: bool = False  # Nobody stated the phase, it is what is usual
 
     # VCS fields for CI environment enrichment
     vcs_url: Optional[str] = None
@@ -117,6 +118,8 @@ class AugmentationMetadata:
           ``gitlab-ci`` (priority 20) beats ``sbomify-api`` (priority 50).
         * Lower-priority providers only fill fields higher-priority
           providers left empty — they never override an earlier choice.
+        * A lifecycle phase that is only assumed is no choice: one that a
+          later provider states goes before it.
 
         New providers slotting in between existing priorities inherit
         the same contract.
@@ -135,12 +138,16 @@ class AugmentationMetadata:
             sources.append(other.source)
         merged_source = ", ".join(sources) if sources else None
 
+        settled = self.lifecycle_phase and not self.lifecycle_phase_assumed
+        phase = self if settled or not other.lifecycle_phase else other
+
         return AugmentationMetadata(
             supplier=self.supplier if self.supplier else other.supplier,
             manufacturer=self.manufacturer if self.manufacturer else other.manufacturer,
             authors=self.authors if self.authors else other.authors,
             licenses=self.licenses if self.licenses else other.licenses,
-            lifecycle_phase=self.lifecycle_phase if self.lifecycle_phase else other.lifecycle_phase,
+            lifecycle_phase=phase.lifecycle_phase,
+            lifecycle_phase_assumed=phase.lifecycle_phase_assumed,
             source=merged_source,
             # VCS fields
             vcs_url=self.vcs_url if self.vcs_url else other.vcs_url,

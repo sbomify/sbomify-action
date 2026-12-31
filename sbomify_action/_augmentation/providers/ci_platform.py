@@ -90,7 +90,8 @@ class CIPlatformProvider:
         # built artifact (``--docker-image``), the docker-image augmentation
         # overrides to ``post-build``. Users who emit a BOM mid-compilation
         # (Maven / Gradle plugins, ``cargo bom`` and similar) can override via
-        # ``sbomify.json`` / ``json_config`` (priority 10 beats this at 20).
+        # ``sbomify.json`` / ``json_config`` (priority 10 beats this at 20), or
+        # with the phase of the component in sbomify, since this one is assumed.
         return AugmentationMetadata(
             source=platform.name,
             vcs_url=vcs.url,
@@ -98,4 +99,5 @@ class CIPlatformProvider:
             vcs_ref=vcs.ref,
             vcs_commit_url=vcs.commit_url,
             lifecycle_phase="pre-build",
+            lifecycle_phase_assumed=True,
         )
