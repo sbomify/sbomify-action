@@ -71,7 +71,7 @@ from ..generation import (
     generate_sbom,
     process_lock_file,
 )
-from ..http_client import clean_credential
+from ..http_client import check_api_url, clean_credential
 from ..logging_config import logger
 from ..release_version import (
     names_another_package,
@@ -167,7 +167,6 @@ SPDX_LOGICAL_OPERATORS = [" OR ", " AND ", " WITH "]
 SBOMIFY_PRODUCTION_API = "https://app.sbomify.com"
 SBOMIFY_TOOL_NAME = "sbomify-action"
 SBOMIFY_VENDOR_NAME = "sbomify"
-LOCALHOST_PATTERNS = ["127.0.0.1", "localhost", "0.0.0.0"]
 VALID_SBOM_FORMATS: tuple[str, ...] = ("cyclonedx", "spdx")
 NONE_SENTINEL = "none"
 
@@ -701,38 +700,7 @@ class Config:
                     "RELEASE_INCLUDES needs PRODUCT_RELEASE: it says what the releases in PRODUCT_RELEASE include."
                 )
 
-        # Validate API base URL format with proper parsing
-        self._validate_api_url()
-
-    def _validate_api_url(self) -> None:
-        """
-        Validate and normalize the API base URL.
-
-        Raises:
-            ConfigurationError: If URL format is invalid
-        """
-        from urllib.parse import urlparse
-
-        try:
-            parsed = urlparse(self.api_base_url)
-        except Exception as e:
-            raise ConfigurationError(f"Invalid API base URL format: {e}")
-
-        # Validate scheme
-        if not parsed.scheme or parsed.scheme not in ("http", "https"):
-            raise ConfigurationError("API base URL must start with http:// or https://")
-
-        # Validate hostname
-        if not parsed.netloc:
-            raise ConfigurationError("API base URL must include a valid hostname")
-
-        # Security warning for HTTP on non-localhost
-        if parsed.scheme == "http" and not any(localhost in parsed.netloc for localhost in LOCALHOST_PATTERNS):
-            logger.warning("Using HTTP (not HTTPS) for API communication - consider using HTTPS in production")
-
-        # Remove trailing slash if present for consistency
-        if self.api_base_url.endswith("/"):
-            self.api_base_url = self.api_base_url.rstrip("/")
+        self.api_base_url = check_api_url(self.api_base_url, "API base URL")
 
 
 def _repository_name() -> Optional[str]:
@@ -4526,7 +4494,7 @@ def yocto_cmd(
         token=yocto_token,
         product_id=product_id,
         release_version=release_version,
-        api_base_url=api_base_url.rstrip("/"),
+        api_base_url=check_api_url(api_base_url, "API base URL"),
         augment=augment,
         enrich=enrich,
         dry_run=dry_run,
@@ -4686,7 +4654,7 @@ def _run_wizard_cli(
 
     opts = WizardOptions(
         token=_resolve_token(token),
-        api_base_url=api_base_url.rstrip("/"),
+        api_base_url=check_api_url(api_base_url, "API base URL"),
         repo_root=repo_root,
         output_dir=output_dir,
         dry_run=dry_run,

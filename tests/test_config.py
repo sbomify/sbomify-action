@@ -1,3 +1,4 @@
+import logging
 import os
 import tempfile
 import unittest
@@ -5,12 +6,18 @@ from importlib import import_module
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+from click.testing import CliRunner
+
+from sbomify_action._yocto.models import YoctoPipelineResult
 from sbomify_action.cli.main import (
     SBOMIFY_PRODUCTION_API,
     Config,
+    cli,
     load_config,
 )
 from sbomify_action.exceptions import ConfigurationError
+from sbomify_action.http_client import check_api_url
 
 # Import the module using importlib to avoid shadowing by __init__.py exports
 cli_main_module = import_module("sbomify_action.cli.main")
@@ -417,7 +424,7 @@ class TestConfig(unittest.TestCase):
 
         self.assertIn("API base URL must include a valid hostname", str(cm.exception))
 
-    @patch.object(cli_main_module, "logger")
+    @patch("sbomify_action.http_client.logger")
     def test_config_url_validation_http_warning(self, mock_logger):
         """Test that Config issues warning for HTTP on non-localhost."""
         config = Config(
@@ -428,11 +435,9 @@ class TestConfig(unittest.TestCase):
         )
 
         config.validate()
-        mock_logger.warning.assert_called_with(
-            "Using HTTP (not HTTPS) for API communication - consider using HTTPS in production"
-        )
+        self.assertIn("API base URL is plain HTTP", mock_logger.warning.call_args.args[0])
 
-    @patch.object(cli_main_module, "logger")
+    @patch("sbomify_action.http_client.logger")
     def test_config_url_validation_http_localhost_no_warning(self, mock_logger):
         """Test that Config does not warn for HTTP on localhost."""
         config = Config(
@@ -1514,6 +1519,47 @@ class TestTheThreeZeroLineIsNotOfferedAsARoute(unittest.TestCase):
 
     def test_the_versions_that_are_readable_still_are(self):
         self.assertIn("pass an existing 3.0.1 document", self._error("3.0.1"))
+
+
+@pytest.mark.parametrize(
+    ("url", "warns"),
+    [
+        ("http://sbomify.example.com", True),
+        ("http://localhost.example.com", True),
+        ("http://127.0.0.1.example.com:8000", True),
+        ("http://user@10.0.0.7/localhost", True),
+        ("https://sbomify.example.com/", False),
+        ("http://localhost:8000/", False),
+        ("http://sbomify.localhost", False),
+        ("http://127.0.0.1:8000", False),
+        ("http://0.0.0.0:8000", False),
+        ("http://[::1]:8000", False),
+    ],
+)
+def test_plain_http_is_reported_unless_it_stays_on_this_machine(url, warns, caplog):
+    with caplog.at_level(logging.WARNING, logger="sbomify_action"):
+        assert check_api_url(url, "THE_URL") == url.rstrip("/")
+    assert ("THE_URL is plain HTTP" in caplog.text) is warns
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["--api-base-url", "sbomify.example.com", "yocto", "image.spdx.json", "--release", "product:1.0"],
+        ["wizard", "--api-base-url", "sbomify.example.com"],
+    ],
+    ids=["yocto", "wizard"],
+)
+def test_every_command_checks_the_api_url(arguments, tmp_path, monkeypatch):
+    """Only the pipeline did. The other two sent the token to whatever was named."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli_main_module, "_wizard_in_ci", lambda: False)
+    monkeypatch.setattr("sbomify_action.cli.wizard.app.launch_wizard", lambda opts: 0)
+    monkeypatch.setattr("sbomify_action._yocto.pipeline.run_yocto_pipeline", lambda config: YoctoPipelineResult())
+    (tmp_path / "image.spdx.json").write_text("{}")
+    result = CliRunner().invoke(cli, ["--token", "t", *arguments])
+    assert isinstance(result.exception, ConfigurationError)
+    assert "API base URL must start with http:// or https://" in str(result.exception)
 
 
 if __name__ == "__main__":

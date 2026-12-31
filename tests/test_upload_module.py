@@ -809,6 +809,17 @@ class TestDependencyTrackDestination(unittest.TestCase):
             Path(sbom_file).unlink()
 
     @patch("sbomify_action._upload.destinations.dependency_track.requests.put")
+    def test_plain_http_is_reported(self, mock_put):
+        """The API key goes out unencrypted, which nothing said."""
+        mock_put.return_value = Mock(ok=True, json=Mock(return_value={"token": "t"}))
+        for url, warns in (("http://dtrack.example.com/api", True), ("https://dtrack.example.com/api", False)):
+            config = DependencyTrackConfig(api_key="key", api_url=url, project_id="uuid")
+            with patch("sbomify_action.http_client.logger") as mock_logger:
+                result = DependencyTrackDestination(config=config).upload(UploadInput(__file__, "cyclonedx"))
+            self.assertTrue(result.success)
+            self.assertIs(mock_logger.warning.called, warns)
+
+    @patch("sbomify_action._upload.destinations.dependency_track.requests.put")
     def test_upload_success_with_name_version(self, mock_put):
         """Test successful upload with project name and version."""
         with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:

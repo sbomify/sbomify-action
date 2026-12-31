@@ -28,7 +28,7 @@ from typing import Any, Dict, Optional
 
 import requests
 
-from sbomify_action.http_client import clean_credential
+from sbomify_action.http_client import check_api_url, clean_credential
 from sbomify_action.logging_config import logger
 
 from ..protocol import DestinationConfig, UploadInput
@@ -186,7 +186,7 @@ class DependencyTrackDestination:
             )
 
         # Build the upload URL - append /v1/bom to the API base URL
-        url = f"{self._config.api_url}/v1/bom"
+        url = f"{check_api_url(self._config.api_url, 'DTRACK_API_URL')}/v1/bom"
 
         # Prepare headers
         headers = {
