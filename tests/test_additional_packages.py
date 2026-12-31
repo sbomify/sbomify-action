@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 from cyclonedx.model.bom import Bom
 from cyclonedx.model.component import Component, ComponentType
 from packageurl import PackageURL
@@ -25,6 +26,8 @@ from sbomify_action.additional_packages import (
     parse_purl,
     validate_purl,
 )
+from sbomify_action.cli.main import build_config, run_pipeline
+from sbomify_action.exceptions import SBOMValidationError
 
 
 class TestValidatePurl(unittest.TestCase):
@@ -256,6 +259,16 @@ class TestGetAdditionalPackages(unittest.TestCase):
                 self.assertIn("pkg:npm/lodash@4.17.21", purls)
             finally:
                 os.unlink(f.name)
+
+    def test_a_file_that_cannot_be_read_is_an_error(self):
+        """The packages in it are missing from the SBOM otherwise, and the run reports success."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            os.environ[ENV_PACKAGES_FILE] = str(Path(tmpdir) / "packages.txt")
+            with self.assertRaises(FileNotFoundError):
+                get_additional_packages()
+            Path(os.environ[ENV_PACKAGES_FILE]).write_bytes("pkg:pypi/requests@2.31.0".encode("utf-16"))
+            with self.assertRaises(ValueError):
+                get_additional_packages()
 
     def test_inline_packages_single(self):
         """Test loading single inline package."""
@@ -536,6 +549,13 @@ class TestInjectAdditionalPackages(unittest.TestCase):
             finally:
                 os.unlink(f.name)
 
+    def test_a_byte_order_mark_is_not_a_reason_to_fail(self):
+        os.environ[ENV_PACKAGES_INLINE] = "pkg:pypi/requests@2.31.0"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sbom = Path(tmpdir) / "sbom.json"
+            sbom.write_text('{"bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1}', encoding="utf-8-sig")
+            self.assertEqual(inject_additional_packages(str(sbom)), 1)
+
     def test_inject_into_spdx(self):
         """Test injecting into SPDX SBOM."""
         os.environ[ENV_PACKAGES_INLINE] = "pkg:npm/lodash@4.17.21"
@@ -569,39 +589,40 @@ class TestInjectAdditionalPackages(unittest.TestCase):
             finally:
                 os.unlink(f.name)
 
-    def test_nonexistent_file_returns_zero(self):
-        """Test with nonexistent file returns 0."""
+    def test_an_sbom_that_cannot_take_the_packages_is_an_error(self):
+        """No SBOM, no JSON, no known format, and one that does not parse."""
         os.environ[ENV_PACKAGES_INLINE] = "pkg:pypi/requests@2.31.0"
-        count = inject_additional_packages("/nonexistent/file.json")
-        self.assertEqual(count, 0)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sbom = Path(tmpdir) / "sbom.json"
+            with self.assertRaises(FileNotFoundError):
+                inject_additional_packages(str(sbom))
+            for content, error in {
+                "not valid json": ValueError,
+                '{"unknownFormat": true}': SBOMValidationError,
+                '{"bomFormat": "CycloneDX"}': SBOMValidationError,
+                '{"bomFormat": "CycloneDX", "specVersion": "1.6", "components": [1]}': SBOMValidationError,
+                '{"spdxVersion": "SPDX-2.3", "packages": [1]}': SBOMValidationError,
+            }.items():
+                with self.subTest(content=content), self.assertRaises(error):
+                    sbom.write_text(content)
+                    inject_additional_packages(str(sbom))
 
-    def test_invalid_json_returns_zero(self):
-        """Test with invalid JSON returns 0."""
-        os.environ[ENV_PACKAGES_INLINE] = "pkg:pypi/requests@2.31.0"
 
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
-            f.write("not valid json")
-            f.flush()
+def test_a_run_ends_when_the_declared_packages_file_is_missing(tmp_path, monkeypatch, caplog):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv(ENV_PACKAGES_FILE, "typo.txt")
+    monkeypatch.delenv(ENV_PACKAGES_INLINE, raising=False)
+    Path("in.json").write_text('{"bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1, "components": []}')
+    config = build_config(
+        token="", component_id="", sbom_file="in.json", output_file="out.json", upload=False, augment=False
+    )
 
-            try:
-                count = inject_additional_packages(f.name)
-                self.assertEqual(count, 0)
-            finally:
-                os.unlink(f.name)
+    with pytest.raises(SystemExit) as stopped:
+        run_pipeline(config)
 
-    def test_unknown_format_returns_zero(self):
-        """Test with unknown SBOM format returns 0."""
-        os.environ[ENV_PACKAGES_INLINE] = "pkg:pypi/requests@2.31.0"
-
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
-            json.dump({"unknownFormat": True}, f)
-            f.flush()
-
-            try:
-                count = inject_additional_packages(f.name)
-                self.assertEqual(count, 0)
-            finally:
-                os.unlink(f.name)
+    assert stopped.value.code == 1
+    assert "typo.txt" in caplog.text
+    assert not Path("out.json").exists()
 
 
 class TestEdgeCases(unittest.TestCase):

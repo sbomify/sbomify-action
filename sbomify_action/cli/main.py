@@ -2741,15 +2741,13 @@ def run_pipeline(config: Config) -> None:
             logger.error("Additional packages only mode: no packages were injected")
             sys.exit(1)
     except Exception as e:
-        if config.is_additional_packages_only:
-            logger.error(f"Additional packages only mode: injection failed: {e}")
-            sys.exit(1)
-        logger.warning(
-            f"Failed to inject additional packages into SBOM: {e}. "
-            f"Verify that the SBOM file '{step_1_file}' exists and is readable, and that any "
-            "additional package configuration (ADDITIONAL_PACKAGES env var or "
-            "additional_packages.txt file) is present and correctly formatted."
+        logger.error(
+            f"Failed to inject additional packages into SBOM: {e}. The run stops here, because the SBOM would lack "
+            "packages you declared. Check ADDITIONAL_PACKAGES_FILE (a relative path starts at the working directory), "
+            "ADDITIONAL_PACKAGES and additional_packages.txt.",
+            extra=USER_ERROR if isinstance(e, OSError | ValueError) else None,
         )
+        sys.exit(1)
 
     # Step 1.4: Transitive Dependency Discovery (for lockfiles that support expansion)
     # Note: Steps 1.x are substeps of the main SBOM generation step (Step 1).
