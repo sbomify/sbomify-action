@@ -13,9 +13,10 @@ from packageurl import PackageURL
 from sbomify_action.logging_config import logger
 
 from . import cache
-from .exceptions import TransientSourceError, UnansweredError
+from .exceptions import OutOfTimeError, TransientSourceError, UnansweredError
 from .metadata import NormalizedMetadata
 from .protocol import DataSource
+from .session import TIME_LIMIT_ENV_VAR, enriching, time_limit
 
 #: Fields the early-stop treats as the point of enrichment. A source that can
 #: fill none of the ones still missing is not worth a network round trip.
@@ -153,7 +154,8 @@ class SourceRegistry:
         Fetch metadata for several packages, each as fetch_metadata does.
 
         One source is asked about all the packages before the next one is, so
-        that it can be asked about several at a time.
+        that it can be asked about several at a time. When the time for that is
+        used up, the packages keep what was found until then and what is stored.
 
         Args:
             purls: Parsed PackageURL objects
@@ -164,6 +166,7 @@ class SourceRegistry:
             For each package NormalizedMetadata, or None if no source returned data
         """
         results: List[Optional[NormalizedMetadata]] = [None] * len(purls)
+        late: set[int] = set()
 
         for source in sorted(self._sources, key=lambda s: s.priority):
             due = []
@@ -196,25 +199,34 @@ class SourceRegistry:
 
                 due.append(i)
 
-            for i, metadata in zip(due, self._look_up(source, [purls[i] for i in due], session)):
-                if metadata and metadata.has_data():
+            with enriching():
+                answers = self._look_up(source, [purls[i] for i in due], session)
+            for i, metadata in zip(due, answers):
+                if isinstance(metadata, OutOfTimeError):
+                    late.add(i)
+                elif metadata and metadata.has_data():
                     logger.debug(f"Fetched metadata from {source.name} for {purls[i].name}")
                     result = results[i]
                     # Merge new data into existing result
                     results[i] = result.merge(metadata) if result else metadata
 
+        if late:
+            logger.warning(
+                f"The {time_limit()} seconds for enrichment are used up: {len(late)} of {len(purls)} package(s) were "
+                f"not looked up in every source. Set {TIME_LIMIT_ENV_VAR} to give it more time."
+            )
         return results
 
     def _look_up(
         self, source: DataSource, purls: List[PackageURL], session: requests.Session
-    ) -> List[Optional[NormalizedMetadata]]:
+    ) -> List[NormalizedMetadata | OutOfTimeError | None]:
         """What a source has on each package, from the persistent cache or by asking it.
 
         A source that sets ``max_parallel`` is asked about that many packages at
         a time. Its answers are used in the order of the packages, whichever
         comes first, so when it is given up on does not depend on their timing.
         """
-        answers: List[Optional[NormalizedMetadata]] = []
+        answers: List[NormalizedMetadata | OutOfTimeError | None] = []
         unknown: deque[int] = deque()
         for i, purl in enumerate(purls):
             hit, metadata = cache.get(source.name, purl.to_string())
@@ -251,7 +263,7 @@ class SourceRegistry:
 
     def _answer(
         self, source: DataSource, purl: PackageURL, answer: Callable[[], Optional[NormalizedMetadata]]
-    ) -> Optional[NormalizedMetadata]:
+    ) -> NormalizedMetadata | OutOfTimeError | None:
         """Take the answer about one package: store it, or note that there is none."""
         try:
             # Persistent cache sits here rather than in each source: this is
@@ -270,6 +282,8 @@ class SourceRegistry:
             _works(source)
             cache.set(source.name, purl.to_string(), metadata)
             return metadata
+        except OutOfTimeError as e:
+            return e
         except UnansweredError as e:
             # Coordinates nobody examined yet used to count as failures, and
             # five of them in a row cost a run the whole source.

@@ -27,3 +27,7 @@ class UnansweredError(TransientSourceError):
 
     Not stored either, but no reason to stop asking the source about others.
     """
+
+
+class OutOfTimeError(TransientSourceError):
+    """The source was not asked, because the time for enrichment is used up."""

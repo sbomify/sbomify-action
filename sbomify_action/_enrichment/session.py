@@ -1,7 +1,9 @@
-"""The session that the sources are asked with."""
+"""The session that the sources are asked with, and the time there is for it."""
 
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from http.cookiejar import DefaultCookiePolicy
 from typing import Any
 from urllib.parse import urlsplit
@@ -13,7 +15,8 @@ from urllib3.util import Retry
 from sbomify_action.http_client import USER_AGENT
 from sbomify_action.logging_config import logger
 
-from .exceptions import TransientSourceError
+from .cache import _ttl
+from .exceptions import OutOfTimeError, TransientSourceError
 
 # How many packages to ask one public service about at a time: as many as a
 # browser opens connections to one host. It is not for a source whose operator
@@ -22,6 +25,43 @@ PARALLEL_REQUESTS = 6
 
 # A host that wants to be left alone for longer than this is not waited for.
 LONGEST_PAUSE_SECONDS = 60
+
+# How long the sources are asked for in one run. Failing sources are given up on
+# long before, so this is for those that answer, but slowly. 0 asks none of them.
+TIME_LIMIT_ENV_VAR = "SBOMIFY_ENRICHMENT_TIME_LIMIT"
+DEFAULT_TIME_LIMIT_SECONDS = 60 * 60
+
+# The time used up, for the process: a Yocto build enriches every package on its own.
+_spent = 0.0
+_since: float | None = None
+
+
+def time_limit() -> int:
+    """Seconds there are for asking the sources in one run."""
+    return _ttl(TIME_LIMIT_ENV_VAR, DEFAULT_TIME_LIMIT_SECONDS)
+
+
+def time_left() -> float:
+    """Seconds that are left of it."""
+    return time_limit() - _spent - (0 if _since is None else time.monotonic() - _since)
+
+
+def reset_time() -> None:
+    """Start with the whole time again."""
+    global _spent
+    _spent = 0.0
+
+
+@contextmanager
+def enriching() -> Iterator[None]:
+    """Count the time this block takes."""
+    global _spent, _since
+    _since = time.monotonic()
+    try:
+        yield
+    finally:
+        _spent += time.monotonic() - _since
+        _since = None
 
 
 def _requested_pause(response: requests.Response) -> float | None:
@@ -32,6 +72,22 @@ def _requested_pause(response: requests.Response) -> float | None:
         return Retry().parse_retry_after(response.headers["Retry-After"])
     except (KeyError, InvalidHeader):
         return None
+
+
+def _read(response: requests.Response) -> requests.Response:
+    """Read the body, as long as there is time.
+
+    The timeout of a request is for each piece of its answer, so it does not end
+    an answer that keeps coming.
+    """
+    body = []
+    for piece in response.iter_content(16 * 1024):
+        body.append(piece)
+        if time_left() <= 0:
+            response.close()
+            raise OutOfTimeError("The time for enrichment is used up")
+    response._content = b"".join(body)
+    return response
 
 
 class SourceSession(requests.Session):
@@ -49,12 +105,14 @@ class SourceSession(requests.Session):
         """Send a request, and once more after the pause if the host asks for one.
 
         Raises:
+            OutOfTimeError: If the time for enrichment is used up
             TransientSourceError: If the host asked for a pause that is too long to wait for
         """
+        kwargs["stream"] = True
         host = str(urlsplit(str(url)).netloc)
         for _ in range(2):
             self._wait_for(host)
-            response = super().request(method, url, *args, **kwargs)
+            response = _read(super().request(method, url, *args, **kwargs))
             pause = _requested_pause(response)
             if pause is None:
                 break
@@ -68,7 +126,11 @@ class SourceSession(requests.Session):
         return response
 
     def _wait_for(self, host: str) -> None:
-        while (pause := self._not_before.get(host, 0) - time.monotonic()) > 0:
+        while (left := time_left()) > 0:
+            pause = self._not_before.get(host, 0) - time.monotonic()
+            if pause <= 0:
+                return
             if pause > LONGEST_PAUSE_SECONDS:
                 raise TransientSourceError(f"{host} asks to be left alone for another {pause:.0f} seconds")
-            time.sleep(pause)
+            time.sleep(min(pause, left))
+        raise OutOfTimeError("The time for enrichment is used up")

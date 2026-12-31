@@ -252,6 +252,8 @@ In this repository:
 
 **Tool runtimes.** Only `cyclonedx-py` ships with the package. Syft, cdxgen, the JVM toolchain, Go, Rust, PHP, .NET, `crane` and `cosign` are not baked into the image — they are downloaded on first use, verified against a digest pinned at build time, and cached. Set `SBOMIFY_TOOL_CACHE` to persist that cache across CI runs, or `SBOMIFY_FETCH_RUNTIMES=0` to opt out for air-gapped builds. See [tool runtimes](https://sbomify.com/sbomify-action/advanced/#tool-runtimes).
 
+**Enrichment time.** The package registries are asked for an hour at most in one run, so that a slow one does not hold up a build. When the hour is over the SBOM is written with what was found, and a warning says how many packages were not looked up. Those may lack a supplier, which is one of the NTIA minimum elements, and a license, so set `SBOMIFY_ENRICHMENT_TIME_LIMIT` to more seconds if that happens. `0` asks no registry.
+
 **Trivy** is currently not shipped, after [compromised releases in March 2026](https://sbomify.com/2026/03/26/trivy-compromise-hardening-sbomify-action/). The remaining generators cover every supported ecosystem.
 
 **Pinning.** Examples here use `@master` so they stay correct as the action moves. Do not ship that: pin to a release tag, or for production to a full 40-character commit SHA — see [SECURITY.md](https://github.com/sbomify/sbomify-action/blob/master/SECURITY.md). The wizard does this automatically for the workflows it generates.

@@ -1,15 +1,27 @@
-"""The sources are public services, and one that asks for a pause gets it."""
+"""The sources are public services: one that asks for a pause gets it, and one that is slow ends the wait."""
 
 import io
+import json
+import logging
 from email.utils import formatdate
 
 import pytest
 import requests
 
+from sbomify_action._enrichment import cache
 from sbomify_action._enrichment import session as session_module
 from sbomify_action._enrichment.enricher import Enricher
-from sbomify_action._enrichment.exceptions import TransientSourceError
-from sbomify_action._enrichment.session import LONGEST_PAUSE_SECONDS, SourceSession
+from sbomify_action._enrichment.exceptions import OutOfTimeError, TransientSourceError
+from sbomify_action._enrichment.registry import SourceRegistry
+from sbomify_action._enrichment.session import (
+    DEFAULT_TIME_LIMIT_SECONDS,
+    LONGEST_PAUSE_SECONDS,
+    TIME_LIMIT_ENV_VAR,
+    SourceSession,
+    enriching,
+)
+from sbomify_action._enrichment.sources import DepsDevSource, LicenseDBSource, PURLSource
+from sbomify_action.enrichment import enrich_sbom
 from sbomify_action.http_client import USER_AGENT
 
 
@@ -96,3 +108,126 @@ def test_the_sources_are_asked_with_it():
         session = enricher._get_session()
     assert isinstance(session, SourceSession)
     assert session.headers["User-Agent"] == USER_AGENT
+
+
+# --- the time for all of it ------------------------------------------------
+
+
+class _SlowHost(_Host):
+    """Has something to say about every package, and takes a while for it."""
+
+    def __init__(self, clock, seconds):
+        super().__init__(clock)
+        self.seconds = seconds
+
+    def send(self, request, **kwargs):
+        self.answers.append((200, {}))
+        response = super().send(request, **kwargs)
+        self.clock.sleep(self.seconds)
+        response.raw = io.BytesIO(b'{"licenses": ["MIT"]}')
+        return response
+
+
+@pytest.fixture
+def enrich(tmp_path, monkeypatch, caplog):
+    """Enrich a document of *names*. Gives the licence of each and the warnings about time."""
+    monkeypatch.setenv("SBOMIFY_CACHE_DIR", str(tmp_path))
+    monkeypatch.delenv("SBOMIFY_ENRICHMENT_CACHE")
+    # One at a time, so that every request has its own place on the clock.
+    monkeypatch.setattr(DepsDevSource, "max_parallel", 1)
+    cache.close()
+
+    def enrich(host, *names, type="npm"):
+        registry = SourceRegistry()
+        for source in (LicenseDBSource(cache_dir=tmp_path), DepsDevSource(), PURLSource()):
+            registry.register(source)
+        monkeypatch.setattr("sbomify_action._enrichment.enricher.create_default_registry", lambda: registry)
+        monkeypatch.setattr("sbomify_action._enrichment.enricher.SourceSession", lambda: _session(host))
+        components = [{"type": "library", "name": name, "purl": f"pkg:{type}/{name}@1"} for name in names]
+        document = {"bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1, "components": components}
+        path = tmp_path / "sbom.json"
+        path.write_text(json.dumps(document), encoding="utf-8")
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            enrich_sbom(str(path), str(path))
+        written = json.loads(path.read_text(encoding="utf-8"))["components"]
+        found = {component["name"]: bool(component.get("licenses")) for component in written}
+        return found, [record.message for record in caplog.records if "seconds for enrichment" in record.message]
+
+    yield enrich
+    cache.close()
+
+
+def test_a_run_ends_with_what_it_has_when_the_time_is_used_up(enrich, clock, monkeypatch):
+    monkeypatch.setenv(TIME_LIMIT_ENV_VAR, "25")
+    host = _SlowHost(clock, 10)
+    found, warnings = enrich(host, "a", "b", "c", "d", "e")
+
+    # The third answer came too late, and there was no time to ask for the others.
+    assert len(host.asked) == 3
+    assert found == {"a": True, "b": True, "c": False, "d": False, "e": False}
+    assert warnings == [
+        "The 25 seconds for enrichment are used up: 3 of 5 package(s) were not looked up in every source. "
+        "Set SBOMIFY_ENRICHMENT_TIME_LIMIT to give it more time."
+    ]
+    assert cache.get("deps.dev", "pkg:npm/b@1")[0]
+    assert not any(cache.get("deps.dev", f"pkg:npm/{name}@1")[0] for name in "cde")
+
+    # It is one limit for all documents of a run, and what is stored needs no time.
+    found, warnings = enrich(host, "b", "f")
+    assert len(host.asked) == 3
+    assert found == {"b": True, "f": False}
+    assert "1 of 2 package(s)" in warnings[0]
+
+
+def test_no_time_at_all_asks_nobody(enrich, clock, monkeypatch):
+    monkeypatch.setenv(TIME_LIMIT_ENV_VAR, "0")
+    host = _SlowHost(clock, 1)
+    found, warnings = enrich(host, "alpine/a", "alpine/b", type="apk")
+    assert host.asked == []
+    assert found == {"alpine/a": False, "alpine/b": False}
+    assert "2 of 2 package(s)" in warnings[0]
+
+
+def test_a_run_within_the_time_says_nothing_about_it(enrich, clock):
+    host = _SlowHost(clock, 10)
+    found, warnings = enrich(host, "a", "b", "c")
+    assert found == {"a": True, "b": True, "c": True}
+    assert warnings == []
+
+
+@pytest.mark.parametrize("raw", ["", "soon", "-1"])
+def test_a_limit_that_is_none_is_the_usual_one(monkeypatch, raw):
+    monkeypatch.setenv(TIME_LIMIT_ENV_VAR, raw)
+    assert session_module.time_left() == DEFAULT_TIME_LIMIT_SECONDS
+
+
+def test_an_answer_that_never_ends_is_not_read_to_the_end(clock, monkeypatch):
+    """Each piece comes before the timeout of the request, so that does not end it."""
+
+    class _Drip(io.RawIOBase):
+        def read(self, size=-1):
+            clock.sleep(9)
+            return b" "
+
+    monkeypatch.setenv(TIME_LIMIT_ENV_VAR, "60")
+    host = _SlowHost(clock, 0)
+    send = host.send
+
+    def drip(request, **kwargs):
+        response = send(request, **kwargs)
+        response.raw = _Drip()
+        return response
+
+    host.send = drip
+    with enriching(), pytest.raises(OutOfTimeError):
+        _session(host).get("https://a.test/1")
+    assert clock.now == 1000 + 7 * 9
+
+
+def test_a_pause_is_not_longer_than_the_time_that_is_left(clock, monkeypatch):
+    monkeypatch.setenv(TIME_LIMIT_ENV_VAR, "20")
+    host = _Host(clock, (429, {"Retry-After": "50"}))
+    with enriching(), pytest.raises(OutOfTimeError):
+        _session(host).get("https://a.test/1")
+    assert clock.now == 1020

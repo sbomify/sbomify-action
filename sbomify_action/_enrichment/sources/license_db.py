@@ -123,7 +123,7 @@ _db_cache: Dict[Tuple[str, str], Dict[str, Any]] = {}
 
 # Databases that could not be downloaded. Every package of an image asks for the
 # same one, so it is tried once in a run and not once for each package.
-_db_failures: Dict[Tuple[str, str], str] = {}
+_db_failures: Dict[Tuple[str, str], TransientSourceError] = {}
 
 # Cache for release assets across multiple releases
 # Key: filename -> download_url (from the first release that has it)
@@ -443,7 +443,7 @@ class LicenseDBSource:
             if cache_key in _db_cache:
                 return _db_cache[cache_key]
             if cache_key in _db_failures:
-                raise TransientSourceError(_db_failures[cache_key])
+                raise _db_failures[cache_key].with_traceback(None)
 
             # Check local file cache
             cache_file = self._cache_dir / f"{distro}-{version}.json.gz"
@@ -461,7 +461,7 @@ class LicenseDBSource:
             try:
                 downloaded_db = self._download_from_release(distro, version, session)
             except TransientSourceError as e:
-                _db_failures[cache_key] = str(e)
+                _db_failures[cache_key] = e
                 raise
             if downloaded_db:
                 _db_cache[cache_key] = downloaded_db
@@ -587,6 +587,8 @@ class LicenseDBSource:
                 return {}
             raise TransientSourceError(f"Failed to fetch releases: {e}") from None
 
+        except TransientSourceError:
+            raise
         except Exception as e:
             raise TransientSourceError(f"Failed to fetch releases: {e}") from None
 
@@ -605,6 +607,8 @@ class LicenseDBSource:
                 result: Dict[str, Any] = json.load(gz)
                 return result
 
+        except TransientSourceError:
+            raise
         except Exception as e:
             raise TransientSourceError(f"License database not downloaded: {e}") from None
 
