@@ -415,15 +415,13 @@ def _version_step(strategy: ReleaseStrategy) -> str:
 
 
 def _permissions_block(mode: CredentialMode, attestation: bool) -> str:
-    """Job-level ``permissions:`` — only emitted when needed.
+    """The ``permissions:`` of the job, which gets the default of the repository without them.
 
+    - The checkout needs ``contents: read``.
     - OIDC mode adds ``id-token: write`` so the runner can mint a JWT.
     - Attestation needs ``attestations: write`` to upload the
-      provenance artifact, and ``contents: read`` to read the
-      workspace contents subject-path points at.
+      provenance artifact.
     """
-    if mode != "oidc" and not attestation:
-        return ""
     lines: list[str] = ["    permissions:"]
     if mode == "oidc":
         lines.append("      id-token: write   # required to mint the GitHub OIDC JWT")
@@ -637,7 +635,12 @@ def emit_workflow(
             "          submodules: recursive\n"
         )
     else:
-        checkout_step = f"      - uses: actions/checkout@{PINNED_CHECKOUT_SHA}  # {PINNED_CHECKOUT_VERSION}\n"
+        # Not with submodules, whose tags the action reads from the remote.
+        checkout_step = (
+            f"      - uses: actions/checkout@{PINNED_CHECKOUT_SHA}  # {PINNED_CHECKOUT_VERSION}\n"
+            "        with:\n"
+            "          persist-credentials: false\n"
+        )
 
     # Resolved by the caller (apply / review) so the GitHub lookup happens
     # once per run. Omitted by snapshot tests and ad-hoc callers — fall back

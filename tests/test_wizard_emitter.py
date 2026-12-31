@@ -343,6 +343,8 @@ def test_emit_submodule_rows_drive_attach_or_backfill(tmp_path: Path) -> None:
     assert "            submodule_path: extern/lib\n" in yaml
     assert "          SUBMODULE_PATH: ${{ matrix.submodule_path }}\n" in yaml
     assert "          submodules: recursive\n" in yaml
+    # The tags of a submodule are read from its remote, with the credentials of the checkout.
+    assert "persist-credentials" not in yaml
     # Exactly one row carries the field — the non-submodule row must not.
     assert yaml.count("submodule_path:") == 1
 
@@ -420,7 +422,8 @@ def test_emit_token_mode_with_attestation_permissions(tmp_path: Path) -> None:
     assert "TOKEN: ${{ secrets.SBOMIFY_TOKEN }}" in yaml
 
 
-def test_emit_token_mode_no_attestation_no_permissions_block(tmp_path: Path) -> None:
+def test_emit_token_mode_no_attestation_reads_only(tmp_path: Path) -> None:
+    """Without a block the job gets the default of the repository, which may be to write."""
     facts = _facts(tmp_path)
     plan = Plan(
         use_product_id="prod-1",
@@ -428,7 +431,8 @@ def test_emit_token_mode_no_attestation_no_permissions_block(tmp_path: Path) -> 
         create_components=[PlannedComponent(lockfile=_python_lockfile(tmp_path), name="widget-py")],
     )
     yaml = emit_workflow(plan, facts=facts, api_base_url="https://app.sbomify.com")
-    assert "permissions:" not in yaml
+    assert "    permissions:\n      contents: read\n    strategy:\n" in yaml
+    assert "          persist-credentials: false\n" in yaml
     assert "TOKEN: ${{ secrets.SBOMIFY_TOKEN }}" in yaml
 
 
