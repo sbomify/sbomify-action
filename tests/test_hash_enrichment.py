@@ -302,12 +302,12 @@ version = 1
 [[package]]
 name = "django"
 version = "5.1.1"
-sdist = { hash = "sha256:abc123" }
+sdist = { hash = "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1" }
 
 [[package]]
 name = "requests"
 version = "2.31.0"
-sdist = { hash = "sha256:def456" }
+sdist = { hash = "sha256:b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2" }
 """
         lock_file = tmp_path / "uv.lock"
         lock_file.write_text(content)
@@ -334,7 +334,7 @@ sdist = { hash = "sha256:def456" }
         assert "hashes" in django_comp
         assert len(django_comp["hashes"]) == 1
         assert django_comp["hashes"][0]["alg"] == "SHA-256"
-        assert django_comp["hashes"][0]["content"] == "abc123"
+        assert django_comp["hashes"][0]["content"] == "a1" * 32
 
     def test_enrich_spdx_adds_checksums(self, sample_spdx_sbom, sample_uv_lock, tmp_path):
         """Test that SPDX packages get checksums added."""
@@ -357,7 +357,7 @@ sdist = { hash = "sha256:def456" }
         assert "checksums" in django_pkg
         assert len(django_pkg["checksums"]) == 1
         assert django_pkg["checksums"][0]["algorithm"] == "SHA256"
-        assert django_pkg["checksums"][0]["checksumValue"] == "abc123"
+        assert django_pkg["checksums"][0]["checksumValue"] == "a1" * 32
 
     def test_enrich_skips_existing_hashes(self, tmp_path):
         """Test that existing hashes are not overwritten by default."""
@@ -385,7 +385,7 @@ version = 1
 [[package]]
 name = "django"
 version = "5.1.1"
-sdist = { hash = "sha256:newvalue" }
+sdist = { hash = "sha256:c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3" }
 """
         lock_file = tmp_path / "uv.lock"
         lock_file.write_text(lock_content)
@@ -431,7 +431,7 @@ version = 1
 [[package]]
 name = "django"
 version = "5.1.1"
-sdist = { hash = "sha256:newvalue" }
+sdist = { hash = "sha256:c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3" }
 """
         lock_file = tmp_path / "uv.lock"
         lock_file.write_text(lock_content)
@@ -449,11 +449,37 @@ sdist = { hash = "sha256:newvalue" }
         enriched = json.loads(sbom_file.read_text())
         django_comp = enriched["components"][0]
         assert len(django_comp["hashes"]) == 1
-        assert django_comp["hashes"][0]["content"] == "newvalue"
+        assert django_comp["hashes"][0]["content"] == "c3" * 32
 
 
 class TestParserRegistry:
     """Tests for ParserRegistry."""
+
+    def test_only_what_is_a_hash_is_taken_from_a_lockfile(self, tmp_path, caplog):
+        """Each of these would make the SBOM it is written to invalid, except the first and the last."""
+        checksums = ["a1" * 32, "a1" * 31, "z1" * 32, "", "../" + "a" * 61, "A1" * 32]
+        lock_file = tmp_path / "Cargo.lock"
+        lock_file.write_text(
+            "version = 3\n"
+            + "".join(
+                f'[[package]]\nname = "crate{i}"\nversion = "1.0.0"\nchecksum = "{checksum}"\n'
+                for i, checksum in enumerate(checksums)
+            )
+        )
+
+        hashes = create_default_registry().parse_lockfile(lock_file)
+
+        assert [(h.name, h.value) for h in hashes] == [("crate0", "a1" * 32), ("crate5", "A1" * 32)]
+        assert "Cargo.lock: left out 3 checksum(s) that are no hash" in caplog.text
+
+    def test_every_hash_of_a_real_lockfile_is_kept(self):
+        """The check takes nothing away from a lockfile that is in order."""
+        registry = create_default_registry()
+        lockfiles = [path for path in Path("tests/test-data").rglob("*") if registry.get_parser_for(path.name)]
+        assert len({path.name for path in lockfiles}) >= 5
+
+        for path in lockfiles:
+            assert registry.parse_lockfile(path) == registry.get_parser_for(path.name).parse(path), path
 
     def test_default_registry_has_parsers(self):
         """Test that default registry has all expected parsers."""
