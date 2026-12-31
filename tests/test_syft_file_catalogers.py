@@ -55,6 +55,9 @@ def test_an_image_scan_drops_the_file_catalogers(tmp_path, monkeypatch):
         # Syft does not look at a prefix when it is told where to look.
         ("registry:ghcr.io/org/app:1.0", False),
         ("docker-archive:saved-image.tar", False),
+        ("oci-registry:ghcr.io/org/app:1.0", False),
+        ("oci-model:ai/llama3.2", False),
+        ("Registry:ghcr.io/org/app:1.0", False),
     ],
 )
 def test_an_image_scan_never_reads_a_directory_instead(tmp_path, monkeypatch, docker_image, from_images_only):
