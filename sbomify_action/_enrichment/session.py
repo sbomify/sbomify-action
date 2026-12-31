@@ -130,7 +130,8 @@ class SourceSession(requests.Session):
             OutOfTimeError: If the time for enrichment is used up
             ThrottledError: If the host asks for a pause, or for one that is too long to wait for
         """
-        host = str(urlsplit(str(url)).netloc)
+        # Without a user and password, since the host is named in the log.
+        host = str(urlsplit(str(url)).netloc).rpartition("@")[2]
         self._wait_for(host)
         response = super().request(method, url, *args, **kwargs)
         pause = _requested_pause(response)

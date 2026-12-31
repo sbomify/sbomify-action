@@ -107,6 +107,17 @@ def test_the_pause_holds_for_everything_asked_of_that_host_and_no_other(clock):
     assert host.asked == [1000, 1000, 1007, 1016]
 
 
+def test_a_password_in_the_address_is_not_shown(clock, caplog):
+    session = _session(_Host(clock, (429, {"Retry-After": "120"})))
+    with caplog.at_level(logging.DEBUG), pytest.raises(ThrottledError) as first:
+        session.get("https://someone:hunter2@a.test/x")
+    with pytest.raises(ThrottledError) as second:
+        session.get("https://someone:hunter2@a.test/x")
+
+    assert "a.test asks to be left alone" in caplog.text
+    assert "hunter2" not in f"{caplog.text}{first.value}{second.value}"
+
+
 def test_a_long_pause_is_kept_without_waiting_for_it(clock):
     host = _Host(clock, (429, {"Retry-After": str(LONGEST_PAUSE_SECONDS + 10)}), (200, {}))
     session = _session(host)
