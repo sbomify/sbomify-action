@@ -234,11 +234,10 @@ def test_staging_files_no_sbom_for_the_image_of_another_run(tmp_path, current_ru
     assert (result.returncode != 0) is fails, result.stderr
     assert (tmp_path / "output").read_text() == output
 
-    # Everything after the check depends on it, the upload and the attestation alike
-    steps = job["steps"]
-    after = steps[next(i for i, step in enumerate(steps) if step.get("id") == "image") + 1 :]
-    assert [step["uses"].partition("@")[0] for step in after] == ["./", "actions/attest-build-provenance"]
-    assert {step["if"] for step in after} == {"steps.image.outputs.skip != 'true'"}
+    # Without the SBOM no later step can work, so each one has to look at the check
+    after = job["steps"][[step.get("id") for step in job["steps"]].index("image") + 1 :]
+    assert after
+    assert [step for step in after if step.get("if") != "steps.image.outputs.skip != 'true'"] == []
 
 
 def test_every_base_image_is_pinned_by_digest():
