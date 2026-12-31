@@ -1374,6 +1374,30 @@ class TestTeamCityReviewRegressions(unittest.TestCase):
                 self.assertEqual(result.vcs_url, f"https://{host}/acme/gamma")
                 self.assertIsNone(result.vcs_commit_sha)
 
+    def test_the_branch_belongs_to_the_repository_the_operator_named(self):
+        env = {"TEAMCITY_VERSION": "2024.12", "SBOMIFY_VCS_URL": "https://github.com/acme/gamma"}
+        alpha = ["vcsroot.Alpha.url=https://github.com/acme/alpha", "teamcity.build.vcs.branch.Alpha=refs/heads/trunk"]
+        beta = ["vcsroot.Beta.url=https://github.com/acme/beta"]
+        feature, default = ["teamcity.build.branch=feature-x"], ["teamcity.build.branch=<default>"]
+        for roots, stated, expected in (
+            (alpha + beta + feature, None, None),  # the branch of repositories that are not recorded
+            (alpha + beta + feature, "refs/heads/main", "main"),
+            (alpha + feature, None, "feature-x"),  # a mirror of the only root
+            (alpha + feature, "main", "main"),
+            (alpha + default, "<default>", "trunk"),  # what TeamCity puts in for the parameter
+        ):
+            with self.subTest(roots=roots, stated=stated):
+                result = self._fetch({**env, **({"SBOMIFY_VCS_REF": stated} if stated else {})}, roots)
+                self.assertEqual(result.vcs_url, "https://github.com/acme/gamma")
+                self.assertEqual(result.vcs_ref, expected)
+
+    def test_a_stated_branch_alone_is_still_the_fallback(self):
+        result = self._fetch(
+            {"TEAMCITY_VERSION": "2024.12", "SBOMIFY_VCS_REF": "main"},
+            ["vcsroot.Main.url=https://github.com/acme/app.git", "teamcity.build.branch=feature-x"],
+        )
+        self.assertEqual(result.vcs_ref, "feature-x")
+
     def test_operator_url_beats_the_only_root(self):
         """A mirror, for example: the same commits under the address people can open."""
         result = self._fetch(

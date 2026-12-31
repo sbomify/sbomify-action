@@ -25,7 +25,8 @@ Resolution order (``sbomify.json``, at priority 10, still beats all of it):
    when the properties file is not readable, most commonly because the action
    runs inside a container that does not have the agent temp directory mounted.
 2. The build properties file -- zero configuration, works out of the box.
-3. ``SBOMIFY_VCS_REF`` -- the branch, when the properties file has none.
+3. ``SBOMIFY_VCS_REF`` -- the branch, when the properties file has none. Next
+   to ``SBOMIFY_VCS_URL`` it is read first, like the URL it belongs to.
 
 TeamCity is VCS-agnostic: a VCS root may be Subversion, Perforce, TFVC,
 Mercurial, or anything a third-party plugin adds. ``BUILD_VCS_NUMBER`` is a
@@ -410,6 +411,11 @@ def _select_ref(props: Dict[str, str], root_id: Optional[str], ambiguous: bool =
     still in ``teamcity.build.vcs.branch.<VCS_root_ID>``, which the next tier
     reads -- the placeholder is rejected here so that it falls through to it.
     """
+    if ambiguous and root_id is None:
+        # The operator named a repository that is none of the roots, so the
+        # build's branch is not a branch of it.
+        return None
+
     branch = props.get("teamcity.build.branch")
     if branch and branch != _DEFAULT_BRANCH_PLACEHOLDER:
         return branch
@@ -615,7 +621,11 @@ class TeamCityPlatform:
             )
             return None
 
-        ref = strip_ref_prefix(_select_ref(props, root_id, ambiguous) or env_first("SBOMIFY_VCS_REF"))
+        ref = _select_ref(props, root_id, ambiguous)
+        operator_ref = env_first("SBOMIFY_VCS_REF")
+        if operator_ref and operator_ref != _DEFAULT_BRANCH_PLACEHOLDER and (operator_url or not ref):
+            ref = operator_ref
+        ref = strip_ref_prefix(ref)
         commit_sha = _select_commit_sha(props, root_id, ambiguous)
 
         # Past the gate a URL is guaranteed: Git is confirmed either from a
