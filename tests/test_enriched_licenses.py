@@ -8,9 +8,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from license_expression import Licensing
 
 from sbomify_action._enrichment.license_utils import normalize_license_list
 from sbomify_action._enrichment.metadata import NormalizedMetadata
+from sbomify_action._enrichment.sources.ecosystems import EcosystemsSource
 from sbomify_action.enrichment import enrich_sbom
 from sbomify_action.validation import validate_sbom_data
 
@@ -141,6 +143,58 @@ def test_cyclonedx_says_what_a_reference_in_an_expression_is(tmp_path):
 )
 def test_spdx_states_every_licence_and_explains_every_reference(spdx, licenses, expression, texts, tmp_path):
     assert spdx(NormalizedMetadata(licenses=licenses, source="test"), tmp_path) == (expression, texts)
+
+
+# --- ecosyste.ms, whose list of ids leaves out what stands between them ----
+
+
+@SPDX
+@pytest.mark.parametrize(
+    ("purl_type", "licenses", "ids", "expression"),
+    [
+        ("cargo", "MIT OR Apache-2.0", ["MIT", "Apache-2.0"], "MIT OR Apache-2.0"),
+        ("cargo", "MIT/Apache-2.0", ["MIT", "Apache-2.0"], "MIT OR Apache-2.0"),
+        ("npm", "(MIT OR GPL-3.0-or-later)", ["MIT", "GPL-3.0-or-later"], "MIT OR GPL-3.0-or-later"),
+        ("npm", "MIT AND Zlib", ["MIT", "Zlib"], "MIT AND Zlib"),
+        ("pypi", "MIT or Apache License 2.0", ["MIT", "Apache-2.0"], "MIT OR Apache-2.0"),
+        (
+            "composer",
+            "BSD-3-Clause,GPL-2.0-only,GPL-3.0-only",
+            ["BSD-3-Clause", "GPL-2.0-only", "GPL-3.0-only"],
+            "BSD-3-Clause OR GPL-2.0-only OR GPL-3.0-only",
+        ),
+        ("composer", "MIT AND ISC, Zlib", ["MIT", "ISC", "Zlib"], "(MIT AND ISC) OR Zlib"),
+        # The ids say less than the registry does.
+        ("composer", "MIT,proprietary", ["MIT"], "MIT OR LicenseRef-proprietary"),
+        ("npm", "MIT AND Acme", ["MIT"], "MIT AND LicenseRef-Acme"),
+        (
+            "maven",
+            "GPL-2.0-only WITH Classpath-exception-2.0",
+            ["GPL-2.0-only"],
+            "GPL-2.0-only WITH Classpath-exception-2.0",
+        ),
+        # A list says nothing about a choice anywhere else.
+        ("rubygems", "MIT,Ruby", ["MIT", "Ruby"], "MIT AND Ruby"),
+        # The registry has a name, and ecosyste.ms knows what it means.
+        ("pypi", "GNU General Public License v2 or later", ["GPL-2.0-or-later"], "GPL-2.0-or-later"),
+        ("pypi", "Apache License and nothing else", ["Apache-2.0"], "Apache-2.0"),
+        ("pypi", None, ["MIT"], "MIT"),
+        ("pypi", "MIT", None, "MIT"),
+    ],
+)
+def test_an_operator_the_registry_states_is_passed_on(spdx, purl_type, licenses, ids, expression, tmp_path):
+    answer = {"licenses": licenses, "normalized_licenses": ids}
+
+    written, _ = spdx(EcosystemsSource()._normalize_response(purl_type, answer), tmp_path)
+    assert str(Licensing().parse(written)) == expression
+
+
+def test_an_operator_nobody_can_place_does_not_become_another_one(tmp_path):
+    answer = {"licenses": "MIT and ISC or Zlib", "normalized_licenses": ["MIT", "ISC", "Zlib"]}
+
+    _, texts = _spdx2(EcosystemsSource()._normalize_response("npm", answer), tmp_path)
+
+    assert list(texts.values()) == ["MIT and ISC or Zlib"]
 
 
 # --- a package that states its licence as the full text --------------------

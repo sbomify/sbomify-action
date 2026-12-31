@@ -1,6 +1,7 @@
 """ecosyste.ms data source for multi-ecosystem package metadata."""
 
 import json
+import re
 from typing import Any, Dict, List, Optional
 
 import requests
@@ -9,7 +10,7 @@ from packageurl import PackageURL
 from sbomify_action.logging_config import logger
 
 from ..exceptions import TransientSourceError
-from ..license_utils import normalize_license_list
+from ..license_utils import _OPERATOR, normalize_license_list
 from ..metadata import NormalizedMetadata
 from ..sanitization import normalize_vcs_url
 from ..utils import purl_to_string
@@ -29,6 +30,27 @@ _cache: Dict[str, Optional[NormalizedMetadata]] = {}
 def clear_cache() -> None:
     """Clear the ecosyste.ms metadata cache."""
     _cache.clear()
+
+
+def _raw_licenses(purl_type: str, data: Dict[str, Any]) -> List[str]:
+    """The licenses of a package, as one expression if the answer says how they combine.
+
+    ``normalized_licenses`` has the SPDX ids and nothing else. What stands between
+    them, and an exception or a license without an id, is only in ``licenses``,
+    which is what the registry has.
+    """
+    listed = [lic for lic in data.get("normalized_licenses") or [] if lic]
+    stated = str(data.get("licenses") or "").strip()
+    if purl_type == "cargo":
+        # How a Cargo.toml used to write OR
+        stated = stated.replace("/", " OR ")
+    elif purl_type == "composer" and "," in stated:
+        # An array in a composer.json is a choice: https://getcomposer.org/doc/04-schema.md#license
+        parts = [part.strip() for part in stated.split(",")]
+        stated = " OR ".join(f"({p})" if " " in p and not p.startswith("(") else p for p in parts if p)
+    if re.search(r" (?:AND|OR|WITH) ", stated) or (len(listed) > 1 and re.search(_OPERATOR, stated)):
+        return [stated]
+    return listed or ([stated] if stated else [])
 
 
 class EcosystemsSource:
@@ -147,15 +169,7 @@ class EcosystemsSource:
             return None
 
         # Extract and normalize licenses
-        raw_licenses: List[str] = []
-        if data.get("normalized_licenses"):
-            raw_licenses = [lic for lic in data["normalized_licenses"] if lic]
-        elif data.get("licenses"):
-            # licenses might be a string
-            lic_str = str(data["licenses"]).strip()
-            if lic_str:
-                raw_licenses = [lic_str]
-        licenses, license_texts = normalize_license_list(raw_licenses)
+        licenses, license_texts = normalize_license_list(_raw_licenses(purl_type, data))
 
         # Extract maintainer info
         maintainer_name = None
