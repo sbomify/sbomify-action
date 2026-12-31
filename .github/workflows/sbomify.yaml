@@ -123,6 +123,14 @@ jobs:
         run: |
           docker build . -t gha
 
+      - name: Check that a start does not compile the packages again
+        run: |
+          docker run --rm gha python -c "
+          import os, sys, sbomify_action.cli.main
+          files = [m.__spec__ for m in list(sys.modules.values()) if (getattr(m, '__file__', None) or '').startswith('/opt/venv/')]
+          uncompiled = [s.name for s in files if s.origin.endswith('.py') and not os.path.exists(s.cached)]
+          sys.exit(f'{len(uncompiled)} of {len(files)} modules have no bytecode' if uncompiled or not files else 0)"
+
       - name: Run enrichment test
         run: |
           docker run --rm \

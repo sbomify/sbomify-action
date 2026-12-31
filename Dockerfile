@@ -20,6 +20,9 @@ RUN sed -i "s/^version = [\"'].*/version = \"${VERSION}\"/" pyproject.toml
 # Build and install using UV
 ENV VIRTUAL_ENV=/opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
+# A container never keeps bytecode it writes, so without this every start
+# compiles all imports again
+ENV UV_COMPILE_BYTECODE=1
 
 RUN uv venv /opt/venv
 # Use --active so uv installs into the existing VIRTUAL_ENV (/opt/venv) instead of .venv
