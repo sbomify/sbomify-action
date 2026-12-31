@@ -6,26 +6,32 @@ import json
 import logging
 import threading
 import time
+from collections import Counter
 from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 import requests
+from packageurl import PackageURL
 from urllib3 import HTTPResponse
 
 from sbomify_action._enrichment import cache
 from sbomify_action._enrichment import session as session_module
 from sbomify_action._enrichment.enricher import Enricher
-from sbomify_action._enrichment.exceptions import OutOfTimeError, TransientSourceError
-from sbomify_action._enrichment.registry import SourceRegistry
+from sbomify_action._enrichment.exceptions import OutOfTimeError, ThrottledError, TransientSourceError
+from sbomify_action._enrichment.metadata import NormalizedMetadata
+from sbomify_action._enrichment.registry import FAILURE_LIMIT, SourceRegistry
 from sbomify_action._enrichment.session import (
     DEFAULT_TIME_LIMIT_SECONDS,
+    FIRST_PAUSE_SECONDS,
     LONGEST_PAUSE_SECONDS,
+    PARALLEL_REQUESTS,
     TIME_LIMIT_ENV_VAR,
     SourceSession,
     enriching,
 )
 from sbomify_action._enrichment.sources import DepsDevSource, LicenseDBSource, PURLSource
+from sbomify_action._enrichment.utils import get_json
 from sbomify_action.enrichment import enrich_sbom
 from sbomify_action.http_client import USER_AGENT
 
@@ -46,6 +52,7 @@ class _Clock:
 def clock(monkeypatch):
     clock = _Clock()
     monkeypatch.setattr(session_module, "time", clock)
+    monkeypatch.setattr(session_module, "FIRST_PAUSE_SECONDS", FIRST_PAUSE_SECONDS)
     return clock
 
 
@@ -79,26 +86,33 @@ def _session(host):
 
 
 @pytest.mark.parametrize("status", [429, 503])
-def test_a_host_that_asks_for_a_pause_is_asked_again_after_it(clock, status):
+def test_a_host_that_asks_for_a_pause_gets_it(clock, status):
     host = _Host(clock, (status, {"Retry-After": "7"}), (200, {}))
-    assert _session(host).get("https://a.test/1").status_code == 200
+    session = _session(host)
+    with pytest.raises(ThrottledError, match=f"HTTP {status} from a.test"):
+        session.get("https://a.test/1")
+    assert session.get("https://a.test/1").status_code == 200
     assert host.asked == [1000, 1007]
 
 
 def test_the_pause_holds_for_everything_asked_of_that_host_and_no_other(clock):
-    host = _Host(clock, (429, {"Retry-After": "7"}), (429, {"Retry-After": "9"}), (200, {}), (200, {}))
+    host = _Host(clock, (429, {"Retry-After": "7"}), (200, {}), (429, {"Retry-After": "9"}), (200, {}))
     session = _session(host)
-    assert session.get("https://a.test/1").status_code == 429
+    with pytest.raises(ThrottledError):
+        session.get("https://a.test/1")
     assert session.get("https://b.test/1").status_code == 200
-    assert session.get("https://a.test/2").status_code == 200
-    assert host.asked == [1000, 1007, 1007, 1016]
+    with pytest.raises(ThrottledError):
+        session.get("https://a.test/2")
+    assert session.get("https://a.test/3").status_code == 200
+    assert host.asked == [1000, 1000, 1007, 1016]
 
 
 def test_a_long_pause_is_kept_without_waiting_for_it(clock):
     host = _Host(clock, (429, {"Retry-After": str(LONGEST_PAUSE_SECONDS + 10)}), (200, {}))
     session = _session(host)
-    assert session.get("https://a.test/1").status_code == 429
-    with pytest.raises(TransientSourceError, match="left alone"):
+    with pytest.raises(ThrottledError, match="HTTP 429"):
+        session.get("https://a.test/1")
+    with pytest.raises(ThrottledError, match="left alone"):
         session.get("https://a.test/2")
     assert host.asked == [1000]
     clock.sleep(LONGEST_PAUSE_SECONDS)
@@ -108,8 +122,11 @@ def test_a_long_pause_is_kept_without_waiting_for_it(clock):
 @pytest.mark.parametrize("headers", [{}, {"Retry-After": "soon"}, {"Retry-After": formatdate(0)}])
 def test_a_pause_that_is_not_stated_is_not_waited_for(clock, headers):
     host = _Host(clock, (429, headers), (200, {}))
-    _session(host).get("https://a.test/1")
-    assert clock.now == 1000
+    session = _session(host)
+    with pytest.raises(ThrottledError):
+        session.get("https://a.test/1")
+    session.get("https://a.test/1")
+    assert host.asked == [1000, 1000]
 
 
 def test_the_sources_are_asked_with_it():
@@ -248,7 +265,134 @@ def test_an_answer_that_comes_slowly_is_not_read_to_the_end(monkeypatch, path):
 
 def test_a_pause_is_not_longer_than_the_time_that_is_left(clock, monkeypatch):
     monkeypatch.setenv(TIME_LIMIT_ENV_VAR, "20")
-    host = _Host(clock, (429, {"Retry-After": "50"}))
-    with enriching(), pytest.raises(OutOfTimeError):
-        _session(host).get("https://a.test/1")
+    session = _session(_Host(clock, (429, {"Retry-After": "50"})))
+    with enriching():
+        with pytest.raises(ThrottledError):
+            session.get("https://a.test/1")
+        with pytest.raises(OutOfTimeError):
+            session.get("https://a.test/1")
     assert clock.now == 1020
+
+
+# --- a source that fails for a while ---------------------------------------
+
+
+class _Source:
+    """Asks *answer* about every package, and keeps how often it was asked for each."""
+
+    name, priority = "source", 1
+
+    def __init__(self, answer, max_parallel):
+        self.answer, self.max_parallel, self.asked = answer, max_parallel, Counter()
+
+    def supports(self, purl):
+        return True
+
+    def fetch(self, purl, session):
+        self.asked[int(purl.name)] += 1
+        self.answer(int(purl.name), session)
+        return NormalizedMetadata(licenses=["MIT"], source=self.name)
+
+
+def _look_up(source, count, session=None):
+    """Which packages the source had an answer for."""
+    registry = SourceRegistry()
+    registry.register(source)
+    found = registry.fetch_all([PackageURL.from_string(f"pkg:npm/{i}@1") for i in range(count)], session)
+    return [i for i, metadata in enumerate(found) if metadata]
+
+
+in_threads_or_not = pytest.mark.parametrize("parallel", [1, PARALLEL_REQUESTS])
+
+
+@in_threads_or_not
+@pytest.mark.parametrize("seconds", [0.1, 5])
+def test_a_short_outage_costs_no_package(clock, parallel, seconds):
+    """All requests under way fail together, or one after the other within milliseconds. Neither is a dead source."""
+
+    def answer(number, session):
+        if number >= 20 and clock.now < 1000 + seconds:
+            raise TransientSourceError("connection reset")
+
+    source = _Source(answer, parallel)
+    assert _look_up(source, 100) == list(range(100))
+    assert source.asked.total() <= 100 + parallel + FAILURE_LIMIT - 1
+
+
+@in_threads_or_not
+def test_a_dead_source_costs_a_few_requests_and_seconds(clock, parallel, caplog):
+    def answer(number, session):
+        raise TransientSourceError("connection reset")
+
+    source = _Source(answer, parallel)
+    assert _look_up(source, 100) == []
+    assert source.asked.total() == parallel + FAILURE_LIMIT - 1
+    assert clock.now == 1000 + 0.5 + 1 + 2 + 4
+    assert "100 of 100 package(s) not looked up there" in caplog.text
+
+
+@in_threads_or_not
+def test_packages_a_working_source_fails_for_are_asked_for_twice(clock, parallel):
+    def answer(number, session):
+        if number % 7 == 3:
+            raise TransientSourceError("HTTP 500")
+
+    source = _Source(answer, parallel)
+    assert _look_up(source, 100) == [i for i in range(100) if i % 7 != 3]
+    assert source.asked == {i: 2 if i % 7 == 3 else 1 for i in range(100)}
+
+
+class _Throttling(requests.adapters.BaseAdapter):
+    """Refuses what *allows* does not, and counts what it answered."""
+
+    def __init__(self, allows, headers):
+        super().__init__()
+        self.allows, self.headers = allows, headers
+        self.under_way, self.answered = [], Counter()
+
+    def send(self, request, **kwargs):
+        self.under_way.append(request)
+        time.sleep(0.002)
+        response = requests.Response()
+        response.status_code = 200 if self.allows(self) else 429
+        response.headers.update(self.headers)
+        response.raw, response.url, response.request = _body(b"{}"), request.url, request
+        self.answered[response.status_code] += 1
+        self.under_way.remove(request)
+        return response
+
+    def close(self):
+        pass
+
+
+def _ask_over_http(number, session):
+    get_json(session, f"https://a.test/{number}", "source")
+
+
+def test_a_source_that_refuses_parallel_requests_gets_one_at_a_time(clock):
+    host = _Throttling(lambda host: len(host.under_way) == 1, headers={})
+    assert _look_up(_Source(_ask_over_http, PARALLEL_REQUESTS), 100, _session(host)) == list(range(100))
+    # Only those that were under way when it refused the first.
+    assert host.answered[200] == 100
+    assert host.answered[429] <= PARALLEL_REQUESTS * 2
+
+
+def test_a_source_that_says_how_long_to_wait_loses_no_package(clock):
+    """Two requests a second. The rest is told to come back in a second."""
+    served = Counter()
+    lock = threading.Lock()
+
+    def allows(host):
+        with lock:
+            served[clock.now // 1] += 1
+            return served[clock.now // 1] <= 2
+
+    host = _Throttling(allows, headers={"Retry-After": "1"})
+    assert _look_up(_Source(_ask_over_http, PARALLEL_REQUESTS), 60, _session(host)) == list(range(60))
+    assert host.answered[429] <= 60 // 2 + PARALLEL_REQUESTS
+
+
+def test_a_source_that_refuses_everything_is_given_up(clock):
+    host = _Throttling(lambda host: False, headers={})
+    assert _look_up(_Source(_ask_over_http, PARALLEL_REQUESTS), 100, _session(host)) == []
+    assert host.answered == {429: PARALLEL_REQUESTS + FAILURE_LIMIT - 1}

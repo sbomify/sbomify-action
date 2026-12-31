@@ -129,10 +129,14 @@ def _no_persistent_enrichment_cache(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _every_enrichment_source_is_asked():
-    """Sources that failed in one test are not skipped in the next, as they would be in one run."""
+def _every_enrichment_source_is_asked(monkeypatch):
+    """Sources that failed in one test are not skipped in the next, as they would be in one run.
+
+    And nothing waits for one that fails, unless a test is about that.
+    """
     from sbomify_action._enrichment.registry import clear_failures
     from sbomify_action._enrichment.session import reset_time
 
     clear_failures()
     reset_time()
+    monkeypatch.setattr("sbomify_action._enrichment.session.FIRST_PAUSE_SECONDS", 0)

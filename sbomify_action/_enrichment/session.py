@@ -18,12 +18,15 @@ from sbomify_action.http_client import USER_AGENT
 from sbomify_action.logging_config import logger
 
 from .cache import _ttl
-from .exceptions import OutOfTimeError, TransientSourceError
+from .exceptions import OutOfTimeError, ThrottledError
 
 # How many packages to ask one public service about at a time: as many as a
 # browser opens connections to one host. It is not for a source whose operator
 # allows less. crates.io and Repology want one request a second.
 PARALLEL_REQUESTS = 6
+
+# How long a source is left alone after a failure, and twice as long after each further one.
+FIRST_PAUSE_SECONDS = 0.5
 
 # A host that wants to be left alone for longer than this is not waited for.
 LONGEST_PAUSE_SECONDS = 60
@@ -64,6 +67,11 @@ def enriching() -> Iterator[None]:
     finally:
         _spent += time.monotonic() - _since
         _since = None
+
+
+def pause_after(failures: int) -> None:
+    """Leave a source alone that failed so many times in a row, as long as there is time."""
+    time.sleep(max(0, min(FIRST_PAUSE_SECONDS * 2 ** (failures - 1), time_left())))
 
 
 def _requested_pause(response: requests.Response) -> float | None:
@@ -116,26 +124,24 @@ class SourceSession(requests.Session):
         self._lock = threading.Lock()
 
     def request(self, method: str | bytes, url: str | bytes, *args: Any, **kwargs: Any) -> requests.Response:
-        """Send a request, and once more after the pause if the host asks for one.
+        """Send a request, after the pause if the host asked for one.
 
         Raises:
             OutOfTimeError: If the time for enrichment is used up
-            TransientSourceError: If the host asked for a pause that is too long to wait for
+            ThrottledError: If the host asks for a pause, or for one that is too long to wait for
         """
         host = str(urlsplit(str(url)).netloc)
-        for _ in range(2):
-            self._wait_for(host)
-            response = super().request(method, url, *args, **kwargs)
-            pause = _requested_pause(response)
-            if pause is None:
-                break
+        self._wait_for(host)
+        response = super().request(method, url, *args, **kwargs)
+        pause = _requested_pause(response)
+        if pause is not None:
             with self._lock:
                 now = time.monotonic()
                 if self._not_before.get(host, 0) <= now:
                     logger.info(f"{host} asks to be left alone for {pause:.0f} seconds")
                 self._not_before[host] = max(self._not_before.get(host, 0), now + pause)
-            if pause > LONGEST_PAUSE_SECONDS:
-                break
+        if response.status_code == 429 or pause is not None:
+            raise ThrottledError(f"HTTP {response.status_code} from {host}")
         return response
 
     def _wait_for(self, host: str) -> None:
@@ -144,6 +150,6 @@ class SourceSession(requests.Session):
             if pause <= 0:
                 return
             if pause > LONGEST_PAUSE_SECONDS:
-                raise TransientSourceError(f"{host} asks to be left alone for another {pause:.0f} seconds")
+                raise ThrottledError(f"{host} asks to be left alone for another {pause:.0f} seconds")
             time.sleep(min(pause, left))
         raise OutOfTimeError("The time for enrichment is used up")

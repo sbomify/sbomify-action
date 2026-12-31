@@ -35,8 +35,6 @@ def get_json(session: requests.Session, url: str, source: str, **kwargs: Any) ->
         raise TransientSourceError(f"Timeout from {source}") from None
     except (requests.exceptions.RequestException, ValueError) as e:
         raise TransientSourceError(f"{type(e).__name__} from {source}") from None
-    if response.status_code == 429:
-        raise TransientSourceError(f"HTTP 429 (rate limit) from {source}")
     if response.status_code in (400, 422):
         raise UnansweredError(f"HTTP {response.status_code} from {source}")
     if response.status_code != 200:

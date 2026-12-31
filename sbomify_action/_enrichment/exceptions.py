@@ -29,5 +29,12 @@ class UnansweredError(TransientSourceError):
     """
 
 
+class ThrottledError(TransientSourceError):
+    """A source that works wants to be asked less often.
+
+    It would have answered about this package, so the package is asked for again.
+    """
+
+
 class OutOfTimeError(TransientSourceError):
     """The source was not asked, because the time for enrichment is used up."""

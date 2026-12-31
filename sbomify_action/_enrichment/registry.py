@@ -13,11 +13,11 @@ from packageurl import PackageURL
 from sbomify_action.logging_config import logger
 
 from . import cache
-from .exceptions import OutOfTimeError, TransientSourceError, UnansweredError
+from .exceptions import OutOfTimeError, ThrottledError, TransientSourceError, UnansweredError
 from .metadata import NormalizedMetadata
 from .protocol import DataSource
 from .sanitization import normalize_vcs_url
-from .session import TIME_LIMIT_ENV_VAR, enriching, time_limit
+from .session import TIME_LIMIT_ENV_VAR, enriching, pause_after, time_limit
 
 #: Fields the early-stop treats as the point of enrichment. A source that can
 #: fill none of the ones still missing is not worth a network round trip.
@@ -25,6 +25,8 @@ _CORE_FIELDS = ("description", "licenses", "supplier")
 
 #: Failures in a row before a source is not asked again. A service that is down
 #: costs a timeout for each package otherwise, a cold one up to half a minute.
+#: There is a pause after each of them (see pause_after), 7.5 seconds together,
+#: so that a short outage does not cost the source for the whole run.
 #: What is skipped is not stored, so the next run asks for it.
 FAILURE_LIMIT = 5
 
@@ -35,16 +37,15 @@ PROGRESS_SECONDS = 30
 # registry: a Yocto build makes a registry for every package it enriches.
 _failures: Counter[str] = Counter()
 
+# Sources that said they are asked too often. For as long they get one request
+# after the other, which is what they got before there were several at a time.
+_throttled: set[str] = set()
+
 
 def clear_failures() -> None:
     """Ask every source again, whatever it did before."""
     _failures.clear()
-
-
-def _works(source: DataSource) -> None:
-    """An answer ends a run of failures, unless there were enough to give the source up."""
-    if _failures[source.name] < FAILURE_LIMIT:
-        _failures[source.name] = 0
+    _throttled.clear()
 
 
 def _still_missing(result: Optional[NormalizedMetadata]) -> set[str]:
@@ -226,6 +227,10 @@ class SourceRegistry:
         A source that sets ``max_parallel`` is asked about that many packages at
         a time. Its answers are used in the order of the packages, whichever
         comes first, so when it is given up on does not depend on their timing.
+
+        After a failure it is asked about one package at a time, each after a
+        longer pause, until it answers. The packages that failed are asked for
+        once more at the end.
         """
         answers: List[NormalizedMetadata | OutOfTimeError | None] = []
         unknown: deque[int] = deque()
@@ -238,19 +243,44 @@ class SourceRegistry:
                 unknown.append(i)
 
         total = len(unknown)
-        parallel = max(1, min(getattr(source, "max_parallel", 1), total))
-        asked: deque[tuple[int, Callable[[], Optional[NormalizedMetadata]]]] = deque()
+        most = max(1, min(getattr(source, "max_parallel", 1), total))
+        # Each package that is being asked about, and how many failures there were before.
+        asked: deque[tuple[int, int, Callable[[], Optional[NormalizedMetadata]]]] = deque()
+        failed: set[int] = set()
         shown = time.monotonic()
-        with ThreadPoolExecutor(parallel) as pool:
+        with ThreadPoolExecutor(most) as pool:
             while True:
-                while unknown and len(asked) < parallel and _failures[source.name] < FAILURE_LIMIT:
+                failures = _failures[source.name]
+                parallel = 1 if failures or source.name in _throttled else most
+                while unknown and len(asked) < parallel and failures < FAILURE_LIMIT:
+                    if failures:
+                        pause_after(failures)
                     i = unknown.popleft()
                     fetch = partial(source.fetch, purls[i], session)
-                    asked.append((i, pool.submit(fetch).result if parallel > 1 else fetch))
+                    asked.append((i, failures, pool.submit(fetch).result if most > 1 else fetch))
                 if not asked:
                     break
-                i, answer = asked.popleft()
-                answers[i] = self._answer(source, purls[i], answer)
+                i, before, answer = asked.popleft()
+                try:
+                    answers[i] = self._answer(source, purls[i], answer)
+                except TransientSourceError as e:
+                    throttled = isinstance(e, ThrottledError)
+                    if throttled:
+                        _throttled.add(source.name)
+                    # One outage fails everything that is under way, and that is one failure. And a
+                    # package that fails again while the source answers for others is at fault itself.
+                    if before == failures and (before or throttled or i not in failed):
+                        _failures[source.name] += 1
+                    if throttled or i not in failed:
+                        failed.add(i)
+                        unknown.append(i)
+                        logger.info(f"No answer from {source.name} for {purls[i].name} yet: {e}")
+                    else:
+                        # Deliberately not cached. A timeout or a 429 says nothing
+                        # about the package, and persisting it as a miss would
+                        # suppress this package's enrichment on every run until the
+                        # entry expired.
+                        logger.warning(f"Transient failure from {source.name} for {purls[i].name}: {e} (not cached)")
                 if time.monotonic() - shown > PROGRESS_SECONDS:
                     shown = time.monotonic()
                     logger.info(f"  {source.name}: {total - len(unknown) - len(asked)}/{total} packages looked up...")
@@ -265,7 +295,11 @@ class SourceRegistry:
     def _answer(
         self, source: DataSource, purl: PackageURL, answer: Callable[[], Optional[NormalizedMetadata]]
     ) -> NormalizedMetadata | OutOfTimeError | None:
-        """Take the answer about one package: store it, or note that there is none."""
+        """Take the answer about one package and store it.
+
+        Raises:
+            TransientSourceError: If there is none and the source is worth asking again
+        """
         try:
             # Persistent cache sits here rather than in each source: this is
             # the one place every source is called, and it keys on the same
@@ -284,7 +318,7 @@ class SourceRegistry:
             # belongs to this one, and here it is written in the order of the packages.
             if metadata and metadata.repository_url:
                 metadata.repository_url = normalize_vcs_url(metadata.repository_url)
-            _works(source)
+            _failures[source.name] = 0
             cache.set(source.name, purl.to_string(), metadata)
             return metadata
         except OutOfTimeError as e:
@@ -292,15 +326,10 @@ class SourceRegistry:
         except UnansweredError as e:
             # Coordinates nobody examined yet used to count as failures, and
             # five of them in a row cost a run the whole source.
-            _works(source)
+            _failures[source.name] = 0
             logger.warning(f"No answer from {source.name} for {purl.name}: {e} (not cached)")
-        except TransientSourceError as e:
-            # Deliberately not cached. A timeout or a 429 says nothing
-            # about the package, and persisting it as a miss would
-            # suppress this package's enrichment on every run until the
-            # entry expired.
-            _failures[source.name] += 1
-            logger.warning(f"Transient failure from {source.name} for {purl.name}: {e} (not cached)")
+        except TransientSourceError:
+            raise
         except Exception as e:
             logger.warning(f"Error fetching from {source.name} for {purl.name}: {e}")
         return None

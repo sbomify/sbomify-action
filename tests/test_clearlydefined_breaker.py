@@ -101,7 +101,8 @@ def test_an_answer_clears_an_earlier_failure_streak(ask, answer):
     demonstrably answering again, and the next single failure trips a breaker
     that should have been reset.
     """
-    ask({}, status=503, times=FAILURE_LIMIT - 1)
+    # Each is asked for twice, so this is one failure short of the limit.
+    ask({}, status=503, times=(FAILURE_LIMIT - 1) // 2)
     ask(**answer)
     assert ask({}, status=503, times=FAILURE_LIMIT * 2)[0] == FAILURE_LIMIT
 

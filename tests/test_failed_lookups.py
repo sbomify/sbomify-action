@@ -4,6 +4,7 @@ The registry stores what a source returns, a "no metadata" for a day. So every
 source has to tell the two apart, and only an answer may be stored.
 """
 
+import itertools
 import json
 from unittest.mock import Mock
 
@@ -56,12 +57,12 @@ def _response(status: int = 200, body: object = None) -> Mock:
 
 
 def _ask(source, purl: str, *answers: object) -> tuple[bool, object]:
-    """What is stored for the package after the source was asked about it."""
+    """What is stored for the package after the source was asked about it. The last answer is given to every retry."""
     package = PackageURL.from_string(purl)
     registry = SourceRegistry()
     registry.register(source())
     session = Mock(spec=requests.Session)
-    session.get.side_effect = answers
+    session.get.side_effect = itertools.chain(answers, itertools.repeat(answers[-1]))
     assert registry.fetch_metadata(package, session) is None
     assert session.get.called
     return cache.get(source().name, package.to_string())
@@ -143,7 +144,8 @@ def test_a_source_that_is_down_is_not_asked_about_every_package(source, purl, ca
 def test_a_source_that_is_down_still_gives_what_is_stored():
     package = PackageURL.from_string("pkg:npm/lib@1")
     cache.set("deps.dev", package.to_string(), NormalizedMetadata(licenses=["MIT"], source="deps.dev"))
-    for i in range(FAILURE_LIMIT):
+    # Each is asked for twice, and the last one once.
+    for i in range((FAILURE_LIMIT + 1) // 2):
         _ask(DepsDevSource, f"pkg:npm/other{i}@1", _response(503))
     registry = SourceRegistry()
     registry.register(DepsDevSource())

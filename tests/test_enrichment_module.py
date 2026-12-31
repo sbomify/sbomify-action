@@ -2199,7 +2199,7 @@ class TestCacheAndAPIBehavior:
         mock_response.status_code = 429
         mock_session.get.return_value = mock_response
 
-        with pytest.raises(TransientSourceError, match="rate limit"):
+        with pytest.raises(TransientSourceError, match="HTTP 429"):
             source.fetch(purl, mock_session)
 
     def test_api_timeout(self, mock_session):

@@ -221,8 +221,9 @@ class TestTransientFailuresAreNotPersisted:
         assert registry.fetch_metadata(PURL, session) is None
         assert cache.get(source.name, PURL.to_string()) == (False, None)
 
+        asked = len(source.calls)
         registry.fetch_metadata(PURL, session)
-        assert len(source.calls) == 2, "a transient failure must not stop the next run retrying"
+        assert len(source.calls) > asked, "a transient failure must not stop the next run retrying"
 
     @pytest.mark.parametrize("status", [429, 500, 503])
     def test_clearlydefined_raises_rather_than_returning_none(self, status):
