@@ -9,7 +9,6 @@ from sbomify_action.logging_config import logger
 
 from ..license_utils import normalize_license_list
 from ..metadata import NormalizedMetadata
-from ..sanitization import normalize_vcs_url
 from ..utils import get_json
 from .purl import PURL_TYPE_TO_SUPPLIER
 
@@ -131,11 +130,8 @@ class CratesIOSource:
 
         # URLs - available in both version and crate data
         homepage = version_data.get("homepage") or crate_data.get("homepage")
-        repository = version_data.get("repository") or crate_data.get("repository")
+        repository_url = version_data.get("repository") or crate_data.get("repository")
         documentation = version_data.get("documentation") or crate_data.get("documentation")
-
-        # Normalize repository URL
-        repository_url = normalize_vcs_url(repository) if repository else None
 
         logger.debug(f"Successfully fetched crates.io metadata for: {package_name}")
 

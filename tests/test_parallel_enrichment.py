@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 import pytest
 from packageurl import PackageURL
 
+from sbomify_action._enrichment import sanitization
 from sbomify_action._enrichment.enricher import Enricher, clear_all_caches
 from sbomify_action._enrichment.exceptions import TransientSourceError
 from sbomify_action._enrichment.metadata import NormalizedMetadata
@@ -26,6 +27,7 @@ from sbomify_action._enrichment.sources import (
     PyPISource,
     RepologySource,
 )
+from sbomify_action.console import reset_audit_trail
 from sbomify_action.enrichment import enrich_sbom
 
 
@@ -105,6 +107,31 @@ def test_when_a_source_is_given_up_on_does_not_depend_on_timing():
 
     assert len(outcomes) == 1
     assert len(outcomes.pop()) == 3 + FAILURE_LIMIT + PARALLEL_REQUESTS - 1
+
+
+def test_the_audit_trail_has_what_other_threads_changed_in_the_order_of_the_packages(monkeypatch):
+    def get(url, **kwargs):
+        number = int(url.split("/lib")[1].split("/")[0])
+        time.sleep(random.random() / 100)
+        # Every third package comes from the same repository, which is one entry.
+        repository = f"https://github.com/x/{number if number % 3 else 'shared'}"
+        info = {"summary": "s", "project_urls": {"Source": repository}}
+        return Mock(status_code=200, **{"json.return_value": {"info": info}})
+
+    purls = [PackageURL.from_string(f"pkg:pypi/lib{i}@1") for i in range(20)]
+    trails = []
+    for parallel in (1, PARALLEL_REQUESTS, PARALLEL_REQUESTS):
+        clear_all_caches()
+        monkeypatch.setattr(sanitization, "_logged_vcs_normalizations", set())
+        monkeypatch.setattr(PyPISource, "max_parallel", parallel)
+        trail = reset_audit_trail()
+        found = _registry(PyPISource()).fetch_all(purls, Mock(get=get))
+        assert all(metadata.repository_url.startswith("git+https://") for metadata in found)
+        trails.append([(entry.field, entry.old_value, entry.new_value) for entry in trail.entries])
+
+    assert trails[0] == trails[1] == trails[2]
+    assert len(trails[0]) == 14
+    assert ("vcs.url", "https://github.com/x/1", "git+https://github.com/x/1") in trails[0]
 
 
 @pytest.mark.parametrize(

@@ -10,7 +10,6 @@ from sbomify_action.logging_config import logger
 
 from ..license_utils import normalize_license_list
 from ..metadata import NormalizedMetadata
-from ..sanitization import normalize_vcs_url
 from ..session import PARALLEL_REQUESTS
 from ..utils import get_json, get_qualified_name
 from .purl import PURL_TYPE_TO_SUPPLIER
@@ -165,10 +164,6 @@ class DepsDevSource:
                     elif project_id.startswith("gitlab.com/"):
                         repository_url = f"https://{project_id}"
                         break
-
-        # Normalize repository URL to SPDX VCS standard format
-        if repository_url:
-            repository_url = normalize_vcs_url(repository_url)
 
         # Get supplier from PURL type mapping
         supplier = PURL_TYPE_TO_SUPPLIER.get(purl_type)

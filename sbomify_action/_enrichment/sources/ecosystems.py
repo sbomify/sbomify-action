@@ -10,7 +10,6 @@ from sbomify_action.logging_config import logger
 
 from ..license_utils import _OPERATOR, normalize_license_list
 from ..metadata import NormalizedMetadata
-from ..sanitization import normalize_vcs_url
 from ..session import PARALLEL_REQUESTS
 from ..utils import get_json, purl_to_string
 from .purl import PURL_TYPE_TO_SUPPLIER
@@ -180,10 +179,7 @@ class EcosystemsSource:
         if issue_tracker_url:
             field_sources["issue_tracker_url"] = self.name
 
-        # Normalize repository URL to consistent SPDX VCS format
         repository_url = data.get("repository_url")
-        if repository_url:
-            repository_url = normalize_vcs_url(repository_url)
 
         metadata = NormalizedMetadata(
             description=data.get("description"),

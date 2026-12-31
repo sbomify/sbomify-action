@@ -23,7 +23,6 @@ from sbomify_action.logging_config import logger
 from ..exceptions import TransientSourceError, UnansweredError
 from ..license_utils import normalize_license_list
 from ..metadata import NormalizedMetadata
-from ..sanitization import normalize_vcs_url
 from ..session import PARALLEL_REQUESTS
 from ..utils import get_json
 
@@ -330,7 +329,7 @@ class ClearlyDefinedSource:
         source_url = _as_str(data.get("source_url"))
         repository_url = None
         if source_url and _is_vcs_url(source_url):
-            repository_url = normalize_vcs_url(source_url)
+            repository_url = source_url
 
         # `parties` is deliberately not read. It is every copyright line the
         # scanners found across the package's files, so a notice from vendored

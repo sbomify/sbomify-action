@@ -79,6 +79,7 @@ class DataSource(Protocol):
         3. Raise TransientSourceError when there was no answer (utils.get_json does),
            because None is stored as "no metadata" for a day
         4. Set the 'source' field on the returned metadata
+        5. Leave repository_url as the source gives it; the registry normalizes it
 
         Args:
             purl: Parsed PackageURL object

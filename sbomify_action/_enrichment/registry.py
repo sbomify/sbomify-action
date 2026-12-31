@@ -16,6 +16,7 @@ from . import cache
 from .exceptions import OutOfTimeError, TransientSourceError, UnansweredError
 from .metadata import NormalizedMetadata
 from .protocol import DataSource
+from .sanitization import normalize_vcs_url
 from .session import TIME_LIMIT_ENV_VAR, enriching, time_limit
 
 #: Fields the early-stop treats as the point of enrichment. A source that can
@@ -279,6 +280,10 @@ class SourceRegistry:
             # let one throttled run suppress a package's enrichment until
             # the entry expired.
             metadata = answer()
+            # Here and not in the sources, which may run in other threads: the audit trail
+            # belongs to this one, and here it is written in the order of the packages.
+            if metadata and metadata.repository_url:
+                metadata.repository_url = normalize_vcs_url(metadata.repository_url)
             _works(source)
             cache.set(source.name, purl.to_string(), metadata)
             return metadata

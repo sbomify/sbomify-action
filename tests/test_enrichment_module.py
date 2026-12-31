@@ -380,7 +380,7 @@ class TestPyPISource:
         # Supplier is the distribution platform, not the author
         assert metadata.supplier == "Python Package Index (PyPI)"
         assert metadata.maintainer_name == "Django Software Foundation"
-        assert metadata.repository_url == "git+https://github.com/django/django"
+        assert metadata.repository_url == "https://github.com/django/django"
 
     def test_fetch_not_found(self, mock_session):
         """Test handling of 404 response."""
@@ -1196,7 +1196,7 @@ class TestPubDevSource:
         assert metadata is not None
         assert metadata.description == "A composable, Future-based library for making HTTP requests."
         assert metadata.homepage == "https://github.com/dart-lang/http"
-        assert metadata.repository_url == "git+https://github.com/dart-lang/http"
+        assert metadata.repository_url == "https://github.com/dart-lang/http"
         assert metadata.issue_tracker_url == "https://github.com/dart-lang/http/issues"
         # Supplier is the distribution platform
         assert metadata.supplier == "pub.dev"

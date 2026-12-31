@@ -9,7 +9,6 @@ from sbomify_action.logging_config import logger
 
 from ..exceptions import TransientSourceError
 from ..metadata import NormalizedMetadata
-from ..sanitization import normalize_vcs_url
 from ..session import PARALLEL_REQUESTS
 from ..utils import get_json
 
@@ -186,10 +185,9 @@ class DebianSource:
         registry_url = f"https://sources.debian.org/src/{package_name}/{version}/"
         field_sources["registry_url"] = self.name
 
-        # Extract VCS/repository URL and normalize to SPDX VCS format
+        # Extract VCS/repository URL
         repository_url = self._parse_vcs(pkg_infos.get("vcs"))
         if repository_url:
-            repository_url = normalize_vcs_url(repository_url)
             field_sources["repository_url"] = self.name
 
         logger.debug(f"Successfully parsed Debian package info for: {package_name}@{version}")

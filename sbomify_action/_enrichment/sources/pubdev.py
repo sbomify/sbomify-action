@@ -9,7 +9,6 @@ from sbomify_action.logging_config import logger
 
 from ..license_utils import normalize_license_list
 from ..metadata import NormalizedMetadata
-from ..sanitization import normalize_vcs_url
 from ..session import PARALLEL_REQUESTS
 from ..utils import get_json, parse_author_string
 from .purl import PURL_TYPE_TO_SUPPLIER
@@ -116,8 +115,6 @@ class PubDevSource:
         # Extract URLs
         homepage = pubspec.get("homepage")
         repository_url = pubspec.get("repository")
-        if repository_url:
-            repository_url = normalize_vcs_url(repository_url)
         documentation_url = pubspec.get("documentation")
         issue_tracker_url = pubspec.get("issue_tracker")
 
