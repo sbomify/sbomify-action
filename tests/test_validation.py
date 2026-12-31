@@ -224,6 +224,17 @@ class TestValidateSBOMFileAuto(unittest.TestCase):
         finally:
             Path(temp_path).unlink()
 
+    def test_a_file_that_is_no_sbom_is_a_failure_and_not_an_error(self):
+        contents = [b"[]", b"null", b"1", b'"a"', b"\xff\xfe{}", b'{"spdxVersion": 2.3}', b'{"spdxVersion": null}']
+        contents += [b'{"bomFormat": "CycloneDX", "specVersion": %s}' % version for version in (b"1.6", b"[]", b"{}")]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "sbom.json"
+            for content in contents:
+                with self.subTest(content=content):
+                    path.write_bytes(content)
+                    self.assertIs(validate_sbom_file_auto(str(path)).valid, False)
+                    self.assertIs(validate_sbom_file(str(path), "cyclonedx", "1.6").valid, False)
+
 
 class TestValidationWithSPDXLicenses(unittest.TestCase):
     """Tests for CycloneDX validation with SPDX license IDs.

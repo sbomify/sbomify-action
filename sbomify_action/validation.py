@@ -324,7 +324,7 @@ def validate_sbom_file(
     try:
         with open(path, encoding="utf-8") as f:
             sbom_data = json.load(f)
-    except json.JSONDecodeError as e:
+    except ValueError as e:  # not JSON, or not UTF-8
         return ValidationResult.failure(
             sbom_format=sbom_format,
             spec_version=spec_version,
@@ -334,7 +334,7 @@ def validate_sbom_file(
     return validate_sbom_data(sbom_data, sbom_format, spec_version)
 
 
-def detect_sbom_format_and_version(sbom_data: dict[str, Any]) -> tuple[SBOMFormat | None, str | None]:
+def detect_sbom_format_and_version(sbom_data: Any) -> tuple[SBOMFormat | None, str | None]:
     """
     Detect the format and version of an SBOM from its data.
 
@@ -344,10 +344,13 @@ def detect_sbom_format_and_version(sbom_data: dict[str, Any]) -> tuple[SBOMForma
     Returns:
         Tuple of (format, version) or (None, None) if unrecognized
     """
+    if not isinstance(sbom_data, dict):
+        return None, None
+
     # CycloneDX detection
     if "bomFormat" in sbom_data and sbom_data.get("bomFormat") == "CycloneDX":
         spec_version = sbom_data.get("specVersion")
-        if spec_version:
+        if spec_version and isinstance(spec_version, str):
             return "cyclonedx", spec_version
         return "cyclonedx", None
 
@@ -360,9 +363,9 @@ def detect_sbom_format_and_version(sbom_data: dict[str, Any]) -> tuple[SBOMForma
 
     # SPDX 2.x detection
     if "spdxVersion" in sbom_data:
-        spdx_version = sbom_data.get("spdxVersion", "")
+        spdx_version = sbom_data["spdxVersion"]
         # Extract version from "SPDX-2.3" format
-        if spdx_version.startswith("SPDX-"):
+        if isinstance(spdx_version, str) and spdx_version.startswith("SPDX-"):
             version = spdx_version[5:]  # Remove "SPDX-" prefix
             return "spdx", version
         return "spdx", None
@@ -391,7 +394,7 @@ def validate_sbom_file_auto(file_path: str) -> ValidationResult:
     try:
         with open(path, encoding="utf-8") as f:
             sbom_data = json.load(f)
-    except json.JSONDecodeError as e:
+    except ValueError as e:  # not JSON, or not UTF-8
         return ValidationResult.failure(
             sbom_format="cyclonedx",
             spec_version="unknown",
