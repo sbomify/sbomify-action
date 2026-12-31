@@ -742,6 +742,92 @@ def test_carry_over(original, before, after, expected):
     assert carry_over(original, before, after) == expected
 
 
+@pytest.mark.parametrize(
+    ("original", "before", "after", "expected"),
+    [
+        pytest.param(
+            [{"name": "a", "x": 1}, {"name": "a", "v": 2, "x": 2}, {"name": "b", "x": 3}],
+            [{"name": "a"}, {"name": "a", "v": 2}, {"name": "b"}],
+            [{"name": "b", "d": 1}, {"name": "a", "v": 2, "d": 1}, {"name": "a", "d": 1}],
+            [{"name": "a", "x": 1, "d": 1}, {"name": "a", "v": 2, "x": 2, "d": 1}, {"name": "b", "x": 3, "d": 1}],
+            id="all edited, and in another order",
+        ),
+        pytest.param(
+            [{"name": "a", "v": 1, "x": 1}, {"name": "a", "v": 2, "x": 2}],
+            [{"name": "a", "v": 1}, {"name": "a", "v": 2}],
+            [{"name": "a", "v": 2}],
+            [{"name": "a", "v": 2, "x": 2}],
+            id="one removed",
+        ),
+        pytest.param(
+            [{"name": "a", "x": 1}, {"name": "a", "x": 2}],
+            [{"name": "a"}],
+            [{"name": "a", "d": 1}],
+            [{"name": "a", "x": 1, "d": 1}, {"name": "a", "x": 2, "d": 1}],
+            id="the model merged them",
+        ),
+        pytest.param(
+            [{"name": "a", "x": 1}, {"name": "a", "x": 2}],
+            [{"name": "a"}, {"name": "a"}],
+            [{"name": "a"}, {"name": "a"}, {"name": "a", "v": 3}],
+            [{"name": "a", "x": 1}, {"name": "a", "x": 2}, {"name": "a", "v": 3}],
+            id="one added",
+        ),
+        pytest.param([{"name": "a"}], [], [{"name": "a", "v": 1}], [{"name": "a", "v": 1}], id="not modelled"),
+        pytest.param([], [{"name": "a"}], [{"name": "a", "v": 1}], [{"name": "a", "v": 1}], id="made up and edited"),
+    ],
+)
+def test_carry_over_when_a_name_is_used_twice(original, before, after, expected):
+    assert carry_over(original, before, after) == expected
+
+
+@pytest.mark.parametrize("identifier", ["bom-ref", None])
+def test_a_repeated_cyclonedx_component_costs_the_others_nothing(identifier):
+    document = _with_everything("1.6")
+    components = [
+        {"type": "library", "name": name, "version": "1", "data": [{"type": "other", "name": name}]}
+        for name in ("a", "b", "c")
+    ]
+    components.append(components[0] | {"description": "Another one", "purl": "pkg:npm/a@1"})
+    if identifier:
+        components = [{identifier: component["name"], **component} for component in components]
+    document["components"] += components
+    bom = load_cyclonedx_bom(copy.deepcopy(document))
+    for component in bom.components:
+        component.author = "Jo"
+
+    result = json.loads(serialize_cyclonedx_bom(bom, "1.6"))
+
+    assert result["components"] == [component | {"author": "Jo"} for component in document["components"]]
+
+
+def test_a_repeated_spdx3_element_costs_the_others_nothing(tmp_path):
+    document = _spdx3_with_everything()
+    document["@graph"].append(copy.deepcopy(next(e for e in document["@graph"] if e["type"] == "software_File")))
+    assert validate_sbom_data(document, "spdx", "3.0.1").valid
+    payload = parse_spdx3_data(copy.deepcopy(document))
+    get_spdx3_root_package(payload).package_version = "9.9"
+
+    write_spdx3_file(payload, str(tmp_path / "sbom.json"))
+
+    next(e for e in document["@graph"] if e["type"] == "software_Package")["software_packageVersion"] = "9.9"
+    assert _read(tmp_path / "sbom.json") == document
+
+
+def test_a_repeated_spdx2_package_costs_the_others_nothing(tmp_path):
+    document = _spdx2_with_everything("2.3")
+    document["packages"].append(copy.deepcopy(document["packages"][0]))
+    path = tmp_path / "sbom.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    loaded = load_spdx_document(str(path))
+    for package in loaded.packages:
+        package.summary = "An app"
+
+    write_spdx_document(loaded, str(path))
+
+    assert _read(path)["packages"] == [package | {"summary": "An app"} for package in document["packages"]]
+
+
 def test_an_injected_package_can_be_named_by_the_graph(tmp_path, monkeypatch):
     monkeypatch.setenv("ADDITIONAL_PACKAGES", "pkg:npm/extra@1.0.0")
     document = _with_everything("1.6")

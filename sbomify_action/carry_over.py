@@ -14,7 +14,7 @@ what the model makes up is in both, so it is never added.
 
 import json
 from collections import Counter
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
 from typing import Any
 
 from .logging_config import logger
@@ -75,18 +75,61 @@ def _carry_dict(original: dict[str, Any], before: dict[str, Any], after: dict[st
 
 
 def _carry_list(original: list[Any], before: list[Any], after: list[Any]) -> list[Any]:
-    by_key = _keyed(original)
-    if by_key is not None:
-        before_by_key, after_by_key = _keyed(before, by_key), _keyed(after, by_key)
-        if before_by_key is not None and after_by_key is not None:
-            return _carry_keyed(by_key, before_by_key, after_by_key)
+    keys = [_key(item) for item in original]
+    ours = _grouped(original, keys)
+    was = _grouped(before, [_key(item, ours) for item in before])
+    now = _grouped(after, [_key(item, ours) for item in after])
 
-    # No way to tell which item became which, so an edited item counts as one
-    # removed and one added.
+    # One group at a time, so that items nothing tells apart stay a problem of their own.
+    carried: dict[Any, Iterator[Any]] = {}
+    added: list[Any] = []
+    for key in dict.fromkeys([*ours, *now]):
+        carry = _carry_unnamed if key is None else _carry_named
+        items, new = carry(ours.get(key, []), was.get(key, []), now.get(key, []))
+        carried[key] = iter(items)
+        added += new
+    return [item for key in keys if (item := next(carried[key])) is not _ABSENT] + added
+
+
+def _carry_named(original: list[Any], before: list[Any], after: list[Any]) -> tuple[list[Any], list[Any]]:
+    """What became of the items of *original*, and what is new.
+
+    All of them have the same name. That is one item nearly always, but nothing
+    keeps a document from using a name twice.
+    """
+    edits: dict[int, Any] = {}
+    added = []
+    for item, index in zip(after, _matched(after, before, once=True)):
+        if index is None:
+            added.append(item)
+        else:
+            edits[index] = item
+
+    items: list[Any] = []
+    sources = _matched(original, before)
+    for item, index in zip(original, sources):
+        if index is not None:
+            items.append(carry_over(item, before[index], edits[index]) if index in edits else _ABSENT)
+        elif added:
+            # The model could not hold it, and the action added one of that name.
+            items.append(carry_over(item, _ABSENT, added.pop(0)))
+        else:
+            items.append(item)
+    # What the model made up is not in the original. It counts once it was edited.
+    made_up = [item for index, item in edits.items() if index not in sources and item != before[index]]
+    return items, made_up + added
+
+
+def _carry_unnamed(original: list[Any], before: list[Any], after: list[Any]) -> tuple[list[Any], list[Any]]:
+    """The same for items without a name.
+
+    There is no way to tell which item became which, so an edited item counts as
+    one removed and one added.
+    """
     was, now = Counter(map(_frozen, before)), Counter(map(_frozen, after))
     removed, added = was - now, now - was
-    result = original
-    if removed:
+    items = original
+    if removed and original:
         # ponytail: compares every item with every other when the model rewrote
         # them all. These lists are short; index them if one is not.
         written_as = [_written_as(item, before) for item in original]
@@ -97,45 +140,76 @@ def _carry_list(original: list[Any], before: list[Any], after: list[Any]) -> lis
         if (None in written_as and not counted) or not removed.keys() <= set(written_as) - now.keys():
             # It may be the item that was removed. Leaving out something the
             # model cannot hold is better than bringing that one back.
-            return after
-        result = [item for item, written in zip(original, written_as) if written not in removed]
+            logger.warning(
+                f"Cannot tell which of {len(original)} unnamed entries were changed, "
+                "so what the library does not know about them is left out"
+            )
+            return [_ABSENT] * len(original), after
+        items = [_ABSENT if written in removed else item for item, written in zip(original, written_as)]
     extra = []
     for item in after:
         if added[_frozen(item)] > 0:
             added[_frozen(item)] -= 1
             extra.append(item)
-    return result + extra
+    return items, extra
 
 
-def _carry_keyed(original: dict[Any, Any], before: dict[Any, Any], after: dict[Any, Any]) -> list[Any]:
-    result = []
-    for key, item in original.items():
-        if key in after:
-            result.append(carry_over(item, before.get(key, _ABSENT), after[key]))
-        elif key not in before:
-            result.append(item)
-    result.extend(
-        item for key, item in after.items() if key not in original and (key not in before or before[key] != item)
-    )
-    return result
+def _matched(items: list[Any], before: list[Any], once: bool = False) -> list[int | None]:
+    """Which of *before* each of *items* is, all of them having the same name.
 
-
-def _keyed(items: list[Any], known: Collection[Any] = ()) -> dict[Any, Any] | None:
-    """*items* by what identifies each of them, or None if that does not tell them all apart.
+    The equal one, or else the one it has most in common with.
 
     Args:
-        items: the items to key
-        known: keys to prefer. An item that has since been given an identifier
+        items: the original items or the edited ones
+        before: the items as the model wrote them
+        once: whether two items cannot be the same one. The model may have
+            merged two of the original, but none becomes two by an edit.
+    """
+    if len(items) == 1 and len(before) < 2:
+        return [0 if before else None]
+    free = dict.fromkeys(range(len(before)))
+    matched: list[int | None] = [None] * len(items)
+    equal: dict[str, list[int]] = {}
+    for index in free:
+        equal.setdefault(_frozen(before[index]), []).append(index)
+    for position, item in enumerate(items):
+        if same := equal.get(_frozen(item)):
+            matched[position] = index = same.pop(0)
+            del free[index]
+    # ponytail: compares each item left with every other of its name. There is one
+    # name per component, so this is short; match on more than the name if it is not.
+    for position, item in enumerate(items):
+        choices = free if once else range(len(before))
+        if matched[position] is None and choices:
+            best = max(
+                choices, key=lambda index: (_covers(item, before[index]), _shared(item, before[index]), index in free)
+            )
+            matched[position] = best
+            free.pop(best, None)
+    return matched
+
+
+def _shared(item: dict[str, Any], other: dict[str, Any]) -> int:
+    return sum(item.get(key, _ABSENT) == value for key, value in other.items())
+
+
+def _grouped(items: list[Any], keys: list[Any]) -> dict[Any, list[Any]]:
+    groups: dict[Any, list[Any]] = {}
+    for key, item in zip(keys, items):
+        groups.setdefault(key, []).append(item)
+    return groups
+
+
+def _key(item: Any, known: Collection[Any] = ()) -> Any:
+    """The name of *item*, or None if it has none.
+
+    Args:
+        item: an item of a list
+        known: names to prefer. An item that has since been given an identifier
             is still the one that had none.
     """
-    keyed: dict[Any, Any] = {}
-    for item in items:
-        keys = _keys(item)
-        key = next((k for k in keys if k in known), keys[0] if keys else None)
-        if key is None or key in keyed:
-            return None
-        keyed[key] = item
-    return keyed
+    keys = _keys(item)
+    return next((key for key in keys if key in known), keys[0] if keys else None)
 
 
 def _keys(item: Any) -> list[Any]:
