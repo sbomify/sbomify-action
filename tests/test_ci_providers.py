@@ -354,6 +354,22 @@ class TestBitbucketPipelinesProvider(unittest.TestCase):
         os.environ,
         {
             "BITBUCKET_PIPELINE_UUID": "{12345}",
+            "BITBUCKET_GIT_HTTP_ORIGIN": "http://bitbucket.org/owner/repo",
+            "BITBUCKET_COMMIT": "abc123def456",
+        },
+        clear=True,
+    )
+    def test_the_http_address_is_recorded_as_https(self):
+        """Atlassian documents the variable with an http address."""
+        result = self.provider.fetch()
+
+        self.assertEqual(result.vcs_url, "https://bitbucket.org/owner/repo")
+        self.assertEqual(result.vcs_commit_url, "https://bitbucket.org/owner/repo/commits/abc123def456")
+
+    @patch.dict(
+        os.environ,
+        {
+            "BITBUCKET_PIPELINE_UUID": "{12345}",
             "BITBUCKET_WORKSPACE": "myworkspace",
             "BITBUCKET_REPO_SLUG": "myrepo",
             "BITBUCKET_COMMIT": "fedcba987654",
