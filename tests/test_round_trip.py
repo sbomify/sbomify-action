@@ -814,6 +814,16 @@ def test_a_repeated_spdx3_element_costs_the_others_nothing(tmp_path):
     assert _read(tmp_path / "sbom.json") == document
 
 
+def test_a_creation_info_that_nothing_refers_to_is_not_ours_to_drop(tmp_path):
+    document = _spdx3_with_everything()
+    unnamed = {key: value for key, value in document["@graph"][0].items() if key != "@id"}
+    assert unnamed["type"] == "CreationInfo"
+    document["@graph"].append(unnamed)
+    assert validate_sbom_data(document, "spdx", "3.0.1").valid
+    for step, allowed in SPDX3_STEPS.items():
+        _unchanged(document, step, allowed, tmp_path)
+
+
 def test_a_repeated_spdx2_package_costs_the_others_nothing(tmp_path):
     document = _spdx2_with_everything("2.3")
     document["packages"].append(copy.deepcopy(document["packages"][0]))

@@ -863,8 +863,7 @@ def _as_it_arrived(payload: Spdx3Payload, graph: list[Any]) -> list[dict[str, An
     not_modelled = {id(elem) for elem in payload.passthrough_elements}
     elements = []
     for elem in graph:
-        # Skipping what the parser skips: a CreationInfo nothing can refer to.
-        if not isinstance(elem, dict) or not (elem.get("@id") or elem.get("spdxId")):
+        if not isinstance(elem, dict):
             continue
         copied = copy.deepcopy(elem)
         if id(elem) in not_modelled:
