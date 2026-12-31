@@ -559,6 +559,38 @@ async def test_double_width_and_markup_in_api_names_render_intact(
         assert not _offscreen_buttons(app.screen)
 
 
+@pytest.mark.parametrize("name", ["Acme [Internal]", "Acme [/prod] team"])
+async def test_a_name_in_brackets_is_shown_whole_on_every_screen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    """Escaping is not enough: only a tag in lower case is escaped, and [Internal] vanished."""
+    client = MagicMock()
+    client.list_workspaces.return_value = [{"key": "acme", "name": "Acme Inc"}]
+    client.list_products.return_value = [{"id": "p1", "name": name}]
+    client.list_components.return_value = [{"id": "c1", "name": name}]
+    client.list_contact_profiles.return_value = [{"id": "cp1", "name": name}]
+    monkeypatch.setattr("sbomify_action.cli.wizard.screens.authenticate.SbomifyApiClient", lambda *_, **__: client)
+    lockfile = DiscoveredLockfile(
+        path=tmp_path / name / "uv.lock", rel_path=Path(name, "uv.lock"), ecosystem="python", suggested_name=name
+    )
+    monkeypatch.setattr("sbomify_action.cli.wizard.app.discovery.discover", lambda _root, repo_name=None: [lockfile])
+
+    app = WizardApp(_opts(tmp_path))
+    async with app.run_test(size=(120, 60)) as pilot:
+        await _walk_to_configure_sbom(pilot)
+        assert name in _rendered(app.screen)
+        await _advance(pilot)
+        assert f"{name}/uv.lock" in _rendered(app.screen)
+        assert name in _rendered(app.screen).replace(f"{name}/uv.lock", "")
+        for picker in "component-0-list", "product-picker-list":
+            app.pop_screen()
+            await pilot.pause()
+            while not app.screen.query(f"#{picker}"):
+                app.pop_screen()
+                await pilot.pause()
+            assert name in _rendered(app.screen)
+
+
 @pytest.mark.parametrize(("width", "height"), [(80, 24), (80, 12), (160, 48)])
 @pytest.mark.parametrize("failure", ["plan-limit", "generic"])
 async def test_apply_failure_keeps_the_error_and_the_recovery_on_screen(

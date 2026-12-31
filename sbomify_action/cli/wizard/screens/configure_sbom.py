@@ -18,6 +18,7 @@ from typing import cast
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
+from textual.content import Content
 from textual.css.query import NoMatches
 from textual.widgets import Button, OptionList, RadioButton, RadioSet, Static
 from textual.widgets.option_list import Option
@@ -267,7 +268,7 @@ class ConfigureSbomScreen(WizardScreen):
                 id=self._CREATE_PROFILE_SENTINEL,
             )
         ]
-        options.extend(Option(label, id=pid) for label, pid in self._profiles)
+        options.extend(Option(Content(label), id=pid) for label, pid in self._profiles)
         return options
 
     def on_mount(self) -> None:

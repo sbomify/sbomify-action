@@ -21,6 +21,7 @@ from __future__ import annotations
 
 from textual.app import ComposeResult
 from textual.containers import Vertical
+from textual.content import Content
 from textual.widgets import Input, OptionList
 from textual.widgets.option_list import Option
 
@@ -56,7 +57,8 @@ class PickOrCreate(Vertical):
         """
         Args:
             existing: ``(label, id)`` pairs for every existing item. Labels
-                may contain Rich markup; ids must be plain strings.
+                are shown as they are: a name may hold brackets, and escaping
+                them does not keep all of them from being read as markup.
             create_label: Markup shown on the sentinel "create new" row.
             placeholder: Placeholder text for the new-name Input.
             default_new_value: Initial value of the Input (typically a
@@ -84,7 +86,7 @@ class PickOrCreate(Vertical):
 
     def compose(self) -> ComposeResult:
         options: list[Option] = [Option(self._create_label, id=NEW_SENTINEL)]
-        options.extend(Option(label, id=item_id) for label, item_id in self._existing)
+        options.extend(Option(Content(label), id=item_id) for label, item_id in self._existing)
         yield OptionList(*options, id=self._list_id)
         yield Input(
             value=self._default_new_value,

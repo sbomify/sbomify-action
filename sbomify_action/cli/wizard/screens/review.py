@@ -5,6 +5,7 @@ from __future__ import annotations
 import difflib
 from pathlib import Path
 
+from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
@@ -86,7 +87,7 @@ class ReviewScreen(WizardScreen):
         table.add_columns("Action", "Lockfile", "Ecosystem", "Component")
         for c in self.wizard.state.plan.create_components:
             action = "[#CBCCCE]reuse[/]" if c.existing_id is not None else "[#86EFAC]create[/]"
-            table.add_row(action, str(c.lockfile.rel_path), c.lockfile.ecosystem, c.name)
+            table.add_row(action, Text(str(c.lockfile.rel_path)), c.lockfile.ecosystem, Text(c.name))
         # Paint immediately with the network-free tag-pinned ref so the
         # screen never stalls on a GitHub request, then resolve the
         # SHA-pinned ref on a worker thread and repaint when it lands.

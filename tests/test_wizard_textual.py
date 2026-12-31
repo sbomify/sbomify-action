@@ -846,7 +846,7 @@ async def test_apply_plan_limit_offers_reuse_and_retries(tmp_path: Path, monkeyp
     app = WizardApp(_opts(tmp_path, dry_run=False))
     async with app.run_test() as pilot:
         app.state.api = MagicMock()
-        app.state.workspace = WorkspaceSnapshot(products=[{"id": "p1", "name": "Existing"}], team_key="acme")
+        app.state.workspace = WorkspaceSnapshot(products=[{"id": "p1", "name": "Existing [/prod]"}], team_key="acme")
         app.state.plan.create_product = "Notipus"
         app.push_screen(ApplyScreen())
         await pilot.pause()
@@ -857,7 +857,7 @@ async def test_apply_plan_limit_offers_reuse_and_retries(tmp_path: Path, monkeyp
         assert isinstance(screen, ApplyScreen)
         continue_btn = screen.query_one("#continue", Button)
         assert not continue_btn.disabled, "reuse-existing must be actionable after a product plan-limit failure"
-        assert "retry" in str(continue_btn.label).lower()
+        assert str(continue_btn.label) == "Use 'Existing [/prod]' & retry ▸"
         # The pinned banner must NOT leak the HTTP status code.
         banner = screen.query_one("#apply-error-banner")
         assert "[403]" not in str(banner.render())

@@ -8,6 +8,7 @@ from rich.markup import escape as rich_escape
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
+from textual.content import Content
 from textual.widgets import Button, RichLog, Static
 from textual.worker import Worker, WorkerState
 
@@ -255,7 +256,7 @@ class ApplyScreen(WizardScreen):
             self._show_error_banner(strip_status_codes(str(error)))
         if self._reuse_product is not None:
             name = str(self._reuse_product.get("name") or "existing product")
-            continue_btn.label = f"Use '{name}' & retry ▸"
+            continue_btn.label = Content(f"Use '{name}' & retry ▸")
             continue_btn.disabled = False
             back_btn.disabled = False
             continue_btn.focus()
