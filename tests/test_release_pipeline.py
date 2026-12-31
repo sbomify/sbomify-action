@@ -114,3 +114,16 @@ def test_a_wheel_carries_the_generated_sbom_or_none(tmp_path, generated):
     with zipfile.ZipFile(next((tmp_path / "dist").glob("*.whl"))) as wheel:
         found = {Path(name).name: wheel.read(name).decode() for name in wheel.namelist() if "/sboms/" in name}
     assert found == ({"sbomify-action.cdx.json": sbom} if generated else {})
+
+
+def test_ci_jobs_get_a_read_only_token_and_do_not_leave_it_on_disk():
+    pipeline = yaml.safe_load((WORKFLOWS / "sbomify.yaml").read_text())
+    assert pipeline["permissions"] == {"contents": "read"}
+
+    wider = {name for name, job in pipeline["jobs"].items() if "write" in job.get("permissions", {}).values()}
+    assert wider == {"build-images", "push-images"}
+
+    for name, job in pipeline["jobs"].items():
+        for step in job["steps"]:
+            if step.get("uses", "").startswith("actions/checkout@"):
+                assert step["with"]["persist-credentials"] is False, name
