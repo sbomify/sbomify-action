@@ -3,7 +3,11 @@
 import logging
 import os
 import re
-from typing import Optional
+import time
+from typing import Any, Optional
+
+from requests import Response
+from requests.adapters import HTTPAdapter
 
 from .exceptions import ConfigurationError
 
@@ -33,6 +37,34 @@ def _get_package_version() -> str:
 
 
 USER_AGENT = f"sbomify-action/{_get_package_version()} (hello@sbomify.com)"
+
+
+class _KeptConnections(HTTPAdapter):
+    """Open connections that outlast the session that used them.
+
+    Most calls to sbomify build a client of their own. Mounted on the session of
+    each, this spares them a TCP and TLS handshake, while cookies and headers
+    stay with the one session.
+
+    A connection that was idle for a while is not used again. A server or a NAT
+    gateway on the way may drop it without a word, and an upload that is lost
+    like that cannot be repeated safely.
+    """
+
+    MAX_IDLE = 30.0  # Seconds. Load balancers wait for 60 or more.
+
+    _last_used = 0.0
+
+    def send(self, *args: Any, **kwargs: Any) -> Response:
+        if time.monotonic() - self._last_used > self.MAX_IDLE:
+            self.close()
+        try:
+            return super().send(*args, **kwargs)
+        finally:
+            self._last_used = time.monotonic()
+
+
+KEPT_CONNECTIONS = _KeptConnections()
 
 
 def clean_credential(value: str, name: str) -> str:

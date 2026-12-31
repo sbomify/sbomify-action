@@ -18,7 +18,7 @@ from typing import Any, Iterator
 import requests
 
 from sbomify_action.exceptions import APIError, AuthError, ForbiddenError, PlanLimitError
-from sbomify_action.http_client import get_default_headers
+from sbomify_action.http_client import KEPT_CONNECTIONS, get_default_headers
 from sbomify_action.logging_config import logger
 
 DEFAULT_TIMEOUT = 60
@@ -163,7 +163,11 @@ class SbomifyApiClient:
         self.base_url = base_url.rstrip("/")
         self.token = token
         self.timeout = timeout
-        self.session = session or requests.Session()
+        if session is None:
+            session = requests.Session()
+            session.mount("https://", KEPT_CONNECTIONS)
+            session.mount("http://", KEPT_CONNECTIONS)
+        self.session = session
 
     # ------------------------------------------------------------------
     # plumbing

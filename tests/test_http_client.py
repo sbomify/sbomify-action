@@ -1,9 +1,15 @@
 """Tests for http_client module."""
 
+import os
 import re
+import threading
+import time
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import patch
 
-from sbomify_action.http_client import USER_AGENT, get_default_headers
+from sbomify_action.http_client import KEPT_CONNECTIONS, USER_AGENT, get_default_headers
+from sbomify_action.sbomify_api import SbomifyApiClient
 
 
 class TestUserAgent(unittest.TestCase):
@@ -77,6 +83,59 @@ class TestGetDefaultHeaders(unittest.TestCase):
         self.assertIn("User-Agent", headers)
         self.assertNotIn("Authorization", headers)
         self.assertNotIn("Content-Type", headers)
+
+
+class _Handler(BaseHTTPRequestHandler):
+    """Sets a cookie, and counts the connections and the cookies that come back."""
+
+    protocol_version = "HTTP/1.1"
+    connections = 0
+    cookies: list[str] = []
+
+    def setup(self):
+        type(self).connections += 1
+        super().setup()
+
+    def do_GET(self):
+        if cookie := self.headers.get("Cookie"):
+            self.cookies.append(cookie)
+        self.send_response(200)
+        self.send_header("Set-Cookie", "sessionid=1")
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"{}")
+
+    def log_message(self, *args):
+        pass
+
+
+class TestKeptConnections(unittest.TestCase):
+    """The Yocto pipeline builds a client for each of its thousands of calls."""
+
+    def setUp(self):
+        self.handler = type("Handler", (_Handler,), {"cookies": []})
+        server = ThreadingHTTPServer(("127.0.0.1", 0), self.handler)
+        server.daemon_threads = True
+        self.url = f"http://127.0.0.1:{server.server_port}"
+        threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(KEPT_CONNECTIONS.close)
+        no_proxy = patch.dict(os.environ, {"NO_PROXY": "127.0.0.1"})
+        no_proxy.start()
+        self.addCleanup(no_proxy.stop)
+
+    def test_clients_share_a_connection_and_nothing_else(self):
+        for number in range(20):
+            SbomifyApiClient(self.url, f"token-{number}")._request("GET", "/")
+        self.assertEqual(self.handler.connections, 1)
+        self.assertEqual(self.handler.cookies, [])
+
+    def test_a_connection_that_was_idle_is_not_used_again(self):
+        SbomifyApiClient(self.url, "token")._request("GET", "/")
+        with patch.object(KEPT_CONNECTIONS, "_last_used", time.monotonic() - KEPT_CONNECTIONS.MAX_IDLE - 1):
+            SbomifyApiClient(self.url, "token")._request("GET", "/")
+        self.assertEqual(self.handler.connections, 2)
 
 
 if __name__ == "__main__":
