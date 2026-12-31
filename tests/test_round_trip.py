@@ -15,6 +15,7 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
+from cyclonedx.model.bom import Bom
 from spdx_tools.spdx3.model.software import SoftwarePurpose
 
 from sbomify_action._enrichment.registry import SourceRegistry
@@ -22,7 +23,12 @@ from sbomify_action._hash_enrichment.enricher import enrich_sbom_with_hashes
 from sbomify_action.additional_packages import inject_additional_packages
 from sbomify_action.augmentation import augment_sbom_from_file
 from sbomify_action.carry_over import carry_over
-from sbomify_action.cli.main import _apply_sbom_name_override, _apply_sbom_version_override, _write_final_output
+from sbomify_action.cli.main import (
+    _apply_sbom_name_override,
+    _apply_sbom_purl_override,
+    _apply_sbom_version_override,
+    _write_final_output,
+)
 from sbomify_action.enrichment import enrich_sbom
 from sbomify_action.serialization import (
     get_spdx_json_root_package,
@@ -884,3 +890,61 @@ def test_an_injected_package_can_be_named_by_the_graph(tmp_path, monkeypatch):
     damaged, added = differences(document, _read(path))
     assert (damaged, added) == ([], [".components[]"])
     assert _read(path)["components"][-1]["bom-ref"] == "pkg:npm/extra@1.0.0"
+
+
+@pytest.mark.parametrize(
+    ("step", "read"),
+    [
+        (lambda path: _apply_sbom_version_override(str(path), MagicMock(component_version="9.9.9")), 0),
+        (lambda path: _apply_sbom_name_override(str(path), MagicMock(component_name="renamed")), 0),
+        (lambda path: _apply_sbom_purl_override(str(path), MagicMock(component_purl="pkg:generic/x@1")), 0),
+        (_add_hashes, 0),
+        (_augment, 3),
+    ],
+    ids=["version", "name", "purl", "no hashes", "augment"],
+)
+def test_components_are_read_only_where_they_are_edited(step, read, tmp_path):
+    """Reading them took seconds for a large document, once for every field of the root that was set."""
+    components = [{"type": "library", "name": name, "bom-ref": name, "unknown": name} for name in "abc"]
+    document = {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.6",
+        "version": 1,
+        "metadata": {"component": {"type": "application", "name": "root", "bom-ref": "root"}},
+        "components": components,
+        "dependencies": [{"ref": "root", "dependsOn": ["a", "b", "c"]}],
+        "vulnerabilities": [{"id": "CVE-1", "affects": [{"ref": "a"}]}],
+    }
+    path = tmp_path / "sbom.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    counted = []
+
+    def from_json(data):
+        counted.append(len(data.get("components", [])))
+        return original(data)
+
+    original = Bom.from_json
+    with patch.object(Bom, "from_json", from_json):
+        step(path)
+
+    assert counted == [read]
+    written = _read(path)
+    assert written["metadata"] != document["metadata"] or step is _add_hashes
+    for name in ("components", "dependencies", "vulnerabilities"):
+        assert written[name] == document[name]
+
+
+def test_a_document_of_which_only_the_root_was_read_is_not_written_without_the_rest():
+    data = {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.6",
+        "version": 1,
+        "components": [{"type": "library", "name": "a"}],
+    }
+    bom = load_cyclonedx_bom(data, root_only=True)
+    assert json.loads(serialize_cyclonedx_bom(bom, "1.6"))["components"] == data["components"]
+    with pytest.raises(ValueError, match="Only the root"):
+        serialize_cyclonedx_bom(bom, "1.5")
+    del bom._carried
+    with pytest.raises(ValueError, match="Only the root"):
+        serialize_cyclonedx_bom(bom, "1.6")

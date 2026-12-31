@@ -81,6 +81,7 @@ class HashEnricher:
         bom: Bom,
         lock_file_path: Path,
         overwrite_existing: bool = False,
+        lockfile_hashes: list[PackageHash] | None = None,
     ) -> dict[str, int]:
         """Enrich CycloneDX BOM components with hashes from lockfile.
 
@@ -88,6 +89,7 @@ class HashEnricher:
             bom: CycloneDX BOM to enrich (modified in place)
             lock_file_path: Path to the lockfile
             overwrite_existing: If True, replace existing hashes
+            lockfile_hashes: What the lockfile holds, if it has been parsed already
 
         Returns:
             Statistics dict with enrichment results.
@@ -101,7 +103,8 @@ class HashEnricher:
         }
 
         # Parse lockfile
-        lockfile_hashes = self._registry.parse_lockfile(lock_file_path)
+        if lockfile_hashes is None:
+            lockfile_hashes = self._registry.parse_lockfile(lock_file_path)
         stats["lockfile_packages"] = len(set((h.name, h.version) for h in lockfile_hashes))
 
         if not lockfile_hashes:
@@ -315,8 +318,10 @@ def enrich_sbom_with_hashes(
     # Detect format and enrich
     if sbom_data.get("bomFormat") == "CycloneDX":
         # CycloneDX format
-        bom = load_cyclonedx_bom(sbom_data)
-        stats = enricher.enrich_cyclonedx(bom, lock_path, overwrite_existing)
+        lockfile_hashes = enricher._registry.parse_lockfile(lock_path)
+        # Without a hash to add, no component has to be read.
+        bom = load_cyclonedx_bom(sbom_data, root_only=not lockfile_hashes)
+        stats = enricher.enrich_cyclonedx(bom, lock_path, overwrite_existing, lockfile_hashes)
 
         # Serialize back
         spec_version = sbom_data.get("specVersion", "1.6")

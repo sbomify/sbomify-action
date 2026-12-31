@@ -815,7 +815,11 @@ def link_root_dependencies(bom: Bom) -> int:
     return len(top_level_refs)
 
 
-def load_cyclonedx_bom(data: dict[str, Any]) -> Bom:
+# What says something about a document as a whole, not about one of its parts.
+_CYCLONEDX_ROOT = ("$schema", "bomFormat", "specVersion", "serialNumber", "version", "metadata")
+
+
+def load_cyclonedx_bom(data: dict[str, Any], *, root_only: bool = False) -> Bom:
     """Deserialize a CycloneDX document, repairing first what the parser refuses.
 
     ``Bom.from_json`` is stricter about licence shapes than the generators
@@ -838,13 +842,20 @@ def load_cyclonedx_bom(data: dict[str, Any]) -> Bom:
 
     ``data`` is repaired in place, as ``sanitize_cyclonedx_licenses`` does, and
     must not be changed afterwards.
+
+    ``root_only`` reads the metadata and nothing below it, for a caller that
+    edits the component the document describes. The BOM then has no components,
+    which it still writes back as they are. Reading them is nearly all of the
+    cost of loading a large document.
     """
     arrived = json.loads(json.dumps(data))
     sanitize_cyclonedx_licenses(data)
     # from_json comes from py_serializable's protocol and is untyped, so it
     # returns Any. Naming the type here rather than widening the ignore is
     # what lets callers be type-checked at all.
-    bom: Bom = Bom.from_json(data)  # type: ignore[attr-defined]
+    read = {name: data[name] for name in _CYCLONEDX_ROOT if name in data} if root_only else data
+    bom: Bom = Bom.from_json(read)  # type: ignore[attr-defined]
+    bom._root_only = root_only  # type: ignore[attr-defined]
     try:
         # The repair is an edit too, one that a signature does not survive.
         original = carry_over(arrived, arrived, data)
@@ -876,9 +887,16 @@ def _carry_over_cyclonedx(bom: Bom, spec_version: str) -> str | None:
     """A loaded BOM as the document it came from plus the edits made since.
 
     None if the BOM was not loaded from a document, or not of this version.
+
+    Raises:
+        ValueError: If that is so for a BOM without the components of its document
     """
     carried: tuple[dict[str, Any], dict[str, Any]] | None = getattr(bom, "_carried", None)
     if carried is None or carried[0]["specVersion"] != spec_version:
+        if getattr(bom, "_root_only", False):
+            raise ValueError(
+                f"Only the root of this document was read, so it cannot be written as CycloneDX {spec_version}"
+            )
         return None
     original, before = carried
     after = _as_modelled(bom, spec_version)
