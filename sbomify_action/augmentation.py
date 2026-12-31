@@ -1535,11 +1535,12 @@ def _construct_purl_from_vcs(vcs_url: str, vcs_commit_sha: str | None) -> str | 
 
     Maps common VCS hosts to their PURL types:
     - github.com -> pkg:github/owner/repo
-    - gitlab.com -> pkg:gitlab/owner/repo (includes self-hosted with "gitlab" in hostname)
+    - gitlab.com -> pkg:gitlab/owner/repo
     - bitbucket.org -> pkg:bitbucket/owner/repo
+    - another host with "gitlab" in its name -> pkg:gitlab/owner/repo?repository_url=host
 
     For GitLab nested groups (e.g., gitlab.com/group/subgroup/project),
-    the last path component is used as the repo name.
+    the last path component is the repo name and all before it the namespace.
 
     Args:
         vcs_url: Repository URL (e.g., https://github.com/owner/repo)
@@ -1548,44 +1549,34 @@ def _construct_purl_from_vcs(vcs_url: str, vcs_commit_sha: str | None) -> str | 
     Returns:
         PURL string or None if construction fails
     """
-    from urllib.parse import urlparse
+    from urllib.parse import unquote, urlparse
 
     if not vcs_url:
         return None
 
     # Parse the VCS URL
     parsed = urlparse(vcs_url)
-    host = parsed.netloc.lower()
-    path = parsed.path.strip("/")
+    host = parsed.netloc.rpartition("@")[2].lower()
+    path = unquote(parsed.path).strip("/")
 
     # Remove .git suffix if present
     if path.endswith(".git"):
         path = path[:-4]
 
     # Map hosts to PURL types
-    purl_type = None
-    if "github.com" in host:
-        purl_type = "github"
-    elif "gitlab.com" in host or "gitlab" in host:
-        purl_type = "gitlab"
-    elif "bitbucket.org" in host:
-        purl_type = "bitbucket"
+    known = {"github.com": "github", "gitlab.com": "gitlab", "bitbucket.org": "bitbucket"}
+    purl_type = next((known[name] for name in known if f".{parsed.hostname}".endswith(f".{name}")), None)
+    qualifiers = None
+    if not purl_type and "gitlab" in host:
+        # Without the host it would name a project on gitlab.com
+        purl_type, qualifiers = "gitlab", {"repository_url": host}
 
-    if purl_type and path:
-        # path should be owner/repo or owner/subgroup/repo (GitLab nested groups)
-        parts = path.split("/")
-        if len(parts) >= 2:
-            # For nested groups, use first part as namespace and last as name
-            namespace = parts[0]
-            name = parts[-1]  # Last component is always the repo name
-            version = truncate_sha(vcs_commit_sha, 7) if vcs_commit_sha else None
-
-            if version:
-                return f"pkg:{purl_type}/{namespace}/{name}@{version}"
-            else:
-                return f"pkg:{purl_type}/{namespace}/{name}"
-
-    return None
+    # path should be owner/repo or owner/subgroup/repo (GitLab nested groups)
+    namespace, _, name = path.rpartition("/")
+    if not purl_type or not namespace:
+        return None
+    version = truncate_sha(vcs_commit_sha, 7) if vcs_commit_sha else None
+    return str(PackageURL(purl_type, namespace, name, version, qualifiers))
 
 
 def _ensure_spdx_main_package_purl(document: Document, augmentation_data: dict[str, Any]) -> None:

@@ -2756,8 +2756,29 @@ class TestPurlConstructionFromVCS:
             "https://gitlab.com/group/subgroup/project",
             "abc1234567890",
         )
-        # Should use first part as namespace, last part as name
-        assert purl == "pkg:gitlab/group/project@abc1234"
+        # Last part is the name, all before it the namespace: a project in another subgroup is another one
+        assert purl == "pkg:gitlab/group/subgroup/project@abc1234"
+
+    @pytest.mark.parametrize(
+        "url, purl",
+        [
+            (
+                "https://gitlab.corp.example/group/sub/proj",
+                "pkg:gitlab/group/sub/proj?repository_url=gitlab.corp.example",
+            ),
+            ("https://gitlab.corp.example:8443/g/p", "pkg:gitlab/g/p?repository_url=gitlab.corp.example:8443"),
+            ("https://www.github.com/Owner/Repo", "pkg:github/owner/repo"),
+            ("https://github.com:443/owner/repo.git/", "pkg:github/owner/repo"),
+            ("https://bitbucket.org/team/my%20repo", "pkg:bitbucket/team/my%20repo"),
+            ("https://notgithub.com/owner/repo", None),
+            ("https://github.com.corp.example/owner/repo", None),
+            ("https://github.com/owner", None),
+        ],
+    )
+    def test_construct_purl_names_the_project_on_its_own_host(self, url, purl):
+        from sbomify_action.augmentation import _construct_purl_from_vcs
+
+        assert _construct_purl_from_vcs(url, None) == purl
 
     def test_construct_purl_from_bitbucket_url(self):
         """Test PURL construction from Bitbucket URL."""
