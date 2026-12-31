@@ -80,7 +80,7 @@ def test_pypi_takes_only_a_commit_that_passed_ci_on_master(tmp_path, answers, pu
     ]
     (tmp_path / "answers").write_text("".join(f"{line}\n" for line in lines))
     result = _run_step(
-        _jobs("pypi.yaml")["build-and-publish-pypi"],
+        _jobs("pypi.yaml")["ci-passed"],
         "Require a green CI run on master",
         tmp_path,
         {"gh": 'echo "$2" >> asked\nsed -n "$(($(wc -l < asked)))p" answers | jq -r "$4"', "sleep": ""},
@@ -95,6 +95,15 @@ def test_pypi_takes_only_a_commit_that_passed_ci_on_master(tmp_path, answers, pu
     path, _, query = asked[0].partition("?")
     assert path == "repos/sbomify/sbomify-action/actions/workflows/sbomify.yaml/runs"
     assert set(query.split("&")) == {"head_sha=abc123", "branch=master", "event=push"}
+
+
+def test_the_pypi_job_starts_only_after_the_ci_check():
+    jobs = _jobs("pypi.yaml")
+    publish, check = jobs["build-and-publish-pypi"], jobs["ci-passed"]
+    assert "ci-passed" in publish["needs"]
+    # always() or the like would start it after a failed check, too
+    assert publish["if"] == check["if"] == "github.event_name == 'release'"
+    assert check["permissions"] == {"actions": "read"}
 
 
 @pytest.mark.skipif(shutil.which("jq") is None, reason="jq is not installed")

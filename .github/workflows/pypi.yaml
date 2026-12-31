@@ -76,34 +76,15 @@ jobs:
   build-and-publish-pypi:
     name: Build and publish to PyPI
     runs-on: ubuntu-latest
-    needs: sbom
+    needs: [sbom, ci-passed]
     if: github.event_name == 'release'
     environment:
       name: pypi
       url: https://pypi.org/p/sbomify-action
     permissions:
       id-token: write  # IMPORTANT: mandatory for trusted publishing and PEP 740 attestations
-      actions: read  # to look up the CI result of this commit
 
     steps:
-      # A version on PyPI can never be replaced, so only publish what was tested
-      - name: Require a green CI run on master
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          # A release is often published while that run is still going, so wait for it.
-          # No answer from GitHub counts as "ask again", never as a pass.
-          for _ in {1..40}; do
-            CI=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/sbomify.yaml/runs?head_sha=${GITHUB_SHA}&branch=master&event=push" \
-              --jq '[.workflow_runs[].conclusion] | if any(. == "success") then "passed" elif any(. == null) then "running" else "failed" end' || true)
-            if [ "${CI}" = passed ]; then exit 0; fi
-            if [ "${CI}" = failed ]; then break; fi
-            echo "The CI/CD Pipeline has no result for ${GITHUB_SHA} yet, asking again in a minute."
-            sleep 60
-          done
-          echo "::error::The CI/CD Pipeline has not passed on master for ${GITHUB_SHA}. Get it green, then re-run this job."
-          exit 1
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -218,3 +199,30 @@ jobs:
           path: sbomify-action.cdx.json
           if-no-files-found: error
           retention-days: 7
+
+  # A version on PyPI can never be replaced, so only publish what was tested. A
+  # job of its own, because it may wait long and needs no right to publish.
+  ci-passed:
+    name: Wait for CI on master
+    runs-on: ubuntu-latest
+    if: github.event_name == 'release'
+    permissions:
+      actions: read
+
+    steps:
+      - name: Require a green CI run on master
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A release is often published while that run is still going, so wait for it.
+          # No answer from GitHub counts as "ask again", never as a pass.
+          for _ in {1..40}; do
+            CI=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/sbomify.yaml/runs?head_sha=${GITHUB_SHA}&branch=master&event=push" \
+              --jq '[.workflow_runs[].conclusion] | if any(. == "success") then "passed" elif any(. == null) then "running" else "failed" end' || true)
+            if [ "${CI}" = passed ]; then exit 0; fi
+            if [ "${CI}" = failed ]; then break; fi
+            echo "The CI/CD Pipeline has no result for ${GITHUB_SHA} yet, asking again in a minute."
+            sleep 60
+          done
+          echo "::error::The CI/CD Pipeline has not passed on master for ${GITHUB_SHA}. Get it green, then re-run this job."
+          exit 1
