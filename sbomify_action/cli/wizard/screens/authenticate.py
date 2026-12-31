@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from concurrent.futures import ThreadPoolExecutor
 
 from textual.app import ComposeResult
@@ -197,7 +198,14 @@ class AuthenticateScreen(WizardScreen):
         input_box = self.query_one("#token", Input)
         if existing:
             input_box.value = existing
-            self._start_auth(existing)
+            if existing == os.environ.get("TOKEN") != os.environ.get("SBOMIFY_TOKEN"):
+                # A common name, so it may hold the token of some other service.
+                self._set_status(
+                    "Filled in from [b]TOKEN[/] in your shell env. Press [b]Enter[/] if it is for sbomify."
+                )
+                self.query_one("#submit", Button).focus()
+            else:
+                self._start_auth(existing)
         else:
             input_box.focus()
 

@@ -9,6 +9,7 @@ visual fidelity checks.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -185,6 +186,36 @@ async def test_escape_from_authenticate_returns_to_discover(tmp_path: Path, monk
         await pilot.press("escape")
         await pilot.pause()
         assert isinstance(app.screen, DiscoverScreen)
+
+
+@pytest.mark.parametrize(
+    ("environment", "waits"),
+    [({"TOKEN": "t"}, True), ({"SBOMIFY_TOKEN": "t"}, False), ({"SBOMIFY_TOKEN": "t", "TOKEN": "other"}, False)],
+)
+async def test_a_token_from_the_common_variable_waits_for_enter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, environment: dict[str, str], waits: bool
+) -> None:
+    """$TOKEN may belong to another service, and it was sent before anyone was asked."""
+    from sbomify_action.cli.wizard.screens.authenticate import AuthenticateScreen
+    from sbomify_action.cli.wizard.screens.product import ProductScreen
+
+    for name in "TOKEN", "SBOMIFY_TOKEN":
+        monkeypatch.delenv(name, raising=False)
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    _stub_discovery(monkeypatch, [])
+    client = _stub_client(monkeypatch)
+    app = WizardApp(replace(_opts(tmp_path), token="t"))
+    async with app.run_test() as pilot:
+        app.push_screen(AuthenticateScreen())
+        await pilot.pause(0.5)
+        assert client.whoami.called is not waits
+        if waits:
+            assert "TOKEN in your shell" in str(app.screen.query_one("#auth-status").render())
+            await pilot.press("enter")
+            await pilot.pause(0.5)
+        client.whoami.assert_called_once()
+        assert isinstance(app.screen, ProductScreen)
 
 
 @pytest.mark.parametrize(
