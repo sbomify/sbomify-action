@@ -444,8 +444,7 @@ class TestAttestationVerification:
         assert (bin_dir / "ourtool").read_bytes() == payload
         # The identity is the point of the check: without pinning the workflow
         # and issuer, any Sigstore-signed artifact at all would pass.
-        assert "--certificate-identity-regexp" in seen["cmd"]
-        identity = seen["cmd"][seen["cmd"].index("--certificate-identity-regexp") + 1]
+        identity = seen["cmd"][seen["cmd"].index("--certificate-identity") + 1]
         # The tools moved repositories; verifying against the old identity
         # would reject every bundle we now publish.
         assert "sbom-tools" in identity and "build" in identity
@@ -1098,6 +1097,31 @@ class TestBundleReleaseFallback:
 
         assert bin_dir.parent.name == f"bundle-syft-{self.PINNED}-{current_arch()}"
         assert runtimes._BUNDLE_RELEASES_API not in fetched
+
+    @pytest.mark.parametrize(
+        ("release", "missing", "ref"),
+        [
+            ("rolling", (), "refs/heads/master"),
+            (PINNED, (), f"refs/tags/{PINNED}"),
+            (PINNED, (f"/{PINNED}/",), "refs/tags/v26.10.3"),  # The fallback, under its own name.
+        ],
+    )
+    def test_the_attestation_has_to_be_for_the_release_that_was_fetched(self, monkeypatch, release, missing, ref):
+        """The names are what sbom-tools signs with: checked against its published attestations."""
+        releases = [self._release(self.PINNED, []), self._release("v26.10.3", self._names())]
+        bundle, _ = self._setup(monkeypatch, releases, missing=missing)
+        checked: list[list[str]] = []
+        monkeypatch.setattr(
+            runtimes.subprocess,
+            "run",
+            lambda cmd, *a, **k: checked.append(cmd) or runtimes.subprocess.CompletedProcess(cmd, 0, "", ""),
+        )
+
+        runtimes.ensure_bundle(runtimes.replace(bundle, release=release))
+
+        assert [cmd[cmd.index("--certificate-identity") + 1] for cmd in checked] == [
+            f"https://github.com/sbomify/sbom-tools/.github/workflows/build.yml@{ref}"
+        ]
 
     def test_a_missing_attestation_also_falls_back(self, monkeypatch):
         names = self._names()

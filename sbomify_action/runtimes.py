@@ -132,6 +132,8 @@ class Asset:
     algorithm: str
     digest: str
     attestation: str | None = None
+    #: The sbom-tools release that the attestation has to be for.
+    release: str = TOOLS_RELEASE
 
 
 @dataclass(frozen=True)
@@ -387,13 +389,7 @@ class _Progress:
             self._bar.stop()
 
 
-#: Who must have signed our own tool builds. The certificate binds the
-#: artifact to a workflow file and a ref, so a binary built by any other
-#: workflow -- or from a fork, or a branch that is not master -- fails.
 _ATTESTATION_OIDC_ISSUER = "https://token.actions.githubusercontent.com"
-_ATTESTATION_IDENTITY = (
-    r"^https://github\.com/sbomify/sbom-tools/\.github/workflows/build\.yml@refs/(heads/master|tags/.+)$"
-)
 #: cosign v3 validates --type against the predicate type.
 #: actions/attest-build-provenance emits https://slsa.dev/provenance/v1,
 #: which cosign aliases to "slsaprovenance1". The --new-bundle-format flag
@@ -408,6 +404,18 @@ _ATTESTATION_TIMEOUT = 60
 #: limit exists to stop an attacker feeding a verifier something enormous,
 #: and 1GiB is comfortably above the largest bundle we publish.
 _ATTESTATION_MAX_BLOB = str(1024 * 1024 * 1024)
+
+
+def _attestation_identity(release: str) -> str:
+    """Who must have signed our own tool builds.
+
+    The certificate binds the artifact to a workflow file and a ref, so a binary
+    built by any other workflow -- or from a fork, or a branch that is not
+    master -- fails. So does a genuine build of another release: a cut release
+    is built from its own tag, and the rolling one from master.
+    """
+    ref = "heads/master" if release == TOOLS_RELEASE else f"tags/{release}"
+    return f"https://github.com/sbomify/sbom-tools/.github/workflows/build.yml@refs/{ref}"
 
 
 def _is_transient(exc: requests.RequestException) -> bool:
@@ -450,12 +458,12 @@ def _with_retries(attempt: Callable[[], _T], what: str) -> _T:
     raise AssertionError("unreachable")  # pragma: no cover
 
 
-def _verify_attestation(artifact: Path, bundle_url: str, label: str) -> None:
+def _verify_attestation(artifact: Path, bundle_url: str, label: str, release: str) -> None:
     """Check that ``artifact`` was built by our own workflow.
 
     The digest pin already proves the bytes are the ones we recorded. This
     proves something the digest cannot: that those bytes came out of
-    build-tools.yml, from this repository, on master or a tag. A digest is
+    the build workflow of sbom-tools, for the release we asked for. A digest is
     only ever as trustworthy as the file it is written in, so an attacker who
     can edit tools.toml can change the URL and the digest together. They
     cannot produce a Sigstore certificate naming our workflow.
@@ -497,8 +505,8 @@ def _verify_attestation(artifact: Path, bundle_url: str, label: str) -> None:
             str(bundle),
             "--type",
             _ATTESTATION_PREDICATE_TYPE,
-            "--certificate-identity-regexp",
-            _ATTESTATION_IDENTITY,
+            "--certificate-identity",
+            _attestation_identity(release),
             "--certificate-oidc-issuer",
             _ATTESTATION_OIDC_ISSUER,
             str(artifact),
@@ -590,7 +598,7 @@ def _download_verified(asset: Asset, dest: Path) -> None:
         )
     if asset.attestation:
         try:
-            _verify_attestation(scratch, asset.attestation, name)
+            _verify_attestation(scratch, asset.attestation, name, asset.release)
         except Exception:
             # Never leave an unverified artifact where a later run could
             # mistake it for a good one.
@@ -960,6 +968,7 @@ def _download_bundle_archive(bundle: Bundle, arch: str, archive: Path) -> None:
         algorithm="none",
         digest="",
         attestation=bundle.attestation_url(arch),
+        release=bundle.release,
     )
     delays = _ROLLING_MISMATCH_DELAYS if bundle.release == TOOLS_RELEASE else ()
     for attempt, delay in enumerate((*delays, None), start=1):
