@@ -129,6 +129,11 @@ def _parse(tag: str) -> tuple[str, str, str] | None:
     return None
 
 
+def _telling_segments(name: str) -> list[str]:
+    """The parts of a name, without the ones every project uses."""
+    return [s for s in re.split(r"[-_@./]", name.lower()) if s and s not in _GENERIC_PREFIXES]
+
+
 def names_another_package(tag: str, repo_name: str | None) -> bool:
     """Whether this tag looks like a release of something other than this repo.
 
@@ -153,9 +158,13 @@ def names_another_package(tag: str, repo_name: str | None) -> bool:
     # The prefix may be several segments -- `rel/release`, `releases/lucene`,
     # `gson-parent`. It names this project only if every segment is either a
     # generic word or the repository itself; one foreign segment is enough to
-    # make the tag someone else's, which is what catches `packages/meta`.
-    segments = [s for s in re.split(r"[-_@./]", prefix) if s]
-    return not all(s.lower() in _GENERIC_PREFIXES or _squash(s) == _squash(repo_name) for s in segments)
+    # make the tag someone else's, which is what catches `packages/meta`. A
+    # repository with a separator in its name, like `s2n-tls`, is all of its
+    # own segments together.
+    segments = _telling_segments(prefix)
+    if "".join(segments) == "".join(_telling_segments(repo_name)):
+        return False
+    return any(_squash(s) != _squash(repo_name) for s in segments)
 
 
 def is_prerelease(version: str | None) -> bool:
