@@ -15,6 +15,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from sbomify_action.tool_manifest import load_tools
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WORKFLOWS = REPO_ROOT / ".github" / "workflows"
 
@@ -172,3 +174,18 @@ def test_every_base_image_is_pinned_by_digest():
     assert [image for image in images if not re.search(r"@sha256:[0-9a-f]{64}$", image)] == []
     # Both Python stages move together, or the venv is built for another interpreter
     assert len({image for image in images if image.startswith("python:")}) == 1
+
+
+def test_the_monthly_check_fails_when_a_newer_cosign_is_out(tmp_path):
+    (tmp_path / "sbomify_action").mkdir()
+    shutil.copy2(REPO_ROOT / "sbomify_action" / "tools.toml", tmp_path / "sbomify_action")
+    job = _jobs("lifecycle-staleness.yaml")["cosign"]
+
+    def check(newest: str) -> subprocess.CompletedProcess:
+        return _run_step(job, "Compare with the newest release", tmp_path, {"gh": f"echo {newest}"})
+
+    pinned = load_tools()["cosign"].version
+    assert check(f"v{pinned}").returncode == 0
+    behind = check("v99.0.0")
+    assert behind.returncode == 1
+    assert f"cosign v99.0.0 is out, sbomify_action/tools.toml pins {pinned}." in behind.stdout

@@ -78,3 +78,24 @@ jobs:
         run: |
           echo "Lifecycle staleness check reported problems (exit ${{ steps.check.outputs.status }})."
           exit 1
+
+  # Dependabot cannot see this pin: a version and two digests in tools.toml
+  cosign:
+    name: Check the cosign pin
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Compare with the newest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PINNED=$(sed -n '/^\[tool.cosign\]/,/^version/s/^version = "\(.*\)"$/\1/p' sbomify_action/tools.toml)
+          LATEST=$(gh release view --repo sigstore/cosign --json tagName --jq .tagName)
+          if [[ "${LATEST}" != "v${PINNED}" ]]; then
+            echo "::error::cosign ${LATEST} is out, sbomify_action/tools.toml pins ${PINNED}. Update the version, both urls and both digests."
+            exit 1
+          fi

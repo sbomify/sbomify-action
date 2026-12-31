@@ -73,7 +73,7 @@ purl = "pkg:github/sbomify/sbom-tools@{release}#sigstore"
 # A literal, because there is no longer a lockfile here to read it from:
 # cosign is pinned in sbomify/sbom-tools like every other tool, and this
 # copy exists only so the bootstrap fetch has a digest to check.
-# bin/check_tool_versions.py watches it for updates.
+# .github/workflows/lifecycle-staleness.yaml watches it for updates.
 version = "3.1.3"
 stage = "runtime"
 purl = "pkg:golang/github.com/sigstore/cosign@v{version}"

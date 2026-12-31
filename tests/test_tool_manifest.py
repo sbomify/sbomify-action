@@ -53,7 +53,7 @@ def test_versions_come_from_native_lockfiles_on_master():
     # trust in a verifier cannot be bootstrapped from an artifact only that
     # verifier can check. Every other tool is pinned in sbomify/sbom-tools
     # now, so there is no lockfile left here to read its version from.
-    # bin/check_tool_versions.py watches it instead.
+    # .github/workflows/lifecycle-staleness.yaml watches it instead.
     #
     # Asserting the exception list rather than a count means adding a tool
     # with a literal version fails here, instead of quietly nudging a number.
