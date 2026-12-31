@@ -17,6 +17,7 @@ from typing import Any, Iterator
 
 import requests
 
+from sbomify_action._runtime.redaction import scrub_secrets
 from sbomify_action.exceptions import APIError, AuthError, ForbiddenError, PlanLimitError
 from sbomify_action.http_client import get_default_headers
 from sbomify_action.logging_config import logger
@@ -83,6 +84,20 @@ VALID_COMPLIANCE_SUBCATEGORIES = frozenset({"nda", "soc2", "iso27001"})
 def connection_failure(error: Exception) -> str:
     """Why a connection failed, such as a certificate or a proxy, without the request around it."""
     return str(getattr(error.args[0] if error.args else None, "reason", None) or error)
+
+
+def http_error(prefix: str, response: requests.Response) -> str:
+    """Format ``prefix [status] - detail`` from a non-2xx response.
+
+    Without a ``detail`` it is the start of the body: a size limit is refused in
+    plain text, and a gateway sends a page or JSON of its own.
+    """
+    try:
+        detail = clean_validation_error(response.json().get("detail"))
+    except (ValueError, AttributeError):
+        detail = None
+    detail = detail or scrub_secrets(" ".join(response.text.split()))[:200]
+    return f"{prefix} [{response.status_code}]" + (f" - {detail}" if detail else "")
 
 
 def clean_validation_error(detail: Any) -> str | None:
@@ -228,13 +243,7 @@ class SbomifyApiClient:
     @staticmethod
     def _build_error(prefix: str, response: requests.Response) -> str:
         """Format ``prefix [status] - detail`` from a non-2xx response."""
-        message = f"{prefix} [{response.status_code}]"
-        body = SbomifyApiClient._safe_json_dict(response)
-        if body is not None:
-            detail = SbomifyApiClient._clean_validation_error(body.get("detail"))
-            if detail:
-                message += f" - {detail}"
-        return message
+        return http_error(prefix, response)
 
     @staticmethod
     def _clean_validation_error(detail: Any) -> str | None:
@@ -996,16 +1005,7 @@ class SbomifyApiClient:
                     logger.info(f"Found existing legacy-named release 'Release {version}' for product {product_id}")
                     return legacy
 
-        err_msg = f"Failed to create release. [{response.status_code}]"
-        body = self._safe_json_dict(response)
-        if body is not None:
-            if "detail" in body:
-                err_msg += f" - {body['detail']}"
-            else:
-                err_msg += f" - {body}"
-        elif response.text:
-            err_msg += f" - Response: {response.text[:500]}"
-        raise APIError(err_msg)
+        raise APIError(self._build_error("Failed to create release.", response))
 
     def tag_sbom_with_release(self, sbom_id: str, release_id: str) -> None:
         """Associate an SBOM with a release. Idempotent on DUPLICATE_ARTIFACT."""
@@ -1034,11 +1034,7 @@ class SbomifyApiClient:
                 logger.info(f"{label} {artifact_id} already tagged with release {release_id}")
                 return
 
-        err_msg = f"Failed to tag {label} with release. [{response.status_code}]"
-        body = self._safe_json_dict(response)
-        if body is not None and "detail" in body:
-            err_msg += f" - {body['detail']}"
-        raise APIError(err_msg)
+        raise APIError(self._build_error(f"Failed to tag {label} with release.", response))
 
     def link_release(self, release_id: str, product_id: str, version: str) -> None:
         """Link another product's release, by product and version, into ``release_id``.
@@ -1056,10 +1052,7 @@ class SbomifyApiClient:
         if response.status_code == 409 and body is not None and body.get("error_code") == "CONFLICT":
             logger.info(f"Release {release_id} already includes {product_id}:{version}")
             return
-        err_msg = f"Failed to include {product_id}:{version} in release. [{response.status_code}]"
-        if body is not None and "detail" in body:
-            err_msg += f" - {body['detail']}"
-        raise APIError(err_msg)
+        raise APIError(self._build_error(f"Failed to include {product_id}:{version} in release.", response))
 
     # ------------------------------------------------------------------
     # OIDC trusted publishing

@@ -27,8 +27,8 @@ from sbomify_action.sbomify_api import (
     VALID_COMPLIANCE_SUBCATEGORIES,
     VALID_DOCUMENT_TYPES,
     SbomifyApiClient,
-    clean_validation_error,
     created_id,
+    http_error,
     no_id_message,
 )
 
@@ -241,19 +241,15 @@ def upload_document(
                 error_code="COMPONENT_NOT_FOUND",
             )
 
-        error_code = None
-        err_msg = f"Failed to upload document. [{response.status_code}]"
-        body = None
         try:
-            body = response.json()
-        except ValueError:
-            body = None
-        if isinstance(body, dict):
-            error_code = body.get("error_code")
-            cleaned = clean_validation_error(body.get("detail"))
-            if cleaned:
-                err_msg += f" - {cleaned}"
-        return DocumentUploadResult(success=False, error_message=err_msg, error_code=error_code)
+            error_code = response.json().get("error_code")
+        except (ValueError, AttributeError):
+            error_code = None
+        return DocumentUploadResult(
+            success=False,
+            error_message=http_error("Failed to upload document.", response),
+            error_code=error_code,
+        )
 
     document_id = created_id(response, "id", "document_id")
     if document_id is None:

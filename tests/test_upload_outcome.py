@@ -162,6 +162,33 @@ def test_an_answer_that_names_the_artifact_is_a_successful_upload(server, dtrack
     assert run(server, **options) == 0
 
 
+@pytest.mark.parametrize(
+    "refused", [SBOM_UPLOAD, DOCUMENT_UPLOAD, "POST /api/v1/releases/rel-1/artifacts"], ids=["sbom", "document", "tag"]
+)
+@pytest.mark.parametrize(
+    ("body", "shown"),
+    [
+        (
+            b"Request body exceeds\n  the limit. Bearer canary",
+            "[400] - Request body exceeds the limit. Bearer [REDACTED]",
+        ),
+        ({"message": "Too large"}, '[400] - {"message": "Too large"}'),
+        (["Too large"], '[400] - ["Too large"]'),
+        ({"detail": "Too large", "more": "x"}, "[400] - Too large"),
+        (b"x" * 201, f"[400] - {'x' * 200}"),
+        (b"", "[400]"),
+    ],
+    ids=["text", "json-of-a-gateway", "a-list", "detail", "long", "empty"],
+)
+def test_the_reason_for_a_refusal_is_shown(server, caplog, refused, body, shown):
+    """A size limit is refused in plain text, and the log said only "[400]"."""
+    options = {"document_file": "report.pdf"} if refused == DOCUMENT_UPLOAD else {"product_releases": RELEASE}
+    server.routes = {SBOM_UPLOAD: answer(201, {"id": "sbom-1"})} | release_routes() | {refused: answer(400, body)}
+
+    assert run(server, enrich=False, **options) == 1
+    assert any(message.endswith(shown) for message in caplog.messages)
+
+
 def test_an_sbom_too_large_for_json_goes_to_dependency_track_as_a_form(server, dtrack, monkeypatch):
     """The server refuses more than 20,000,000 characters of base64."""
     assert len(base64.b64encode(bytes(dependency_track.MAX_JSON_BOM_SIZE))) == 20_000_000
