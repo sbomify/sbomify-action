@@ -136,6 +136,8 @@ class PURLSource:
     Supports: pkg:deb/*, pkg:rpm/*, pkg:apk/* and similar OS packages
     """
 
+    local = True
+
     @property
     def name(self) -> str:
         return "purl"

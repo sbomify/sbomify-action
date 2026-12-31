@@ -70,6 +70,8 @@ class LifecycleSource:
     Supports: Packages matching PACKAGE_LIFECYCLE patterns only
     """
 
+    local = True
+
     @property
     def name(self) -> str:
         return "sbomify-lifecycle-db"

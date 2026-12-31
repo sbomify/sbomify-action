@@ -226,6 +226,9 @@ class SourceRegistry:
     ) -> List[NormalizedMetadata | OutOfTimeError | None]:
         """What a source has on each package, from the persistent cache or by asking it.
 
+        A source that sets ``local`` has its answers from the action itself. They
+        change with its version, and are not stored to outlive it.
+
         A source that sets ``max_parallel`` is asked about that many packages at
         a time. Its answers are used in the order of the packages, whichever
         comes first, so when it is given up on does not depend on their timing.
@@ -236,8 +239,9 @@ class SourceRegistry:
         """
         answers: List[NormalizedMetadata | OutOfTimeError | None] = []
         unknown: deque[int] = deque()
+        local = getattr(source, "local", False)
         for i, purl in enumerate(purls):
-            hit, metadata = cache.get(source.name, purl.to_string())
+            hit, metadata = (False, None) if local else cache.get(source.name, purl.to_string())
             answers.append(metadata)
             if hit:
                 logger.debug(f"Cache hit ({source.name}) for {purl.name}")
@@ -330,7 +334,8 @@ class SourceRegistry:
             if metadata and metadata.repository_url:
                 metadata.repository_url = normalize_vcs_url(metadata.repository_url)
             _failures[source.name] = 0
-            cache.set(source.name, purl.to_string(), metadata)
+            if not getattr(source, "local", False):
+                cache.set(source.name, purl.to_string(), metadata)
             return metadata
         except OutOfTimeError as e:
             return e
