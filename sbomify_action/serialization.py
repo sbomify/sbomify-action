@@ -1233,10 +1233,12 @@ def _is_valid_spdx_license_id(license_id: str) -> bool:
     return _canonical_spdx_license_id(license_id) is not None
 
 
-def _name_instead_of_expression(choice: dict[str, Any]) -> None:
-    """Turn a CycloneDX licence expression into a listed licence of that name."""
+def _list_instead_of_expression(choice: dict[str, Any]) -> None:
+    """Turn a CycloneDX licence expression into a listed licence of that id or else of that name."""
+    expression = choice.pop("expression")
+    spdx_id = _canonical_spdx_license_id(expression)
     choice["license"] = {
-        "name": choice.pop("expression"),
+        **({"id": spdx_id} if spdx_id else {"name": expression}),
         **{key: choice.pop(key) for key in ("bom-ref", "acknowledgement", "licensing", "properties") if key in choice},
     }
 
@@ -1270,7 +1272,7 @@ def sanitize_cyclonedx_licenses(data: dict[str, Any]) -> int:
     defined = license_refs_used_in(data)
 
     def _separate_mixed_license_types(license_choices: list[Any], component: str | None = None) -> int:
-        """List every expression by name where it stands next to a listed licence.
+        """List every expression by id or name where it stands next to a listed licence.
 
         Before 1.7 a component states either a list of licences or one
         expression. Joining them into one expression would need an operator the
@@ -1283,9 +1285,10 @@ def sanitize_cyclonedx_licenses(data: dict[str, Any]) -> int:
             return 0
         for choice in expressions:
             expression = choice["expression"]
-            _name_instead_of_expression(choice)
-            logger.debug("Listing license expression by name for %s: %r", component or "unknown", expression)
-            tracker.record_license_sanitized(expression, f"name:{expression}", component=component)
+            _list_instead_of_expression(choice)
+            [listed_by] = choice["license"].keys() & {"id", "name"}
+            logger.debug("Listing license expression by %s for %s: %r", listed_by, component or "unknown", expression)
+            tracker.record_license_sanitized(expression, f"{listed_by}:{expression}", component=component)
         return len(expressions)
 
     def _sanitize_license_choices(
@@ -1369,7 +1372,7 @@ def sanitize_cyclonedx_licenses(data: dict[str, Any]) -> int:
                     if sanitized_expr in defined and not details:
                         # Nothing in it is an SPDX licence, so it is the name of one
                         # licence, and a listed licence has room for a name.
-                        _name_instead_of_expression(choice)
+                        _list_instead_of_expression(choice)
                         sanitized_expr = f"name:{expression}"
                     else:
                         choice["expression"] = sanitized_expr

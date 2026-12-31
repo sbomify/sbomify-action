@@ -2352,7 +2352,7 @@ class TestSanitizeCycloneDXLicenses:
     def test_two_expressions_are_listed_too(self):
         data = {"components": [{"name": "pkg", "licenses": [{"expression": "MIT OR ISC"}, {"expression": "Zlib"}]}]}
         sanitize_cyclonedx_licenses(data)
-        assert data["components"][0]["licenses"] == [{"license": {"name": "MIT OR ISC"}}, {"license": {"name": "Zlib"}}]
+        assert data["components"][0]["licenses"] == [{"license": {"name": "MIT OR ISC"}}, {"license": {"id": "Zlib"}}]
 
     def test_mixed_licenses_stay_as_they_are_in_1_7(self):
         """1.7 allows an expression next to a listed licence."""

@@ -416,11 +416,9 @@ def test_configured_spdx_licences_are_alternatives(tmp_path):
 
 
 @pytest.mark.parametrize("override", [False, True])
-@pytest.mark.parametrize(
-    "theirs", [[{"license": {"id": "Zlib", "url": "https://zlib.test"}}], [{"expression": "Zlib", "bom-ref": "z"}]]
-)
-def test_configured_licences_do_not_push_out_the_ones_the_document_states(theirs, override, tmp_path):
+def test_configured_licences_do_not_push_out_the_ones_the_document_lists(override, tmp_path):
     path = tmp_path / "sbom.json"
+    theirs = [{"license": {"id": "Zlib", "url": "https://zlib.test"}}]
 
     first = _augment(path, _app(licenses=theirs), ["Apache-2.0", "MIT"], override)["metadata"]["licenses"]
     again = _augment(path, _app(licenses=first), ["Apache-2.0", "MIT"], override)["metadata"]["licenses"]
@@ -428,10 +426,26 @@ def test_configured_licences_do_not_push_out_the_ones_the_document_states(theirs
     if override:
         assert first == [{"expression": "Apache-2.0 OR MIT"}]
     else:
-        listed = theirs if "license" in theirs[0] else [{"license": {"name": "Zlib", "bom-ref": "z"}}]
-        assert len(first) == 2
-        assert all(licence in first for licence in [*listed, {"license": {"name": "Apache-2.0 OR MIT"}}])
+        assert first == [*theirs, {"license": {"name": "Apache-2.0 OR MIT"}}]
     assert again == first
+
+
+@pytest.mark.parametrize("version", ["1.4", "1.6", "1.7"])
+@pytest.mark.parametrize("configured", [["BSD-3-Clause"], ["BSD-3-Clause", "ISC"], ["GPLv2+ AND MIT"], [ACME]])
+@pytest.mark.parametrize("expression", ["MIT OR Apache-2.0", "Apache-2.0"])
+def test_an_expression_of_the_document_stays_unless_it_is_to_be_replaced(
+    expression, configured, version, tmp_path, caplog
+):
+    path = tmp_path / "sbom.json"
+    theirs = [{"expression": expression}]
+
+    kept = _augment(path, _app(version, licenses=theirs), configured)["metadata"]
+    assert kept["licenses"] == theirs
+    assert "properties" not in kept
+    assert "OVERRIDE_SBOM_METADATA" in caplog.text
+
+    replaced = _augment(path, _app(version, licenses=theirs), configured, override=True)["metadata"]
+    assert theirs[0] not in replaced["licenses"]
 
 
 @pytest.mark.parametrize("version", ["2.2", "2.3"])

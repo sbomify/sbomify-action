@@ -438,33 +438,40 @@ def _add_licenses_to_cyclonedx(bom: Bom, licenses: list[Any], override_sbom_meta
     room for a text and a URL. So custom licenses make it a list, unless there is
     an expression among the licenses. Then it is one expression, and what it refers
     to is written as properties.
+
+    An expression in the document says how its licenses combine. It stays the only
+    statement unless it is to be replaced, as in SPDX.
     """
     has_expression = any(isinstance(lic, str) and any(op in lic for op in SPDX_LOGICAL_OPERATORS) for lic in licenses)
     all_spdx = all(isinstance(lic, str) and _canonical_spdx_license_id(lic) for lic in licenses)
+    refs: LicenseRefs = {}
     added: list[Any]
     if has_expression or (all_spdx and len(licenses) > 1):
         expression, extracted = _convert_backend_licenses_to_spdx_expression(licenses)
+        refs = license_refs(extracted)
         added = [LicenseExpression(value=expression)]
-        for name, value in license_ref_properties(license_refs(extracted)).items():
-            bom.metadata.properties.add(Property(name=name, value=value))
     else:
         added = [license_obj for lic in licenses if (license_obj := _process_license_data(lic))]
 
     if added and override_sbom_metadata:
         bom.metadata.licenses.clear()
     added = [lic for lic in added if lic not in bom.metadata.licenses]
+    if not added:
+        return
+    if stated := next((lic.value for lic in bom.metadata.licenses if isinstance(lic, LicenseExpression)), None):
+        logger.warning(
+            f"The SBOM states its license as {stated!r}, so the configured licenses were not added. "
+            "Set OVERRIDE_SBOM_METADATA to replace it"
+        )
+        return
+    for name, value in license_ref_properties(refs).items():
+        bom.metadata.properties.add(Property(name=name, value=value))
     for license_obj in added:
         value = license_obj.value if isinstance(license_obj, LicenseExpression) else license_obj.id or license_obj.name
         get_audit_trail().record_license_added(value)
-    if added and bom.metadata.licenses:
-        # What the document states stays, and an expression cannot stand next to it.
-        added = [
-            DisjunctiveLicense(name=lic.value, bom_ref=lic.bom_ref, acknowledgement=lic.acknowledgement)
-            if isinstance(lic, LicenseExpression)
-            else lic
-            for lic in [*bom.metadata.licenses, *added]
-        ]
-        bom.metadata.licenses.clear()
+    if bom.metadata.licenses:
+        # An expression cannot stand next to the ones the document lists.
+        added = [DisjunctiveLicense(name=lic.value) if isinstance(lic, LicenseExpression) else lic for lic in added]
     bom.metadata.licenses.update(added)
 
 
