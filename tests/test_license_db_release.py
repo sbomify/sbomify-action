@@ -11,7 +11,7 @@ import io
 import json
 import os
 from collections.abc import Iterator
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import requests
@@ -103,6 +103,32 @@ def test_falls_back_to_sbomify_action_releases(tmp_path):
 
     assert db == DB
     assert session.urls == [_sbom_tools_url(tools_release()), mod.GITHUB_RELEASES_API, legacy]
+
+
+@pytest.mark.parametrize("token", ["GITHUB_TOKEN", "GH_TOKEN"])
+@pytest.mark.parametrize(
+    "api_url, sent",
+    [
+        (None, True),
+        ("", True),
+        ("https://api.github.com", True),
+        ("https://api.github.com/", True),
+        ("https://github.corp.example/api/v3", False),
+        ("https://api.github.com.corp.example", False),
+    ],
+)
+def test_the_releases_are_listed_with_a_token_of_github_only(token, api_url, sent, tmp_path, monkeypatch):
+    for name in ("GITHUB_TOKEN", "GH_TOKEN", "GITHUB_API_URL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(token, "ghs_example")
+    if api_url is not None:
+        monkeypatch.setenv("GITHUB_API_URL", api_url)
+    session = Mock()
+    session.get.return_value = _Resp(payload=[])
+
+    assert mod.LicenseDBSource(cache_dir=tmp_path)._get_release_assets(session) == {}
+
+    assert ("Authorization" in session.get.call_args.kwargs["headers"]) is sent
 
 
 # --- a release that cannot be reached -------------------------------------

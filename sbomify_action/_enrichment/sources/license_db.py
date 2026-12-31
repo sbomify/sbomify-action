@@ -73,8 +73,12 @@ def _github_auth_headers() -> Dict[str, str]:
     sources -- which is why it surfaces as a flaky integration test rather than
     an error. An authenticated call gets 5000/hour.
 
-    No token is required: without one the behaviour is exactly as before.
+    No token is required: without one the behaviour is exactly as before. The
+    token of a job on another server, GitHub Enterprise or Gitea, is that
+    server's and not for this one.
     """
+    if os.environ.get("GITHUB_API_URL", "").rstrip("/") not in ("", "https://api.github.com"):
+        return {}
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
     return {"Authorization": f"Bearer {token}"} if token else {}
 
