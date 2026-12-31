@@ -36,6 +36,7 @@ from packageurl import PackageURL
 from sbomify_action.logging_config import logger
 from sbomify_action.tool_manifest import tools_release
 
+from ..exceptions import TransientSourceError
 from ..metadata import NormalizedMetadata
 
 # Where the license databases are published, under the sbom-tools release tag.
@@ -52,7 +53,7 @@ MAX_RELEASES_TO_CHECK = 5
 
 # Default timeout for downloads
 DEFAULT_TIMEOUT = 30
-DOWNLOAD_TIMEOUT = 120
+DOWNLOAD_TIMEOUT = (10, 120)
 
 # Cache directory (XDG compliant)
 DEFAULT_CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "sbomify" / "license-db"
@@ -117,8 +118,12 @@ SUPPORTED_DISTROS: Dict[str, Dict[str, Any]] = {
 }
 
 # In-memory cache of loaded databases
-# Key: (distro, version) -> Dict of PURL -> license data
+# Key: (distro, version) -> Dict of PURL -> license data, empty if none is published
 _db_cache: Dict[Tuple[str, str], Dict[str, Any]] = {}
+
+# Databases that could not be downloaded. Every package of an image asks for the
+# same one, so it is tried once in a run and not once for each package.
+_db_failures: Dict[Tuple[str, str], str] = {}
 
 # Cache for release assets across multiple releases
 # Key: filename -> download_url (from the first release that has it)
@@ -131,6 +136,7 @@ _db_lock = threading.Lock()
 def clear_cache() -> None:
     """Clear the license database cache."""
     _db_cache.clear()
+    _db_failures.clear()
     global _release_assets_cache
     _release_assets_cache = None
 
@@ -420,7 +426,10 @@ class LicenseDBSource:
             session: requests.Session
 
         Returns:
-            Loaded database dict or None
+            Loaded database dict, or None if none is published
+
+        Raises:
+            TransientSourceError: If it could not be downloaded, now or earlier in this run
         """
         cache_key = (distro, version)
 
@@ -433,6 +442,8 @@ class LicenseDBSource:
             # Double-check cache after acquiring lock (another thread may have loaded it)
             if cache_key in _db_cache:
                 return _db_cache[cache_key]
+            if cache_key in _db_failures:
+                raise TransientSourceError(_db_failures[cache_key])
 
             # Check local file cache
             cache_file = self._cache_dir / f"{distro}-{version}.json.gz"
@@ -447,7 +458,11 @@ class LicenseDBSource:
                     cache_file.unlink(missing_ok=True)
 
             # Try to download from GitHub Releases
-            downloaded_db = self._download_from_release(distro, version, session)
+            try:
+                downloaded_db = self._download_from_release(distro, version, session)
+            except TransientSourceError as e:
+                _db_failures[cache_key] = str(e)
+                raise
             if downloaded_db:
                 _db_cache[cache_key] = downloaded_db
                 # Save to local cache
@@ -459,6 +474,7 @@ class LicenseDBSource:
                 return downloaded_db
 
             logger.debug(f"No license database available for {distro}-{version}")
+            _db_cache[cache_key] = {}
             return None
 
     def _load_from_file(self, path: Path) -> Dict[str, Any]:
@@ -483,28 +499,31 @@ class LicenseDBSource:
             session: requests.Session
 
         Returns:
-            Loaded database dict or None
+            Loaded database dict, or None if neither release has one
+
+        Raises:
+            TransientSourceError: If that could not be found out, or the download failed
         """
         filename = f"{distro}-{version}.json.gz"
 
         # A direct download, not an API call, so it is not rate limited.
-        db = self._download_asset(f"{SBOM_TOOLS_DOWNLOAD}/{tools_release()}/{filename}", session)
-        if db:
-            return db
+        failure: Optional[TransientSourceError] = None
+        try:
+            db = self._download_asset(f"{SBOM_TOOLS_DOWNLOAD}/{tools_release()}/{filename}", session)
+            if db:
+                return db
+        except TransientSourceError as e:
+            logger.warning(f"Failed to download license database: {e}")
+            failure = e
 
-        # Get assets from recent releases
-        assets = self._get_release_assets(session)
-        if not assets:
-            logger.debug("No license database assets found in any recent release")
-            return None
-
-        # Check if our file exists in any release
-        download_url = assets.get(filename)
-        if not download_url:
-            logger.debug(f"License database not found in recent releases: {filename}")
-            return None
-
-        return self._download_asset(download_url, session)
+        # Check if our file exists in any recent release
+        download_url = self._get_release_assets(session).get(filename)
+        if download_url:
+            return self._download_asset(download_url, session)
+        logger.debug(f"License database not found in recent releases: {filename}")
+        if failure:
+            raise failure
+        return None
 
     def _get_release_assets(self, session: requests.Session) -> Dict[str, str]:
         """
@@ -516,6 +535,9 @@ class LicenseDBSource:
 
         Returns:
             Dict mapping filename -> download_url
+
+        Raises:
+            TransientSourceError: If the releases could not be listed
         """
         global _release_assets_cache
         if _release_assets_cache is not None:
@@ -561,18 +583,15 @@ class LicenseDBSource:
         except requests.exceptions.HTTPError as e:
             if e.response is not None and e.response.status_code == 404:
                 logger.debug("No releases found yet")
-            else:
-                logger.warning(f"Failed to fetch releases: {e}")
-            _release_assets_cache = {}
-            return {}
+                _release_assets_cache = {}
+                return {}
+            raise TransientSourceError(f"Failed to fetch releases: {e}") from None
 
         except Exception as e:
-            logger.warning(f"Failed to fetch releases: {e}")
-            _release_assets_cache = {}
-            return {}
+            raise TransientSourceError(f"Failed to fetch releases: {e}") from None
 
     def _download_asset(self, url: str, session: requests.Session) -> Optional[Dict[str, Any]]:
-        """Download and parse a release asset."""
+        """Download and parse a release asset. None if there is no such asset."""
         try:
             logger.info(f"Downloading license database: {url}")
             response = session.get(url, timeout=DOWNLOAD_TIMEOUT)
@@ -587,8 +606,7 @@ class LicenseDBSource:
                 return result
 
         except Exception as e:
-            logger.warning(f"Failed to download license database: {e}")
-            return None
+            raise TransientSourceError(f"License database not downloaded: {e}") from None
 
     def _build_arch_agnostic_index(self, db: Dict[str, Any]) -> Dict[Tuple[str, str, str, str], list[Any]]:
         """
