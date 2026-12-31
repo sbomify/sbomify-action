@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import subprocess
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -90,3 +91,26 @@ def test_publish_jobs_take_one_filled_sbom_and_nothing_else_from_the_artifact(tm
     sbom.unlink()
     sbom.mkdir()
     assert take() != 0, "a directory where the SBOM should be"
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(shutil.which("uv") is None, reason="uv is not available to build a wheel")
+@pytest.mark.parametrize("generated", [True, False], ids=["release build", "any other build"])
+def test_a_wheel_carries_the_generated_sbom_or_none(tmp_path, generated):
+    source = tmp_path / "source"
+    source.mkdir()
+    for name in ("pyproject.toml", "README.md", "LICENSE", "uv.lock", "hatch_build.py"):
+        shutil.copy2(REPO_ROOT / name, source)
+    for name in ("sbomify_action", "scripts"):
+        shutil.copytree(REPO_ROOT / name, source / name, ignore=shutil.ignore_patterns("__pycache__"))
+    sbom = json.dumps({"components": [{"name": "click"}]})
+    if generated:
+        (source / "sbomify-action.cdx.json").write_text(sbom)
+
+    # Both, as the Dockerfile does: the wheel is then built from the sdist
+    built = subprocess.run(["uv", "build", "--out-dir", tmp_path / "dist"], cwd=source, capture_output=True, text=True)
+    assert built.returncode == 0, built.stderr
+
+    with zipfile.ZipFile(next((tmp_path / "dist").glob("*.whl"))) as wheel:
+        found = {Path(name).name: wheel.read(name).decode() for name in wheel.namelist() if "/sboms/" in name}
+    assert found == ({"sbomify-action.cdx.json": sbom} if generated else {})

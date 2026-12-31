@@ -83,7 +83,6 @@ core-metadata-version = "2.3"
 [tool.hatch.build.targets.wheel]
 packages = ["sbomify_action"]
 core-metadata-version = "2.3"
-sbom-files = ["sbomify-action.cdx.json"]
 
 [tool.hatch.build]
 include = [
@@ -100,7 +99,7 @@ exclude = ["sbomify_action/tools.toml"]
 path = "hatch_build.py"
 
 [build-system]
-requires = ["hatchling>=1.28.0"]
+requires = ["hatchling>=1.29.0"]
 build-backend = "hatchling.build"
 
 [tool.pytest.ini_options]
