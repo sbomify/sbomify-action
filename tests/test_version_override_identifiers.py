@@ -151,3 +151,9 @@ def test_an_image_digest_is_not_a_version_to_override(before, after, document, o
         # The standalone override has never touched the PURL of an SPDX 3 package.
         after = before
     assert purl == after
+
+
+@pytest.mark.parametrize("override", [_override, _augment_file])
+@pytest.mark.parametrize("purl", ["pkg:pypi/shop", "pkg:github/acme/shop"])
+def test_a_purl_without_a_version_gets_the_one_of_its_spdx_package(purl, override, tmp_path):
+    assert _purl_and_version(override(_spdx2_image(purl), "2.0.0", tmp_path)) == (f"{purl}@2.0.0", "2.0.0")

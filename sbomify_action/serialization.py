@@ -231,11 +231,11 @@ def purl_at_version(purl: PackageURL, version: str) -> PackageURL:
 
     The version of an image PURL is the digest of the image. That is the whole
     identity of the thing described, and a release version in its place names an
-    image that does not exist. A PURL that states no version does not gain one,
-    for the same reason: an image PURL without a digest would then appear to
-    have one. The release version has a field of its own in every format.
+    image that does not exist. An image PURL without a digest does not gain a
+    version, because it would then appear to have one. The release version has a
+    field of its own in every format.
     """
-    if not purl.version or _DIGEST_PATTERN.fullmatch(purl.version):
+    if _DIGEST_PATTERN.fullmatch(purl.version or "") or (not purl.version and purl.type in ("docker", "oci")):
         return purl
     return PackageURL(**{**purl._asdict(), "version": version})
 
