@@ -1,6 +1,5 @@
 """pub.dev data source for Dart package metadata."""
 
-import json
 from typing import Any, Dict, List, Optional
 
 import requests
@@ -8,11 +7,10 @@ from packageurl import PackageURL
 
 from sbomify_action.logging_config import logger
 
-from ..exceptions import TransientSourceError
 from ..license_utils import normalize_license_list
 from ..metadata import NormalizedMetadata
 from ..sanitization import normalize_vcs_url
-from ..utils import parse_author_string
+from ..utils import get_json, parse_author_string
 from .purl import PURL_TYPE_TO_SUPPLIER
 
 PUBDEV_API_BASE = "https://pub.dev/api/packages"
@@ -71,33 +69,19 @@ class PubDevSource:
             logger.debug(f"Cache hit (pub.dev): {purl.name}")
             return _cache[cache_key]
 
-        try:
-            url = f"{PUBDEV_API_BASE}/{purl.name}"
-            logger.debug(f"Fetching pub.dev metadata for: {purl.name}")
-            response = session.get(url, timeout=DEFAULT_TIMEOUT)
+        url = f"{PUBDEV_API_BASE}/{purl.name}"
+        logger.debug(f"Fetching pub.dev metadata for: {purl.name}")
+        data = get_json(session, url, self.name, timeout=DEFAULT_TIMEOUT)
 
-            metadata = None
-            if response.status_code == 200:
-                metadata = self._normalize_response(purl.name, response.json())
-            elif response.status_code == 404:
-                logger.debug(f"Package not found on pub.dev: {purl.name}")
-            else:
-                logger.warning(f"Failed to fetch pub.dev metadata for {purl.name}: HTTP {response.status_code}")
+        metadata = None
+        if data is None:
+            logger.debug(f"Package not found on pub.dev: {purl.name}")
+        else:
+            metadata = self._normalize_response(purl.name, data)
 
-            # Cache result
-            _cache[cache_key] = metadata
-            return metadata
-
-        except requests.exceptions.Timeout:
-            logger.warning(f"Timeout fetching pub.dev metadata for {purl.name}")
-            raise TransientSourceError(f"Timeout from {self.name}") from None
-        except requests.exceptions.RequestException as e:
-            logger.warning(f"Error fetching pub.dev metadata for {purl.name}: {e}")
-            raise TransientSourceError(f"RequestException from {self.name}") from None
-        except json.JSONDecodeError as e:
-            logger.warning(f"JSON decode error for pub.dev {purl.name}: {e}")
-            _cache[cache_key] = None
-            return None
+        # Cache result
+        _cache[cache_key] = metadata
+        return metadata
 
     def _normalize_response(self, package_name: str, data: Dict[str, Any]) -> Optional[NormalizedMetadata]:
         """

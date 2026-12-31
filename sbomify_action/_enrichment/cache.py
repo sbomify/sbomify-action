@@ -50,7 +50,8 @@ DEFAULT_MISS_TTL_SECONDS = 24 * 3600  # 1 day
 # differently, or answers normalized the old way live on for a month. An older
 # build that shares the directory keeps to its own file.
 #   2: licenses keep the operator between them, and full texts their own id.
-_FILE_NAME = "metadata-2.sqlite"
+#   3: "no metadata" is something the source said, not a failure to ask it.
+_FILE_NAME = "metadata-3.sqlite"
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS entries (

@@ -206,6 +206,7 @@ class PyPISource:
                     logger.warning(
                         f"Transient PyPI error on latest fallback for {purl.name}: HTTP {response.status_code}"
                     )
+                    raise TransientSourceError(f"HTTP {response.status_code} from {self.name}")
                 return metadata
 
             metadata = None
@@ -227,6 +228,9 @@ class PyPISource:
                     f"Transient PyPI error for {purl.name}@{purl.version or 'latest'}: "
                     f"HTTP {response.status_code} (not caching — later components will retry)"
                 )
+                # Returning None here would reach the registry as "PyPI has
+                # no such package" and be stored as a miss.
+                raise TransientSourceError(f"HTTP {response.status_code} from {self.name}")
             return metadata
 
         except requests.exceptions.Timeout:
@@ -246,15 +250,10 @@ class PyPISource:
             )
             raise TransientSourceError(f"RequestException from {self.name}") from None
         except json.JSONDecodeError as e:
-            # Malformed response is almost always a deterministic
-            # upstream issue (HTML error page, corrupt encoding) — cache
-            # None so we don't re-hit it N times in the same run.
-            logger.warning(
-                f"JSON decode error for PyPI {purl.name}@{purl.version or 'latest'}: {e} "
-                f"(caching None to avoid repeated failures)"
-            )
-            _cache[cache_key] = None
-            return None
+            # An HTML error page or a corrupt encoding says nothing about the
+            # package either.
+            logger.warning(f"JSON decode error for PyPI {purl.name}@{purl.version or 'latest'}: {e}")
+            raise TransientSourceError(f"Unreadable answer from {self.name}") from None
 
     def _normalize_response(self, package_name: str, data: Dict[str, Any]) -> NormalizedMetadata:
         """

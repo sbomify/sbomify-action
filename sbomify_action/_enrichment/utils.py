@@ -1,9 +1,46 @@
 """Shared utilities for enrichment sources."""
 
-from typing import Optional, Tuple
+from typing import Any, Optional, Tuple
 from urllib.parse import urlencode
 
+import requests
 from packageurl import PackageURL
+
+from .exceptions import TransientSourceError
+
+
+def get_json(session: requests.Session, url: str, source: str, **kwargs: Any) -> Any:
+    """What a source answers about one package, or None if it has no such package.
+
+    A 404 and a 200 with a JSON document in it are answers. Anything else is a
+    failure to get one and is raised, because the registry stores what a source
+    returns: a failure returned as None would be "no metadata" for a day.
+
+    Args:
+        session: Session to ask with
+        url: Where to ask
+        source: Name of the source, for the message
+        **kwargs: Passed to ``session.get``
+
+    Raises:
+        TransientSourceError: If there was no answer
+    """
+    try:
+        response = session.get(url, **kwargs)
+        if response.status_code == 404:
+            return None
+        data = response.json() if response.status_code == 200 else None
+    except requests.exceptions.Timeout:
+        raise TransientSourceError(f"Timeout from {source}") from None
+    except (requests.exceptions.RequestException, ValueError) as e:
+        raise TransientSourceError(f"{type(e).__name__} from {source}") from None
+    if response.status_code == 429:
+        raise TransientSourceError(f"HTTP 429 (rate limit) from {source}")
+    if response.status_code != 200:
+        raise TransientSourceError(f"HTTP {response.status_code} from {source}")
+    if not isinstance(data, (dict, list)):
+        raise TransientSourceError(f"Unreadable answer from {source}")
+    return data
 
 
 def purl_to_string(purl: PackageURL) -> str:

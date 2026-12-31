@@ -28,10 +28,11 @@ def isolated_cache(tmp_path, monkeypatch):
     cache.close()
 
 
-def test_answers_an_older_build_normalized_are_not_read():
-    """They have lost the operator between the licences, and would be used for a month."""
+@pytest.mark.parametrize("name", ["metadata.sqlite", "metadata-2.sqlite"])
+def test_answers_an_older_build_stored_are_not_read(name):
+    """They have lost the operator between the licences, or are failures stored as "no metadata"."""
     cache.cache_dir().mkdir(parents=True)
-    with closing(sqlite3.connect(cache.cache_dir() / "metadata.sqlite")) as conn:
+    with closing(sqlite3.connect(cache.cache_dir() / name)) as conn:
         conn.execute(cache._SCHEMA)
         payload = cache._serialize(NormalizedMetadata(licenses=["GPL-2.0-only", "MIT"]))
         conn.execute("INSERT INTO entries VALUES (?, ?, ?, ?)", ("deps.dev", "pkg:pypi/lib@1", payload, time.time()))

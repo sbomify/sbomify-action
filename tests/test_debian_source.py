@@ -215,9 +215,8 @@ class TestDebianSourceFetch:
         mock_response.json.side_effect = json.JSONDecodeError("Invalid JSON", "", 0)
         mock_session.get.return_value = mock_response
 
-        metadata = source.fetch(purl, mock_session)
-
-        assert metadata is None
+        with pytest.raises(TransientSourceError):
+            source.fetch(purl, mock_session)
 
 
 class TestDebianSourceCaching:

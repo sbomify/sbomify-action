@@ -183,9 +183,8 @@ class TestCratesIOSourceFetch:
         mock_response.status_code = 500
         mock_session.get.return_value = mock_response
 
-        metadata = source.fetch(purl, mock_session)
-
-        assert metadata is None
+        with pytest.raises(TransientSourceError):
+            source.fetch(purl, mock_session)
 
     def test_fetch_timeout(self, mock_session):
         """Test handling of timeout."""
@@ -217,9 +216,8 @@ class TestCratesIOSourceFetch:
         mock_response.json.side_effect = json.JSONDecodeError("Invalid JSON", "", 0)
         mock_session.get.return_value = mock_response
 
-        metadata = source.fetch(purl, mock_session)
-
-        assert metadata is None
+        with pytest.raises(TransientSourceError):
+            source.fetch(purl, mock_session)
 
 
 class TestCratesIOSourceLicenseParsing:

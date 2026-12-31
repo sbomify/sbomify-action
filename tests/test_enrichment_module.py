@@ -1012,9 +1012,8 @@ class TestPyPISource:
         transient.status_code = 503
         mock_session.get.side_effect = [versioned, transient]
 
-        metadata = source.fetch(purl, mock_session)
-
-        assert metadata is None
+        with pytest.raises(TransientSourceError):
+            source.fetch(purl, mock_session)
         assert f"pypi:foo{pypi_module._LATEST_CACHE_SUFFIX}" not in pypi_module._cache, (
             "transient 5xx must not be cached — retries can still succeed later"
         )
@@ -1044,9 +1043,8 @@ class TestPyPISource:
         failed.status_code = status_code
         mock_session.get.return_value = failed
 
-        metadata = source.fetch(purl, mock_session)
-
-        assert metadata is None
+        with pytest.raises(TransientSourceError):
+            source.fetch(purl, mock_session)
         assert "pypi:foo:1.0" not in pypi_module._cache, (
             f"transient HTTP {status_code} on the primary URL must not be cached"
         )
@@ -2192,7 +2190,7 @@ class TestCacheAndAPIBehavior:
 
         assert metadata is None
 
-    def test_api_429_rate_limit(self, mock_session, caplog):
+    def test_api_429_rate_limit(self, mock_session):
         """Test handling of rate limit responses."""
         source = RepologySource()
         purl = PackageURL.from_string("pkg:deb/debian/bash@5.2")
@@ -2201,9 +2199,8 @@ class TestCacheAndAPIBehavior:
         mock_response.status_code = 429
         mock_session.get.return_value = mock_response
 
-        with pytest.raises(TransientSourceError):
+        with pytest.raises(TransientSourceError, match="rate limit"):
             source.fetch(purl, mock_session)
-        assert "rate limit" in caplog.text.lower()
 
     def test_api_timeout(self, mock_session):
         """Test handling of API timeouts."""
