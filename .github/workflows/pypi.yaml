@@ -77,8 +77,20 @@ jobs:
       url: https://pypi.org/p/sbomify-action
     permissions:
       id-token: write  # IMPORTANT: mandatory for trusted publishing and PEP 740 attestations
+      actions: read  # to look up the CI result of this commit
 
     steps:
+      # A version on PyPI can never be replaced, so only publish what was tested
+      - name: Require a green CI run on master
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/sbomify.yaml/runs?head_sha=${GITHUB_SHA}&branch=master&event=push&status=success" \
+            --jq '.total_count > 0' | grep -qx true || {
+              echo "::error::The CI/CD Pipeline has not passed on master for ${GITHUB_SHA}. Wait for it or fix it, then re-run this job."
+              exit 1
+            }
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
