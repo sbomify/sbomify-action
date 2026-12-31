@@ -1,4 +1,5 @@
 import atexit
+import codecs
 import json
 import logging
 import os
@@ -2509,7 +2510,11 @@ def run_pipeline(config: Config) -> None:
                             f"BOM_TYPE='{config.bom_type}' requires {accepted}, but the file "
                             f"content is {FORMAT}; it would be re-serialized and break the verbatim upload."
                         )
-                shutil.copy(FILE, step_1_file)
+                if config.bom_type and config.bom_type != "sbom":
+                    shutil.copy(FILE, step_1_file)
+                else:
+                    # Windows tools put a byte order mark first. No later step reads past one.
+                    Path(step_1_file).write_bytes(Path(FILE).read_bytes().removeprefix(codecs.BOM_UTF8))
 
                 # Sanitize SPDX licenses in input SBOMs (e.g. RPM-style "GPLv2+", "ASL 2.0")
                 # so that downstream steps can parse the file with spdx_tools
