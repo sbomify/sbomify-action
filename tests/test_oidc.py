@@ -435,6 +435,24 @@ class TestObtainAudienceDefault(unittest.TestCase):
             )
         self.assertEqual(mock_get.call_args.kwargs["params"]["audience"], "stage.sbomify.com")
 
+    def test_the_audience_of_production_is_reported_for_any_other_server(self):
+        for url, audience, warns in (
+            ("https://sbomify.example.com", "sbomify.com", True),
+            ("https://sbomify.example.com", "other.example.com", False),
+            ("https://sbomify.example.com", None, False),
+            ("https://app.sbomify.com", "sbomify.com", False),
+            ("https://app.sbomify.com", None, False),
+        ):
+            with (
+                self.subTest(url=url, audience=audience),
+                patch.dict("os.environ", _gha_env(), clear=True),
+                patch("sbomify_action.oidc.requests.get", return_value=Mock(ok=True, json=lambda: {"value": "jwt"})),
+                patch("sbomify_action.oidc.exchange_for_sbomify_token", return_value=("t", 900)),
+                patch("sbomify_action.oidc.logger") as mock_logger,
+            ):
+                self.assertEqual(obtain_sbomify_token_via_oidc("comp-x", url, audience), "t")
+                self.assertIs(mock_logger.warning.called, warns)
+
 
 if __name__ == "__main__":
     unittest.main()
