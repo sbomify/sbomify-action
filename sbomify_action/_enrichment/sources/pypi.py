@@ -203,7 +203,7 @@ class PyPISource:
                 else:
                     # Transient failure (5xx / rate limit). Do NOT cache:
                     # a retry on a later component may succeed.
-                    logger.warning(
+                    logger.debug(
                         f"Transient PyPI error on latest fallback for {purl.name}: HTTP {response.status_code}"
                     )
                     raise TransientSourceError(f"HTTP {response.status_code} from {self.name}")
@@ -224,9 +224,9 @@ class PyPISource:
                 # a retry on a later component may succeed once PyPI
                 # recovers. Include package + HTTP status so ops logs
                 # show what to correlate against PyPI status pages.
-                logger.warning(
+                logger.debug(
                     f"Transient PyPI error for {purl.name}@{purl.version or 'latest'}: "
-                    f"HTTP {response.status_code} (not caching — later components will retry)"
+                    f"HTTP {response.status_code} (not cached)"
                 )
                 # Returning None here would reach the registry as "PyPI has
                 # no such package" and be stored as a miss.
@@ -236,23 +236,14 @@ class PyPISource:
         except requests.exceptions.Timeout:
             # Timeout is always transient — network / slow-server.
             # Do not cache so a later component can re-try.
-            logger.warning(
-                f"Timeout fetching PyPI metadata for {purl.name}@{purl.version or 'latest'} "
-                f"(not caching — later components will retry)"
-            )
             raise TransientSourceError(f"Timeout from {self.name}") from None
         except requests.exceptions.RequestException as e:
             # Network-layer exceptions (ConnectionError, SSLError,
             # TooManyRedirects, etc.) are almost always transient.
-            logger.warning(
-                f"Network error fetching PyPI metadata for {purl.name}@{purl.version or 'latest'}: "
-                f"{e.__class__.__name__}: {e} (not caching — later components will retry)"
-            )
-            raise TransientSourceError(f"RequestException from {self.name}") from None
-        except json.JSONDecodeError as e:
+            raise TransientSourceError(f"{type(e).__name__} from {self.name}") from None
+        except json.JSONDecodeError:
             # An HTML error page or a corrupt encoding says nothing about the
             # package either.
-            logger.warning(f"JSON decode error for PyPI {purl.name}@{purl.version or 'latest'}: {e}")
             raise TransientSourceError(f"Unreadable answer from {self.name}") from None
 
     def _normalize_response(self, package_name: str, data: Dict[str, Any]) -> NormalizedMetadata:

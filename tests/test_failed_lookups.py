@@ -91,6 +91,22 @@ def test_an_error_page_is_not_stored(source, purl):
 
 
 @each_source
+@pytest.mark.parametrize(
+    ("answer", "reason"),
+    [
+        (requests.exceptions.Timeout(), "Timeout"),
+        (requests.exceptions.ConnectionError(), "ConnectionError"),
+        (_response(503), "HTTP 503"),
+    ],
+    ids=["timeout", "connection", "503"],
+)
+def test_a_failed_lookup_gives_one_warning_that_says_why(source, purl, answer, reason, caplog):
+    _ask(source, purl, answer)
+    warnings = [record.message for record in caplog.records if record.levelname == "WARNING"]
+    assert warnings == [f"Transient failure from {source().name} for lib: {reason} from {source().name} (not cached)"]
+
+
+@each_source
 def test_a_package_the_source_does_not_have_is_stored(source, purl):
     """Two answers: some sources ask for the latest version when there is none of the one asked for."""
     assert _ask(source, purl, _response(404), _response(404)) == (True, None)
