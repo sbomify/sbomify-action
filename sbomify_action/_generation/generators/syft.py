@@ -131,7 +131,8 @@ _IMAGE_SCHEMES = frozenset(
 
 def _only_images(docker_image: str) -> list[str]:
     """The arguments that keep syft to images. A prefix is not read next to ``--from``."""
-    return [] if docker_image.partition(":")[0].strip().lower() in _IMAGE_SCHEMES else ["--from", "image,registry"]
+    prefix, colon, _ = docker_image.partition(":")
+    return [] if colon and prefix.strip().lower() in _IMAGE_SCHEMES else ["--from", "image,registry"]
 
 
 #: Lock files syft will only read as part of a directory, never on their own.
