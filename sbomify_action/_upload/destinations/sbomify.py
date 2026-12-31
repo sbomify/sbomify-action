@@ -206,6 +206,8 @@ class SbomifyDestination:
                         error_code=error_code,
                         validated=validated,
                         validation_error=validation_error,
+                        # The try that got the 503 may be the one that stored it.
+                        metadata={"after_503": any(r.status_code == 503 for r in response.history)},
                     )
             except (ValueError, json.JSONDecodeError):
                 pass

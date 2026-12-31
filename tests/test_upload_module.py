@@ -445,6 +445,7 @@ class TestSbomifyDestination(unittest.TestCase):
                 "error_code": "DUPLICATE_ARTIFACT",
             }
             mock_response.headers = {}
+            mock_response.history = []
             mock_client = Mock()
             mock_client.upload_sbom.return_value = mock_response
             mock_client_cls.return_value = mock_client
@@ -478,6 +479,7 @@ class TestSbomifyDestination(unittest.TestCase):
                 "error_code": "DUPLICATE_ARTIFACT",
             }
             mock_response.headers = {}
+            mock_response.history = []
             mock_client = Mock()
             mock_client.upload_sbom.return_value = mock_response
             mock_client_cls.return_value = mock_client

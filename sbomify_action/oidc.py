@@ -26,7 +26,6 @@ work — otherwise the exchange returns 403.
 """
 
 import re
-import time
 from urllib.parse import urlparse
 
 import requests
@@ -36,11 +35,11 @@ from ._runtime.redaction import scrub_secrets as _scrub_secrets
 from .exceptions import OIDCBindingMissingError, OIDCExchangeError
 from .http_client import get_default_headers
 from .logging_config import logger
+from .sbomify_api import send_with_busy_retry
 
 DEFAULT_OIDC_AUDIENCE = "sbomify.com"
 SBOMIFY_PRODUCTION_API = "https://app.sbomify.com"
 EXCHANGE_TIMEOUT = 30
-EXCHANGE_RETRY_DELAY_SECONDS = 2
 
 #: A provider slug is one path segment: lowercase letters, digits, hyphens.
 #: Anything else -- a slash, a dot-dot, an encoded separator -- would move the
@@ -49,7 +48,6 @@ _PROVIDER_SLUG_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
 
 __all__ = [
     "DEFAULT_OIDC_AUDIENCE",
-    "EXCHANGE_RETRY_DELAY_SECONDS",
     "EXCHANGE_TIMEOUT",
     "SBOMIFY_PRODUCTION_API",
     "default_audience_for",
@@ -161,20 +159,13 @@ def exchange_for_sbomify_token(
     headers = get_default_headers(token=oidc_jwt, content_type="application/json")
     request_body = {"component_id": component_id}
 
+    # 503 typically means the backend couldn't fetch GitHub's JWKS (rare, transient).
     try:
-        response = requests.post(url, headers=headers, json=request_body, timeout=EXCHANGE_TIMEOUT)
+        response = send_with_busy_retry(
+            lambda: requests.post(url, headers=headers, json=request_body, timeout=EXCHANGE_TIMEOUT)
+        )
     except requests.RequestException as exc:
         raise OIDCExchangeError(f"Failed to reach sbomify OIDC exchange endpoint: {exc}") from exc
-
-    # 503 typically means the backend couldn't fetch GitHub's JWKS (rare, transient).
-    # Retry once after a short delay before giving up.
-    if response.status_code == 503:
-        logger.warning("sbomify OIDC exchange returned 503; retrying once")
-        time.sleep(EXCHANGE_RETRY_DELAY_SECONDS)
-        try:
-            response = requests.post(url, headers=headers, json=request_body, timeout=EXCHANGE_TIMEOUT)
-        except requests.RequestException as exc:
-            raise OIDCExchangeError(f"Failed to reach sbomify OIDC exchange endpoint on retry: {exc}") from exc
 
     if response.status_code == 200:
         try:
