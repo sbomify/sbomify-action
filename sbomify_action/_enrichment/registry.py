@@ -247,6 +247,7 @@ class SourceRegistry:
         # Each package that is being asked about, and how many failures there were before.
         asked: deque[tuple[int, int, Callable[[], Optional[NormalizedMetadata]]]] = deque()
         failed: set[int] = set()
+        unanswered: dict[str, list[str]] = {}
         shown = time.monotonic()
         with ThreadPoolExecutor(most) as pool:
             while True:
@@ -263,6 +264,11 @@ class SourceRegistry:
                 i, before, answer = asked.popleft()
                 try:
                     answers[i] = self._answer(source, purls[i], answer)
+                except UnansweredError as e:
+                    # Coordinates nobody examined yet used to count as failures, and
+                    # five of them in a row cost a run the whole source.
+                    _failures[source.name] = 0
+                    unanswered.setdefault(str(e), []).append(purls[i].name)
                 except TransientSourceError as e:
                     throttled = isinstance(e, ThrottledError)
                     if throttled:
@@ -285,6 +291,9 @@ class SourceRegistry:
                     shown = time.monotonic()
                     logger.info(f"  {source.name}: {total - len(unknown) - len(asked)}/{total} packages looked up...")
 
+        for reason, names in unanswered.items():
+            others = f" and {len(names) - 1} other package(s)" if len(names) > 1 else ""
+            logger.warning(f"No answer from {source.name} for {names[0]}{others}: {reason} (not cached)")
         if unknown:
             logger.warning(
                 f"{source.name} is skipped for the rest of this run after {FAILURE_LIMIT} failures in a row: "
@@ -298,7 +307,7 @@ class SourceRegistry:
         """Take the answer about one package and store it.
 
         Raises:
-            TransientSourceError: If there is none and the source is worth asking again
+            TransientSourceError: If there is none
         """
         try:
             # Persistent cache sits here rather than in each source: this is
@@ -323,11 +332,6 @@ class SourceRegistry:
             return metadata
         except OutOfTimeError as e:
             return e
-        except UnansweredError as e:
-            # Coordinates nobody examined yet used to count as failures, and
-            # five of them in a row cost a run the whole source.
-            _failures[source.name] = 0
-            logger.warning(f"No answer from {source.name} for {purl.name}: {e} (not cached)")
         except TransientSourceError:
             raise
         except Exception as e:

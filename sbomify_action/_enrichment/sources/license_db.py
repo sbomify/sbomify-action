@@ -36,8 +36,9 @@ from packageurl import PackageURL
 from sbomify_action.logging_config import logger
 from sbomify_action.tool_manifest import tools_release
 
-from ..exceptions import TransientSourceError
+from ..exceptions import OutOfTimeError, TransientSourceError, UnansweredError
 from ..metadata import NormalizedMetadata
+from ..session import pause_after
 
 # Where the license databases are published, under the sbom-tools release tag.
 SBOM_TOOLS_DOWNLOAD = "https://github.com/sbomify/sbom-tools/releases/download"
@@ -52,8 +53,11 @@ GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases"
 MAX_RELEASES_TO_CHECK = 5
 
 # Default timeout for downloads
-DEFAULT_TIMEOUT = 30
+DEFAULT_TIMEOUT = (10, 30)
 DOWNLOAD_TIMEOUT = (10, 120)
+
+# How often to try to get a database. All packages of an image depend on it.
+DOWNLOAD_ATTEMPTS = 3
 
 # Cache directory (XDG compliant)
 DEFAULT_CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "sbomify" / "license-db"
@@ -122,7 +126,7 @@ SUPPORTED_DISTROS: Dict[str, Dict[str, Any]] = {
 _db_cache: Dict[Tuple[str, str], Dict[str, Any]] = {}
 
 # Databases that could not be downloaded. Every package of an image asks for the
-# same one, so it is tried once in a run and not once for each package.
+# same one, so it is given up once in a run and not once for each package.
 _db_failures: Dict[Tuple[str, str], TransientSourceError] = {}
 
 # Cache for release assets across multiple releases
@@ -429,7 +433,8 @@ class LicenseDBSource:
             Loaded database dict, or None if none is published
 
         Raises:
-            TransientSourceError: If it could not be downloaded, now or earlier in this run
+            UnansweredError: If it could not be downloaded, now or earlier in this run. The
+                source is still worth asking about packages of another distribution
         """
         cache_key = (distro, version)
 
@@ -458,11 +463,20 @@ class LicenseDBSource:
                     cache_file.unlink(missing_ok=True)
 
             # Try to download from GitHub Releases
-            try:
-                downloaded_db = self._download_from_release(distro, version, session)
-            except TransientSourceError as e:
-                _db_failures[cache_key] = e
-                raise
+            failures = 0
+            while True:
+                try:
+                    downloaded_db = self._download_from_release(distro, version, session)
+                    break
+                except OutOfTimeError as e:
+                    _db_failures[cache_key] = e
+                    raise
+                except TransientSourceError as e:
+                    failures += 1
+                    if failures == DOWNLOAD_ATTEMPTS:
+                        _db_failures[cache_key] = UnansweredError(str(e))
+                        raise _db_failures[cache_key] from None
+                pause_after(failures)
             if downloaded_db:
                 _db_cache[cache_key] = downloaded_db
                 # Save to local cache

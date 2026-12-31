@@ -10,6 +10,7 @@ import gzip
 import io
 import json
 import os
+from collections.abc import Iterator
 from unittest.mock import patch
 
 import pytest
@@ -108,10 +109,12 @@ def test_falls_back_to_sbomify_action_releases(tmp_path):
 
 
 class _FailingSession(_Session):
-    """Answers with an exception where the route is one."""
+    """Answers with an exception where the route is one, and with one after the other where it has several."""
 
     def get(self, url, **kwargs):
         response = super().get(url, **kwargs)
+        if isinstance(response, Iterator):
+            response = next(response)
         if isinstance(response, Exception):
             raise response
         return response
@@ -142,16 +145,44 @@ def ask(tmp_path, monkeypatch):
     [requests.exceptions.ConnectTimeout(), _Resp(503), _Resp(content=b"<html>")],
     ids=["timeout", "503", "page"],
 )
-def test_a_failed_download_is_tried_once_and_not_stored(ask, failure):
+def test_a_failed_download_is_given_up_once_in_a_run_and_not_stored(ask, failure):
     urls, stored = ask({_sbom_tools_url(tools_release()): failure})
-    assert urls == [_sbom_tools_url(tools_release()), mod.GITHUB_RELEASES_API]
+    assert urls == [_sbom_tools_url(tools_release()), mod.GITHUB_RELEASES_API] * mod.DOWNLOAD_ATTEMPTS
     assert stored == [(False, None)] * 3
 
 
-def test_releases_that_cannot_be_listed_are_asked_once_and_not_stored(ask):
+def test_releases_that_cannot_be_listed_are_given_up_once_in_a_run_and_not_stored(ask):
     urls, stored = ask({mod.GITHUB_RELEASES_API: _Resp(403)})
-    assert urls == [_sbom_tools_url(tools_release()), mod.GITHUB_RELEASES_API]
+    assert urls == [_sbom_tools_url(tools_release()), mod.GITHUB_RELEASES_API] * mod.DOWNLOAD_ATTEMPTS
     assert stored == [(False, None)] * 3
+
+
+def test_a_hiccup_does_not_cost_the_image_its_licences(ask):
+    """The list of releases is asked for a moment after the download failed, so the same hiccup hits both."""
+    database = {
+        "packages": {f"pkg:apk/alpine/lib{i}@1?distro=3.20": {"name": f"lib{i}", "spdx": "MIT"} for i in (0, 2)}
+    }
+    download = iter([requests.exceptions.ConnectionError(), _Resp(content=_gz(database))])
+    urls, stored = ask({_sbom_tools_url(tools_release()): download, mod.GITHUB_RELEASES_API: _Resp(403)})
+    assert urls == [_sbom_tools_url(tools_release()), mod.GITHUB_RELEASES_API, _sbom_tools_url(tools_release())]
+    assert [metadata and metadata.licenses for _, metadata in stored] == [["MIT"], None, ["MIT"]]
+
+
+def test_a_database_that_cannot_be_had_does_not_switch_off_the_others(tmp_path, caplog):
+    """The one of the second distribution is on disk and needs no request."""
+    with gzip.open(tmp_path / "ubuntu-24.04.json.gz", "wt") as f:
+        json.dump({"packages": {f"pkg:deb/ubuntu/u{i}@1": {"name": f"u{i}", "spdx": "MIT"} for i in range(10)}}, f)
+    registry = SourceRegistry()
+    registry.register(mod.LicenseDBSource(cache_dir=tmp_path))
+    purls = [f"pkg:apk/alpine/a{i}@1?distro=3.20" for i in range(6)]
+    purls += [f"pkg:deb/ubuntu/u{i}@1?distro=ubuntu-24.04" for i in range(10)]
+    session = _FailingSession({_sbom_tools_url(tools_release()): _Resp(503), mod.GITHUB_RELEASES_API: _Resp(403)})
+    found = registry.fetch_all([PackageURL.from_string(purl) for purl in purls], session)
+
+    assert [bool(metadata) for metadata in found] == [False] * 6 + [True] * 10
+    # One line for all of them.
+    assert caplog.text.count("No answer from license-db") == 1
+    assert "No answer from license-db for a0 and 5 other package(s)" in caplog.text
 
 
 def test_a_database_nobody_publishes_is_an_answer(ask):
