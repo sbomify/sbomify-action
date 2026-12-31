@@ -947,12 +947,13 @@ def _fallback_release(bundle: Bundle, arch: str) -> str | None:
         return None
 
     # Newest first. Only releases older than the pin are candidates: falling
-    # forward would run a toolchain this action was never tested against. The
-    # rolling pre-release is not in the cut sequence, so with it pinned every
-    # cut release is older.
-    tags = [r.get("tag_name") for r in releases]
-    candidates = releases[tags.index(bundle.release) + 1 :] if bundle.release in tags else releases
-    for release in candidates:
+    # forward would run a toolchain this action was never tested against, and a
+    # pin that is not listed is older than all of these. The rolling
+    # pre-release is newer than any of them, wherever it is listed.
+    if bundle.release != TOOLS_RELEASE:
+        tags = [r.get("tag_name") for r in releases]
+        releases = releases[tags.index(bundle.release) + 1 :] if bundle.release in tags else []
+    for release in releases:
         if release.get("draft") or release.get("prerelease"):
             continue
         uploaded = {a.get("name") for a in release.get("assets") or [] if a.get("state", "uploaded") == "uploaded"}

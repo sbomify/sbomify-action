@@ -1130,6 +1130,27 @@ class TestBundleReleaseFallback:
 
         assert runtimes.ensure_bundle(bundle).parent.name == f"bundle-syft-v26.10.3-{current_arch()}"
 
+    def test_a_pin_older_than_the_listing_does_not_fall_forward(self, monkeypatch):
+        """Only the newest releases are listed, so one that is not among them is older."""
+        bundle, _ = self._setup(monkeypatch, [self._release("v26.12.0", self._names())])
+
+        with pytest.raises(SBOMGenerationError, match="404"):
+            runtimes.ensure_bundle(bundle)
+
+    def test_the_rolling_release_falls_back_to_the_newest_cut_release(self, monkeypatch):
+        """GitHub lists it at the date of the commit it was first tagged on, below newer releases."""
+        names = self._names()
+        releases = [
+            self._release("v26.12.0", names),
+            self._release("rolling", [], prerelease=True),
+            self._release("v26.10.3", names),
+        ]
+        bundle, _ = self._setup(monkeypatch, releases, missing=("/rolling/",))
+
+        bin_dir = runtimes.ensure_bundle(runtimes.replace(bundle, release="rolling"))
+
+        assert bin_dir.parent.name == f"bundle-syft-v26.12.0-{current_arch()}"
+
     def test_the_original_404_is_raised_when_no_release_has_the_bundle(self, monkeypatch):
         bundle, _ = self._setup(monkeypatch, [self._release(self.PINNED, [])])
 
