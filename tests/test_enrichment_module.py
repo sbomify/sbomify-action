@@ -3118,67 +3118,6 @@ class TestClearlyDefinedSource:
 
         assert metadata is None
 
-    def test_circuit_breaker_stops_asking_a_broken_service(self, mock_session):
-        """After a run of transient failures the source stops being consulted."""
-        from sbomify_action._enrichment.exceptions import TransientSourceError
-        from sbomify_action._enrichment.sources.clearlydefined import (
-            TRANSIENT_FAILURE_LIMIT,
-            ClearlyDefinedSource,
-            clear_cache,
-        )
-
-        clear_cache()
-        source = ClearlyDefinedSource()
-
-        error_response = Mock()
-        error_response.status_code = 503
-        mock_session.get.return_value = error_response
-
-        for i in range(TRANSIENT_FAILURE_LIMIT):
-            with pytest.raises(TransientSourceError):
-                source.fetch(PackageURL.from_string(f"pkg:pypi/pkg-{i}@1.0"), mock_session)
-        assert mock_session.get.call_count == TRANSIENT_FAILURE_LIMIT
-
-        # Breaker is open: further packages cost no requests at all, and still
-        # raise rather than return None, so nothing is persisted as a miss.
-        for i in range(10):
-            with pytest.raises(TransientSourceError):
-                source.fetch(PackageURL.from_string(f"pkg:pypi/later-{i}@1.0"), mock_session)
-        assert mock_session.get.call_count == TRANSIENT_FAILURE_LIMIT
-
-        clear_cache()  # re-arms for the next run
-        mock_session.get.return_value = Mock(status_code=404)
-        source.fetch(PackageURL.from_string("pkg:pypi/after-reset@1.0"), mock_session)
-        assert mock_session.get.call_count == TRANSIENT_FAILURE_LIMIT + 1
-
-    def test_a_definite_answer_clears_the_failure_streak(self, mock_session):
-        """Intermittent failures must not accumulate into an open circuit."""
-        from sbomify_action._enrichment.exceptions import TransientSourceError
-        from sbomify_action._enrichment.sources.clearlydefined import (
-            TRANSIENT_FAILURE_LIMIT,
-            ClearlyDefinedSource,
-            clear_cache,
-        )
-
-        clear_cache()
-        source = ClearlyDefinedSource()
-
-        error_response = Mock()
-        error_response.status_code = 503
-        ok_response = Mock()
-        ok_response.status_code = 404
-
-        for i in range(TRANSIENT_FAILURE_LIMIT * 3):
-            # Fail a few times, then get an answer, repeatedly.
-            failing = i % (TRANSIENT_FAILURE_LIMIT - 1) != 0
-            mock_session.get.return_value = error_response if failing else ok_response
-            try:
-                source.fetch(PackageURL.from_string(f"pkg:pypi/pkg-{i}@1.0"), mock_session)
-            except TransientSourceError:
-                pass
-
-        assert mock_session.get.call_count == TRANSIENT_FAILURE_LIMIT * 3
-
     @pytest.mark.parametrize("status", [429, 500, 502, 503, 504])
     def test_transient_error_is_not_cached(self, mock_session, status):
         """Throttling and upstream failures must not be remembered as 'no metadata'.

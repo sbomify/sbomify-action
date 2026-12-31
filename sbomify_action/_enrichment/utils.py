@@ -6,7 +6,7 @@ from urllib.parse import urlencode
 import requests
 from packageurl import PackageURL
 
-from .exceptions import TransientSourceError
+from .exceptions import TransientSourceError, UnansweredError
 
 
 def get_json(session: requests.Session, url: str, source: str, **kwargs: Any) -> Any:
@@ -23,7 +23,8 @@ def get_json(session: requests.Session, url: str, source: str, **kwargs: Any) ->
         **kwargs: Passed to ``session.get``
 
     Raises:
-        TransientSourceError: If there was no answer
+        UnansweredError: If the source did not understand this one question
+        TransientSourceError: If there was no answer for another reason
     """
     try:
         response = session.get(url, **kwargs)
@@ -36,6 +37,8 @@ def get_json(session: requests.Session, url: str, source: str, **kwargs: Any) ->
         raise TransientSourceError(f"{type(e).__name__} from {source}") from None
     if response.status_code == 429:
         raise TransientSourceError(f"HTTP 429 (rate limit) from {source}")
+    if response.status_code in (400, 422):
+        raise UnansweredError(f"HTTP {response.status_code} from {source}")
     if response.status_code != 200:
         raise TransientSourceError(f"HTTP {response.status_code} from {source}")
     if not isinstance(data, (dict, list)):

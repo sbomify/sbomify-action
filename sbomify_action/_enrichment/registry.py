@@ -1,5 +1,6 @@
 """Source registry for managing data source plugins."""
 
+from collections import Counter
 from typing import Any, Dict, List, Optional
 
 import requests
@@ -8,13 +9,27 @@ from packageurl import PackageURL
 from sbomify_action.logging_config import logger
 
 from . import cache
-from .exceptions import TransientSourceError
+from .exceptions import TransientSourceError, UnansweredError
 from .metadata import NormalizedMetadata
 from .protocol import DataSource
 
 #: Fields the early-stop treats as the point of enrichment. A source that can
 #: fill none of the ones still missing is not worth a network round trip.
 _CORE_FIELDS = ("description", "licenses", "supplier")
+
+#: Failures in a row before a source is not asked again. A service that is down
+#: costs a timeout for each package otherwise, a cold one up to half a minute.
+#: What is skipped is not stored, so the next run asks for it.
+FAILURE_LIMIT = 5
+
+# Failures in a row of each source. They last as long as the process and not the
+# registry: a Yocto build makes a registry for every package it enriches.
+_failures: Counter[str] = Counter()
+
+
+def clear_failures() -> None:
+    """Ask every source again, whatever it did before."""
+    _failures.clear()
 
 
 def _still_missing(result: Optional[NormalizedMetadata]) -> set[str]:
@@ -160,8 +175,11 @@ class SourceRegistry:
                 hit, metadata = cache.get(source.name, cache_key)
                 if hit:
                     logger.debug(f"Cache hit ({source.name}) for {purl.name}")
+                elif _failures[source.name] >= FAILURE_LIMIT:
+                    continue
                 else:
                     metadata = source.fetch(purl, session)
+                    _failures[source.name] = 0
                     cache.set(source.name, cache_key, metadata)
 
                 if metadata and metadata.has_data():
@@ -175,12 +193,25 @@ class SourceRegistry:
                         # First result wins
                         break
 
+            except UnansweredError as e:
+                # Any answer shows that the source works, so an earlier run of
+                # failures ends with it. Coordinates nobody examined yet used to
+                # count, and five of them in a row cost a run the whole source.
+                _failures[source.name] = 0
+                logger.warning(f"No answer from {source.name} for {purl.name}: {e} (not cached)")
+                continue
             except TransientSourceError as e:
                 # Deliberately not cached. A timeout or a 429 says nothing
                 # about the package, and persisting it as a miss would
                 # suppress this package's enrichment on every run until the
                 # entry expired.
                 logger.warning(f"Transient failure from {source.name} for {purl.name}: {e} (not cached)")
+                _failures[source.name] += 1
+                if _failures[source.name] == FAILURE_LIMIT:
+                    logger.warning(
+                        f"Skipping {source.name} for the rest of this run after {FAILURE_LIMIT} failures in a row. "
+                        f"Other enrichment sources are unaffected."
+                    )
                 continue
             except Exception as e:
                 logger.warning(f"Error fetching from {source.name} for {purl.name}: {e}")

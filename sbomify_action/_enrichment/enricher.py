@@ -18,7 +18,7 @@ from sbomify_action.http_client import USER_AGENT
 from sbomify_action.logging_config import logger
 
 from .metadata import NormalizedMetadata
-from .registry import SourceRegistry
+from .registry import SourceRegistry, clear_failures
 from .sources import (
     ClearlyDefinedSource,
     ConanSource,
@@ -259,7 +259,7 @@ class Enricher:
 
 
 def clear_all_caches() -> None:
-    """Clear all data source caches."""
+    """Clear all data source caches, and what is remembered of failures."""
     from .sources.clearlydefined import clear_cache as clear_clearlydefined
     from .sources.conan import clear_cache as clear_conan
     from .sources.cratesio import clear_cache as clear_cratesio
@@ -272,6 +272,7 @@ def clear_all_caches() -> None:
     from .sources.pypi import clear_cache as clear_pypi
     from .sources.repology import clear_cache as clear_repology
 
+    clear_failures()
     clear_license_db()
     clear_lifecycle()
     clear_pypi()

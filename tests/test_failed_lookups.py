@@ -13,7 +13,8 @@ from packageurl import PackageURL
 
 from sbomify_action._enrichment import cache
 from sbomify_action._enrichment.enricher import clear_all_caches
-from sbomify_action._enrichment.registry import SourceRegistry
+from sbomify_action._enrichment.metadata import NormalizedMetadata
+from sbomify_action._enrichment.registry import FAILURE_LIMIT, SourceRegistry
 from sbomify_action._enrichment.sources import (
     ClearlyDefinedSource,
     CratesIOSource,
@@ -104,3 +105,30 @@ def test_only_a_missing_package_is_stored_of_the_errors_debian_puts_in_the_body(
     assert _ask(DebianSource, "pkg:deb/debian/lib@1", _response(body={"error": 500})) == (False, None)
     missing = _response(body={"error": 404})
     assert _ask(DebianSource, "pkg:deb/debian/lib@1", missing, missing) == (True, None)
+
+
+@each_source
+def test_a_source_that_is_down_is_not_asked_about_every_package(source, purl, caplog):
+    """Each package costs a timeout. A new registry does not start over: a Yocto build makes one for each package."""
+    package = PackageURL.from_string(purl)
+    packages = [package._replace(name=f"lib{i}") for i in range(FAILURE_LIMIT * 2)]
+    session = Mock(spec=requests.Session)
+    session.get.side_effect = requests.exceptions.Timeout()
+    for package in packages:
+        registry = SourceRegistry()
+        registry.register(source())
+        registry.fetch_metadata(package, session)
+
+    assert session.get.call_count == FAILURE_LIMIT
+    assert caplog.text.count(f"Skipping {source().name} for the rest of this run") == 1
+    assert [cache.get(source().name, package.to_string()) for package in packages] == [(False, None)] * len(packages)
+
+
+def test_a_source_that_is_down_still_gives_what_is_stored():
+    package = PackageURL.from_string("pkg:npm/lib@1")
+    cache.set("deps.dev", package.to_string(), NormalizedMetadata(licenses=["MIT"], source="deps.dev"))
+    for i in range(FAILURE_LIMIT):
+        _ask(DepsDevSource, f"pkg:npm/other{i}@1", _response(503))
+    registry = SourceRegistry()
+    registry.register(DepsDevSource())
+    assert registry.fetch_metadata(package, Mock(spec=requests.Session)).licenses == ["MIT"]

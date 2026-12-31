@@ -20,3 +20,10 @@ class TransientSourceError(Exception):
     Raised in place of returning None, so the registry's existing
     continue-to-the-next-source behaviour is unchanged.
     """
+
+
+class UnansweredError(TransientSourceError):
+    """A source that works had nothing definite to say about this package.
+
+    Not stored either, but no reason to stop asking the source about others.
+    """
