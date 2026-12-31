@@ -58,7 +58,6 @@ from spdx_tools.spdx.model import (  # type: ignore[attr-defined]
     ExtractedLicensingInfo,
     Package,
 )
-from spdx_tools.spdx.parser.jsonlikedict.license_expression_parser import LicenseExpressionParser
 
 # Import augmentation plugin architecture
 from ._augmentation import create_default_registry
@@ -81,6 +80,7 @@ from .serialization import (
     link_root_dependencies,
     load_cyclonedx_bom,
     load_spdx_document,
+    parse_license_expression,
     purl_at_version,
     sanitize_dependency_graph,
     sanitize_license_expression,
@@ -1270,14 +1270,13 @@ def augment_spdx_sbom(
             )
 
         # Apply to main package only (dependencies have their own licenses)
-        if main_package is not None:
+        if main_package is not None and not is_unset(spdx_license_expression):
             # Set license_declared with the SPDX expression
             # Use license_declared as this represents what the package declares in its metadata
             if is_unset(main_package.license_declared) or override_sbom_metadata:
                 # Parse the SPDX expression string into a proper Expression object
-                license_parser = LicenseExpressionParser()
                 try:
-                    parsed_expression = license_parser.parse_license_expression(spdx_license_expression)
+                    parsed_expression = parse_license_expression(spdx_license_expression)
                     main_package.license_declared = parsed_expression
                     logger.info(f"Set package license_declared: {spdx_license_expression}")
                 except Exception as e:

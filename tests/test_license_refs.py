@@ -11,9 +11,15 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from license_expression import get_spdx_licensing
 
 from sbomify_action.augmentation import augment_sbom_from_file
-from sbomify_action.serialization import load_cyclonedx_bom, sanitize_cyclonedx_licenses, sanitize_spdx_licenses
+from sbomify_action.serialization import (
+    _is_valid_spdx_license_id,
+    load_cyclonedx_bom,
+    sanitize_cyclonedx_licenses,
+    sanitize_spdx_licenses,
+)
 from sbomify_action.spdx3 import parse_spdx3_file, write_spdx3_file
 from sbomify_action.validation import validate_sbom_data
 
@@ -160,6 +166,48 @@ def test_a_reference_nobody_explains_is_not_explained_by_a_licence_of_that_name(
     assert both == f"LicenseRef-Acme AND {ours}"
 
 
+#: What the parser that comes with the library takes for another name of a licence it knows.
+ALIASES = sorted({alias for symbol in get_spdx_licensing().known_symbols.values() for alias in symbol.aliases})
+ALIASED_REFERENCES = [alias for alias in ALIASES if alias.startswith("LicenseRef-")]
+
+
+@SPDX
+def test_a_licence_is_not_taken_for_another_one_of_a_similar_name(make, stated_in, version):
+    assert {"LicenseRef-Apache", "LicenseRef-Commercial", "LicenseRef-LICENSE"} <= set(ALIASED_REFERENCES)
+    names = [reference.removeprefix("LicenseRef-") for reference in ALIASED_REFERENCES] + ["GPL", "BSD-2"]
+    names = [name for name in names if not _is_valid_spdx_license_id(name)]
+    document = make(*names, *(f"{name} AND MIT" for name in names))
+
+    sanitize_spdx_licenses(document)
+
+    references, texts = stated_in(document)
+    alone, combined = references[: len(names)], references[len(names) :]
+    assert [texts[reference] for reference in alone] == names
+    assert combined == [f"{reference} AND MIT" for reference in alone]
+
+
+@SPDX
+def test_a_reference_keeps_its_name_next_to_a_repaired_licence(make, stated_in, version):
+    document = make(*(f"{reference} AND Acme" for reference in ALIASED_REFERENCES))
+
+    sanitize_spdx_licenses(document)
+
+    assert stated_in(document) == (
+        [f"{reference} AND LicenseRef-Acme" for reference in ALIASED_REFERENCES],
+        {"LicenseRef-Acme": "Acme"},
+    )
+
+
+@SPDX
+@pytest.mark.parametrize("expression", ["Apache-2.0+ OR MIT", "GPL-2.0+", "AGPL-3.0+", "Net-SNMP", "Buddy AND MIT"])
+def test_what_spdx_knows_is_no_reference(expression, make, stated_in, version):
+    """Licences that are newer than the list of the library, and "or later", which it does not read."""
+    document = make(expression)
+
+    assert sanitize_spdx_licenses(document) == 0
+    assert stated_in(document) == ([expression], {})
+
+
 @SPDX
 @pytest.mark.parametrize(
     "expression",
@@ -222,7 +270,7 @@ def test_a_cyclonedx_expression_says_what_it_refers_to(version):
     assert validate_sbom_data(document, "cyclonedx", version).valid
 
 
-@pytest.mark.parametrize("name", ["GPLv2+", "Acme License 1.0", "see (the website"])
+@pytest.mark.parametrize("name", ["GPLv2+", "Acme License 1.0", "see (the website", "Commercial", "Apache", "GPL"])
 def test_a_cyclonedx_expression_without_an_spdx_licence_is_a_name(name):
     document = _cyclonedx({"expression": name, "acknowledgement": "declared", "bom-ref": "lic"})
 
@@ -345,6 +393,33 @@ def test_a_configured_custom_licence_is_defined_once_in_spdx2(version, tmp_path)
         assert declared == "(LicenseRef-GPLv2-plus AND MIT) OR LicenseRef-Acme-License-1.0"
         assert texts == {"LicenseRef-GPLv2-plus": "GPLv2+", "LicenseRef-Acme-License-1.0": ACME["text"]}
         assert len(result["hasExtractedLicensingInfos"]) == 2
+
+
+@pytest.mark.parametrize("name", ["Commercial", "LICENSE", "Apache", "LGPL", "AGPL", "PublicDomain", "GPL"])
+def test_a_configured_custom_licence_is_not_taken_for_another_one(name, tmp_path):
+    describes = {
+        "spdxElementId": "SPDXRef-DOCUMENT",
+        "relationshipType": "DESCRIBES",
+        "relatedSpdxElement": "SPDXRef-0",
+    }
+    document = _spdx2("NOASSERTION", relationships=[describes])
+
+    result = _augment(tmp_path / "sbom.json", document, [{"name": name, "text": "Pay us."}])
+
+    assert _stated_in_spdx2(result) == ([f"LicenseRef-{name}"], {f"LicenseRef-{name}": "Pay us."})
+
+
+def test_a_configured_licence_without_a_name_replaces_nothing_in_spdx2(tmp_path):
+    describes = {
+        "spdxElementId": "SPDXRef-DOCUMENT",
+        "relationshipType": "DESCRIBES",
+        "relatedSpdxElement": "SPDXRef-0",
+    }
+
+    result = _augment(tmp_path / "sbom.json", _spdx2("MIT", relationships=[describes]), [{"name": ""}], override=True)
+
+    assert _stated_in_spdx2(result) == (["MIT"], {})
+    assert "licenseComments" not in result["packages"][0]
 
 
 def test_a_reference_the_document_defines_otherwise_is_not_taken_by_a_configured_one(tmp_path):

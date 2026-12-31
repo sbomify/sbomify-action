@@ -12,7 +12,7 @@ from cyclonedx.model import BomRef
 from cyclonedx.model.bom import Bom
 from cyclonedx.model.component import Component, ComponentType
 from cyclonedx.model.dependency import Dependency
-from license_expression import get_spdx_licensing
+from license_expression import Licensing
 
 from sbomify_action.serialization import (
     _UNKNOWN_VERSION,
@@ -1886,12 +1886,11 @@ class TestSanitizeSpdxLicenses:
         """Loading it takes milliseconds, and a document has a license field or two per package."""
         loads = []
 
-        def load():
+        def load(symbols):
             loads.append(1)
-            return get_spdx_licensing()
+            return Licensing(symbols)
 
-        monkeypatch.setattr("license_expression.get_spdx_licensing", load)
-        monkeypatch.setattr("sbomify_action.serialization.get_spdx_licensing", load)
+        monkeypatch.setattr("sbomify_action.serialization.Licensing", load)
         _spdx_licensing_singleton.cache_clear()
         data = {"packages": [{"licenseConcluded": value} for value in ("MIT", "FakeLicense", "FakeLicense")]}
 

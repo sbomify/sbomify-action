@@ -131,6 +131,10 @@ def test_cyclonedx_says_what_a_reference_in_an_expression_is(tmp_path):
             "MIT AND LicenseRef-Some-License-or-later",
             {"LicenseRef-Some-License-or-later": "Some License or later"},
         ),
+        (["Commercial"], "LicenseRef-Commercial", {"LicenseRef-Commercial": "Commercial"}),
+        (["LGPL", "MIT"], "LicenseRef-LGPL AND MIT", {"LicenseRef-LGPL": "LGPL"}),
+        (["MIT OR GPL"], "MIT OR LicenseRef-GPL", {"LicenseRef-GPL": "GPL"}),
+        (["Apache-2.0+"], "Apache-2.0+", {}),
         # A reference from a source that does not say what it stands for
         (["LicenseRef-scancode-x"], "LicenseRef-scancode-x", {"LicenseRef-scancode-x": "License text not provided"}),
     ],

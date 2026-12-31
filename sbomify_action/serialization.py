@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any, Optional
 from cyclonedx.exception import CycloneDxException
 from cyclonedx.model.bom import Bom
 from cyclonedx.schema.schema import SCHEMA_VERSIONS
-from license_expression import ExpressionError, Licensing, get_spdx_licensing
+from license_expression import ExpressionError, LicenseExpression, Licensing, get_spdx_licensing
 
 if TYPE_CHECKING:
     from cyclonedx.model.component import Component
@@ -40,8 +40,24 @@ from .spdx3 import define_spdx3_license_refs
 
 @functools.lru_cache(maxsize=1)
 def _spdx_licensing_singleton() -> Licensing:
-    """Return a cached SPDX licensing instance (singleton)."""
-    return get_spdx_licensing()
+    """The parser of license expressions. It knows the SPDX license list and nothing else.
+
+    The one that comes with the library, which spdx-tools uses as well, knows
+    about 200 LicenseRefs as other names of a license: LicenseRef-Apache becomes
+    Apache-2.0. What a LicenseRef stands for is for its document to say.
+    """
+    ids, _ = _spdx_license_ids()
+    return Licensing(sorted(ids)) if ids else get_spdx_licensing()
+
+
+def parse_license_expression(expression: str) -> LicenseExpression:
+    """*expression* for a license field of the SPDX 2 model, saying what it said.
+
+    Args:
+        expression: what :func:`sanitize_license_expression` returned
+    """
+    parsed: LicenseExpression = _spdx_licensing_singleton().parse(expression)
+    return parsed
 
 
 # ============================================================================
@@ -1525,7 +1541,12 @@ def sanitize_license_expression(expression: str, defined: LicenseRefs) -> str:
 
     try:
         parsed = spdx_licensing.parse(expression, validate=False)
-        unknown = {str(k) for k in spdx_licensing.unknown_license_keys(parsed) if not _REFERENCE.match(str(k))}
+        unknown = {
+            key
+            for key in map(str, spdx_licensing.unknown_license_keys(parsed))
+            # "+" is the operator for "or later". It is written without a space.
+            if not (_REFERENCE.match(key) or (key.endswith("+") and _canonical_spdx_license_id(key[:-1])))
+        }
         if not unknown:
             return expression
 

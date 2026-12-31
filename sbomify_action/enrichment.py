@@ -81,7 +81,6 @@ from spdx_tools.spdx.model import (  # type: ignore[attr-defined]
     SpdxNoAssertion,
     SpdxNone,
 )
-from spdx_tools.spdx.parser.jsonlikedict.license_expression_parser import LicenseExpressionParser
 
 from . import format_display_name
 
@@ -124,6 +123,7 @@ from .serialization import (
     link_root_dependencies,
     load_cyclonedx_bom,
     load_spdx_document,
+    parse_license_expression,
     sanitize_dependency_graph,
     sanitize_license_expression,
     sanitize_purls,
@@ -753,7 +753,9 @@ def _stated_licenses(metadata: NormalizedMetadata, defined: LicenseRefs) -> list
         if lic in metadata.license_texts and defined[lic].extracted_text is None:
             defined[lic].extracted_text = sanitize_license_text(metadata.license_texts[lic])
             defined[lic].license_name = lic
-        if sanitize_license_expression(value, {}) != value:
+        if all(map(str.isupper, _re.findall(r" (and|or|with) ", value, _re.IGNORECASE))):
+            value = sanitize_license_expression(value, defined)
+        elif sanitize_license_expression(value, {}) != value:
             # The name of a license. Reading "or later" in it as an operator would
             # make it say something else, so the whole of it is what we refer to.
             value = _to_license_ref(value, defined)
@@ -1004,7 +1006,7 @@ def _apply_metadata_to_spdx_package(
         stated := _stated_licenses(metadata, {} if defined is None else defined)
     ):
         license_expression = _all_of(stated)
-        package.license_declared = LicenseExpressionParser().parse_license_expression(license_expression)
+        package.license_declared = parse_license_expression(license_expression)
         added_fields.append(f"license_declared ({license_expression})")
 
     # Source info (sanitized)
