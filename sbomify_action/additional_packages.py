@@ -266,6 +266,7 @@ def inject_packages_into_cyclonedx(bom: Bom, purls: List[str]) -> int:
     Returns:
         Number of packages successfully injected
     """
+    existing_purls = {str(c.purl) for c in bom.components if c.purl}
     injected = 0
 
     for purl_str in purls:
@@ -275,7 +276,6 @@ def inject_packages_into_cyclonedx(bom: Bom, purls: List[str]) -> int:
             continue
 
         # Check if component with same PURL already exists
-        existing_purls = {str(c.purl) for c in bom.components if c.purl}
         if purl_str in existing_purls:
             logger.debug(f"Skipping duplicate PURL: {purl_str}")
             continue
@@ -293,6 +293,7 @@ def inject_packages_into_cyclonedx(bom: Bom, purls: List[str]) -> int:
 
         # Add to BOM
         bom.components.add(component)
+        existing_purls.add(str(purl))
         injected += 1
         logger.debug(f"Injected component: {purl.name}@{purl.version or 'unknown'}")
 

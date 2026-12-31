@@ -394,6 +394,16 @@ class TestInjectPackagesIntoCycloneDX(unittest.TestCase):
         self.assertEqual(count, 0)
         self.assertEqual(len(bom.components), 1)
 
+    def test_inject_writes_each_purl_out_once(self):
+        """Not every PURL of the SBOM again for each package that is added."""
+        bom = Bom()
+        for i in range(50):
+            bom.components.add(Component(name=f"c{i}", version="1", purl=PackageURL("pypi", name=f"c{i}", version="1")))
+        purls = [f"pkg:pypi/extra{i}@1" for i in range(20)] + ["pkg:pypi/extra0@1", "pkg:pypi/c1@1"]
+        with patch.object(PackageURL, "to_string", autospec=True, side_effect=PackageURL.to_string) as written:
+            self.assertEqual(inject_packages_into_cyclonedx(bom, purls), 20)
+        self.assertLess(written.call_count, 3 * 70)  # It was more than 1,000.
+
     def test_inject_skips_invalid_purls(self):
         """Test that invalid PURLs are skipped."""
         bom = Bom()
