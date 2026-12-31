@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
-"""Check if binary tools in the Dockerfile are up to date with their latest GitHub releases.
+"""Check if the tools pinned in tools.toml are up to date with their latest GitHub releases.
 
-This script parses the Dockerfile to extract current tool versions, queries
-the GitHub API for the latest releases, and reports which tools are outdated.
+This only reports. uv is pinned in uv.lock, where Dependabot updates it, and
+cosign needs its digests updated by hand together with its version.
 
 Usage:
-    ./bin/check_tool_versions.py [--json] [--update] [--timeout SECONDS]
+    ./bin/check_tool_versions.py [--json] [--timeout SECONDS]
 
 Options:
     --json              Output in JSON format for machine parsing
-    --update            Update Dockerfile with latest versions
     --timeout SECONDS   Request timeout in seconds (default: 30)
 """
 
@@ -19,11 +18,9 @@ import re
 import subprocess
 import sys
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Optional
 
-from sbomify_action import tool_manifest
-from sbomify_action.tool_manifest import STAGE_RUNTIME, load_tools
+from sbomify_action.tool_manifest import load_tools
 
 
 @dataclass
@@ -33,7 +30,6 @@ class ToolInfo:
     name: str
     env_var: str
     github_repo: str
-    stage: str = "image"
     current_version: Optional[str] = None
     latest_version: Optional[str] = None
     error: Optional[str] = None
@@ -72,7 +68,6 @@ def _tools_from_manifest() -> list[ToolInfo]:
             name=name,
             env_var=tool.dockerfile_arg or "",
             github_repo=tool.github_repo,
-            stage=tool.stage,
             current_version=tool.version,
         )
         for name, tool in sorted(load_tools().items())
@@ -83,65 +78,12 @@ def _tools_from_manifest() -> list[ToolInfo]:
 TOOLS = _tools_from_manifest()
 
 
-def find_project_root() -> Path:
-    """Find the project root directory (where Dockerfile is located)."""
-    # Start from script location and walk up
-    current = Path(__file__).resolve().parent
-    while current != current.parent:
-        if (current / "Dockerfile").exists():
-            return current
-        current = current.parent
-
-    # Fallback to current working directory
-    cwd = Path.cwd()
-    if (cwd / "Dockerfile").exists():
-        return cwd
-
-    raise FileNotFoundError("Could not find project root (no Dockerfile found)")
-
-
-def parse_dockerfile(dockerfile_path: Path) -> dict[str, str]:
-    """Parse Dockerfile and extract ENV version variables.
-
-    Args:
-        dockerfile_path: Path to the Dockerfile
-
-    Returns:
-        Dictionary mapping ENV variable names to their values
-    """
-    versions = {}
-    content = dockerfile_path.read_text()
-
-    # Match ENV blocks like:
-    # ENV SYFT_VERSION=1.39.0 \
-    #     TRIVY_VERSION=0.67.2
-    # Also handles single-line: ENV FOO=bar
-    env_pattern = re.compile(r"(\w+_VERSION)=([^\s\\]+)")
-
-    for match in env_pattern.finditer(content):
-        var_name = match.group(1)
-        version = match.group(2)
-        versions[var_name] = version
-
-    # Also check ARG statements (cargo-cyclonedx uses ARG)
-    arg_pattern = re.compile(r"ARG\s+(\w+_VERSION)=([^\s]+)")
-    for match in arg_pattern.finditer(content):
-        var_name = match.group(1)
-        version = match.group(2)
-        # Don't overwrite ENV values with ARG defaults
-        if var_name not in versions:
-            versions[var_name] = version
-
-    return versions
-
-
 DEFAULT_TIMEOUT = 30
 
 
 #: Suffixes that mark a pre-release. GitHub's releases/latest is meant to skip
 #: these, but it only honours the release's own prerelease flag, and Apache
-#: does not set it: maven was reported as 3.10.0-rc-1, which --update would
-#: happily have pinned.
+#: does not set it: maven was reported as 3.10.0-rc-1.
 _PRERELEASE = re.compile(r"[-_.](rc|alpha|beta|pre|preview|dev|snapshot|m)\d*", re.IGNORECASE)
 
 
@@ -194,25 +136,6 @@ def _strip_tag_prefix(tag: str) -> str:
     return match.group(0) if match else tag
 
 
-def get_latest_go_release(timeout: int = DEFAULT_TIMEOUT) -> tuple[Optional[str], Optional[str]]:
-    """Latest stable Go, from go.dev rather than GitHub.
-
-    golang/go carries tags but publishes no GitHub releases, so releases/latest
-    404s and Go showed up as a permanent ERROR in the audit -- meaning nothing
-    was watching the toolchain we build with. go.dev/dl is the vendor's own
-    release index, and already the source of the digests in tools.toml.
-    """
-    data, error = _curl_json("https://go.dev/dl/?mode=json", timeout)
-    if error:
-        return None, error
-    if not isinstance(data, list):
-        return None, "Unexpected response from go.dev"
-    for release in data:
-        if release.get("stable") and (version := str(release.get("version", ""))).startswith("go"):
-            return version.removeprefix("go"), None
-    return None, "No stable release listed"
-
-
 def get_latest_github_release(repo: str, timeout: int = DEFAULT_TIMEOUT) -> tuple[Optional[str], Optional[str]]:
     """Fetch the latest release version from GitHub API using curl.
 
@@ -249,11 +172,10 @@ def get_latest_github_release(repo: str, timeout: int = DEFAULT_TIMEOUT) -> tupl
     return None, f"only pre-releases found (newest: {version})"
 
 
-def check_all_tools(dockerfile_path: Path, timeout: int = DEFAULT_TIMEOUT) -> list[ToolInfo]:
+def check_all_tools(timeout: int = DEFAULT_TIMEOUT) -> list[ToolInfo]:
     """Check all tools for updates.
 
     Args:
-        dockerfile_path: Path to the Dockerfile
         timeout: Request timeout in seconds
 
     Returns:
@@ -267,15 +189,10 @@ def check_all_tools(dockerfile_path: Path, timeout: int = DEFAULT_TIMEOUT) -> li
             name=tool.name,
             env_var=tool.env_var,
             github_repo=tool.github_repo,
-            stage=tool.stage,
             current_version=tool.current_version,
         )
 
-        # Go is the exception: it has no GitHub releases to read.
-        if tool.name == "go":
-            latest, error = get_latest_go_release(timeout=timeout)
-        else:
-            latest, error = get_latest_github_release(tool.github_repo, timeout=timeout)
+        latest, error = get_latest_github_release(tool.github_repo, timeout=timeout)
         if error:
             tool_info.error = error
         else:
@@ -347,70 +264,9 @@ def print_table(tools: list[ToolInfo]) -> None:
         print(colorize(f"{error_count} tool(s) had errors fetching latest version.", "yellow"))
 
     if outdated_count > 0:
-        msg = f"{outdated_count} tool(s) are outdated. Run with --update to bump the pins in tools.toml."
-        print(colorize(msg, "yellow"))
+        print(colorize(f"{outdated_count} tool(s) are outdated.", "yellow"))
     elif error_count == 0:
         print(colorize("All tools are up to date!", "green"))
-
-
-def update_pins(dockerfile_path: Path, tools: list[ToolInfo]) -> int:
-    """Bump pinned versions in tools.toml, and the matching Dockerfile ARGs.
-
-    Runtime tools are deliberately skipped. Their pin is a version *and* a
-    SHA256, and bumping the version alone would leave every user's download
-    failing its checksum -- a far worse outcome than being a release behind.
-    Those need the digest updating by hand from the vendor's checksum file.
-
-    Args:
-        dockerfile_path: Path to the Dockerfile
-        tools: List of ToolInfo objects
-
-    Returns:
-        Number of tools updated
-    """
-    manifest_path = Path(tool_manifest.__file__).with_name("tools.toml")
-    manifest = manifest_path.read_text()
-    dockerfile = dockerfile_path.read_text()
-    updated_count = 0
-    skipped: list[ToolInfo] = []
-
-    for tool in tools:
-        if not tool.is_outdated:
-            continue
-        if tool.stage == STAGE_RUNTIME:
-            skipped.append(tool)
-            continue
-
-        old_pin = f'version = "{tool.current_version}"'
-        new_pin = f'version = "{tool.latest_version}"'
-        # Scope the replacement to this tool's own table.
-        head = f"[tool.{tool.name}]"
-        if head in manifest and old_pin in manifest[manifest.index(head) :]:
-            start = manifest.index(head)
-            manifest = manifest[:start] + manifest[start:].replace(old_pin, new_pin, 1)
-        else:
-            print(f"  Could not find pin for {tool.name} in tools.toml")
-            continue
-
-        if tool.env_var:
-            dockerfile = dockerfile.replace(
-                f"{tool.env_var}={tool.current_version}", f"{tool.env_var}={tool.latest_version}"
-            )
-        print(f"  Updated {tool.name}: {tool.current_version} -> {tool.latest_version}")
-        updated_count += 1
-
-    if updated_count > 0:
-        manifest_path.write_text(manifest)
-        dockerfile_path.write_text(dockerfile)
-
-    for tool in skipped:
-        print(
-            f"  SKIPPED {tool.name}: {tool.current_version} -> {tool.latest_version} "
-            f"(runtime tool -- update the sha256 for both architectures in tools.toml too, "
-            f"or every fetch will fail its checksum)"
-        )
-
-    return updated_count
 
 
 def print_json(tools: list[ToolInfo]) -> None:
@@ -448,16 +304,11 @@ def main() -> int:
     Returns:
         Exit code (0 if all up to date, 1 if outdated, 2 if errors)
     """
-    parser = argparse.ArgumentParser(description="Check if binary tools in Dockerfile are up to date")
+    parser = argparse.ArgumentParser(description="Check if the tools pinned in tools.toml are up to date")
     parser.add_argument(
         "--json",
         action="store_true",
         help="Output in JSON format",
-    )
-    parser.add_argument(
-        "--update",
-        action="store_true",
-        help="Update Dockerfile with latest versions",
     )
     parser.add_argument(
         "--timeout",
@@ -467,14 +318,7 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    try:
-        project_root = find_project_root()
-        dockerfile_path = project_root / "Dockerfile"
-    except FileNotFoundError as e:
-        print(f"Error: {e}", file=sys.stderr)
-        return 2
-
-    tools = check_all_tools(dockerfile_path, timeout=args.timeout)
+    tools = check_all_tools(timeout=args.timeout)
 
     if args.json:
         print_json(tools)
@@ -485,17 +329,9 @@ def main() -> int:
     has_errors = any(t.error for t in tools)
     has_outdated = any(t.is_outdated for t in tools)
 
-    # Update Dockerfile if requested
-    if args.update and has_outdated:
-        print()
-        print("Updating Dockerfile...")
-        updated = update_pins(dockerfile_path, tools)
-        if updated > 0:
-            print(f"\nUpdated {updated} tool(s) in Dockerfile.")
-
     if has_errors:
         return 2
-    if has_outdated and not args.update:
+    if has_outdated:
         return 1
     return 0
 
