@@ -164,3 +164,11 @@ def test_latest_never_goes_back_to_an_older_run(tmp_path, tag, current_run, move
     assert result.returncode == 0, result.stderr
     pushed = (tmp_path / "pushed").read_text().split() if (tmp_path / "pushed").exists() else []
     assert pushed == ([f"ghcr.io/x:{tag}", f"hub/x:{tag}"] if moves else [])
+
+
+def test_every_base_image_is_pinned_by_digest():
+    images = re.findall(r"^FROM (\S+)", (REPO_ROOT / "Dockerfile").read_text(), re.MULTILINE)
+    assert images
+    assert [image for image in images if not re.search(r"@sha256:[0-9a-f]{64}$", image)] == []
+    # Both Python stages move together, or the venv is built for another interpreter
+    assert len({image for image in images if image.startswith("python:")}) == 1
