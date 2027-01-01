@@ -232,9 +232,11 @@ class SbomifyApiClient:
             raise APIError(f"Failed to connect to sbomify API: {connection_failure(e)}") from e
         except requests.exceptions.Timeout:
             raise APIError("API request timed out")
+        except requests.exceptions.InvalidHeader:
+            # Without the text, because it quotes the header.
+            raise APIError("API request failed: InvalidHeader") from None
         except requests.exceptions.RequestException as e:
-            # The name alone, because the text can quote a header.
-            raise APIError(f"API request failed: {type(e).__name__}") from None
+            raise APIError(f"API request failed: {scrub_secrets(str(e))}") from e
 
         if response.status_code == 401:
             raise AuthError(self._build_error("Authentication failed", response))

@@ -1608,13 +1608,20 @@ def test_a_failed_connection_says_why(tmp_path, monkeypatch):
             assert "comp-1" not in message
 
 
-def test_any_other_failed_request_is_a_failed_upload(tmp_path, monkeypatch):
-    """The text stays out, because requests quotes a header it refuses."""
+@pytest.mark.parametrize(
+    ("error", "shown"),
+    [
+        (requests.exceptions.InvalidSchema("Missing dependencies for SOCKS support."), None),
+        (requests.exceptions.InvalidHeader("canary"), "InvalidHeader"),
+    ],
+)
+def test_any_other_failed_request_is_a_failed_upload(tmp_path, monkeypatch, error, shown):
+    """requests quotes a header it refuses, so that text alone stays out."""
     sbom = tmp_path / "sbom.json"
     sbom.write_text("{}")
-    monkeypatch.setattr(requests.Session, "request", Mock(side_effect=requests.exceptions.InvalidHeader("canary")))
+    monkeypatch.setattr(requests.Session, "request", Mock(side_effect=error))
     result = SbomifyDestination("token", "comp-1").upload(UploadInput(sbom_file=str(sbom), sbom_format="cyclonedx"))
-    assert result.error_message == "API request failed: InvalidHeader"
+    assert result.error_message == f"API request failed: {shown or error}"
 
 
 def test_a_token_in_an_unexpected_error_is_masked(tmp_path, caplog):
