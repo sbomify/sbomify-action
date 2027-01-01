@@ -15,6 +15,7 @@ real terminal sizes and assert the action row is inside the viewport.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -41,6 +42,9 @@ _LOCKFILE_SPECS = [
     ("services/api/go.sum", "go", "widget-api"),
     ("Cargo.lock", "rust", "widget-rust"),
 ]
+
+# The start of an answer of a server, cut off in the middle of an attribute.
+BRACKETED_ERROR = 'No route [GET] [/api/v1] [A="'
 
 
 def _lockfiles(root: Path, count: int) -> list[DiscoveredLockfile]:
@@ -565,7 +569,7 @@ async def test_a_name_in_brackets_is_shown_whole_on_every_screen(
 ) -> None:
     """Escaping is not enough: only a tag in lower case is escaped, and [Internal] vanished."""
     client = MagicMock()
-    client.list_workspaces.return_value = [{"key": "acme", "name": "Acme Inc"}]
+    client.list_workspaces.return_value = [{"key": "acme", "name": name}]
     client.list_products.return_value = [{"id": "p1", "name": name}]
     client.list_components.return_value = [{"id": "c1", "name": name}]
     client.list_contact_profiles.return_value = [{"id": "cp1", "name": name}]
@@ -582,13 +586,45 @@ async def test_a_name_in_brackets_is_shown_whole_on_every_screen(
         await _advance(pilot)
         assert f"{name}/uv.lock" in _rendered(app.screen)
         assert name in _rendered(app.screen).replace(f"{name}/uv.lock", "")
-        for picker in "component-0-list", "product-picker-list":
+        assert f"existing: {name} (p1)" in _rendered(app.screen)
+        assert f"profile · {name}  (cp1)" in _rendered(app.screen)
+        await _advance(pilot, "apply")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        await _advance(pilot, "continue")
+        assert app.screen.step_title == "Done"
+        assert f"{name}/uv.lock" in _rendered(app.screen)
+        for shown in "component-0-list", "product-picker-list", "auth-status":
             app.pop_screen()
             await pilot.pause()
-            while not app.screen.query(f"#{picker}"):
+            while not app.screen.query(f"#{shown}"):
                 app.pop_screen()
                 await pilot.pause()
             assert name in _rendered(app.screen)
+
+
+async def test_an_error_with_brackets_is_shown_whole(tmp_path: Path) -> None:
+    """A refusal quotes what the server sent, which can look like markup."""
+    from sbomify_action.cli.wizard.screens.authenticate import AuthenticateScreen
+    from sbomify_action.cli.wizard.screens.create_profile import CreateProfileScreen
+    from sbomify_action.cli.wizard.state import WorkspaceSnapshot
+    from sbomify_action.exceptions import APIError
+
+    app = WizardApp(replace(_opts(tmp_path), token=None))
+    app.state.workspace = WorkspaceSnapshot(team_key="acme")
+    app.state.api = MagicMock()
+    app.state.api.create_contact_profile.side_effect = APIError(BRACKETED_ERROR)
+    async with app.run_test(size=(120, 60)) as pilot:
+        await app.push_screen(authenticate := AuthenticateScreen())
+        authenticate._on_auth_error(BRACKETED_ERROR)
+        await pilot.pause()
+        assert BRACKETED_ERROR in _rendered(authenticate)
+
+        await app.push_screen(profile := CreateProfileScreen())
+        profile.run_worker(lambda: profile._create_worker({}), name="create-profile", thread=True)
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert BRACKETED_ERROR in _rendered(profile)
 
 
 @pytest.mark.parametrize(("width", "height"), [(80, 24), (80, 12), (160, 48)])
@@ -621,10 +657,10 @@ async def test_apply_failure_keeps_the_error_and_the_recovery_on_screen(
         if failure == "plan-limit":
             raise PlanLimitError(
                 "Could not create product 'Notipus': you have reached the maximum 1 "
-                "products allowed by your plan. [403]",
+                f"products allowed by your plan: {BRACKETED_ERROR} [403]",
                 resource="product",
             )
-        raise RuntimeError("the upstream service returned an unexpected response")
+        raise RuntimeError(f"the upstream service returned an unexpected response: {BRACKETED_ERROR}")
 
     monkeypatch.setattr(apply_mod, "apply_plan", fake_apply)
 
@@ -660,6 +696,7 @@ async def test_apply_failure_keeps_the_error_and_the_recovery_on_screen(
 
         rendered = "\n".join(strip.text for strip in screen._compositor.render_strips())
         assert "[403]" not in rendered, "HTTP status code leaked into the UI"
+        assert BRACKETED_ERROR in str(banner.visual)
         # The hourglass must not still be hovering over a finished, failed run.
         assert "Applying" not in rendered, "panel still claims the apply is in progress"
 

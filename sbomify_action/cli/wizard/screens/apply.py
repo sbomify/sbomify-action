@@ -277,13 +277,14 @@ class ApplyScreen(WizardScreen):
         message = strip_status_codes(str(error))
         workspace = self.wizard.state.workspace
         products = workspace.products if workspace else []
+        name = ""
 
         if error.resource == "product" and len(products) == 1:
             self._reuse_product = products[0]
-            name = rich_escape(str(products[0].get("name") or "(unnamed)"))
+            name = str(products[0].get("name") or "(unnamed)")
             cta = (
-                f"Press [b]Use '{name}' & retry[/] to attach everything to your existing "
-                f"product instead — or delete an unused product / upgrade your plan in the "
+                "Press [b]Use '$name' & retry[/] to attach everything to your existing "
+                "product instead — or delete an unused product / upgrade your plan in the "
                 "sbomify dashboard, then press [b]◂ Back[/] and Apply again."
             )
         elif error.resource == "product" and products:
@@ -307,26 +308,27 @@ class ApplyScreen(WizardScreen):
             cta = "Free up quota (or upgrade your plan) in the sbomify dashboard, then press [b]◂ Back[/] and retry."
 
         self._update_banner(
-            f"[#F4B57F]✗  Plan limit reached.[/]  [#CBCCCE]{rich_escape(message)}[/]\n[#5E5E5E]{cta}[/]"
+            f"[#F4B57F]✗  Plan limit reached.[/]  [#CBCCCE]$message[/]\n[#5E5E5E]{cta}[/]",
+            message=message,
+            name=name,
         )
 
     def _show_error_banner(self, message: str) -> None:
         """Surface the error in a pinned banner above the log so it
         survives the log scrolling past."""
-        # ``message`` is API/exception text which can contain `[` — escape so
-        # a stray bracket can't mis-style the banner or raise from markup
-        # parsing.
         self._update_banner(
-            f"[#F87171]✗  Apply failed.[/]  [#CBCCCE]{rich_escape(message)}[/]\n"
-            "[#5E5E5E]Press [b]◂ Back[/] (or [b]Esc[/]) to return to Review and retry.[/]"
+            "[#F87171]✗  Apply failed.[/]  [#CBCCCE]$message[/]\n"
+            "[#5E5E5E]Press [b]◂ Back[/] (or [b]Esc[/]) to return to Review and retry.[/]",
+            message=message,
         )
 
-    def _update_banner(self, markup: str) -> None:
+    def _update_banner(self, markup: str, **values: object) -> None:
         try:
             banner = self.query_one("#apply-error-banner", Static)
         except Exception:  # noqa: BLE001
             return
-        banner.update(markup)
+        # API and exception text can contain `[`, so it is filled in after the markup is read.
+        banner.update(Content.from_markup(markup, **values))
         banner.display = True
 
     def _retry_with_existing_product(self) -> None:

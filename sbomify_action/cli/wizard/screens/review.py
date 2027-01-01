@@ -9,6 +9,7 @@ from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
+from textual.content import Content
 from textual.widgets import Button, DataTable, RichLog, Static
 from textual.worker import Worker, WorkerState
 
@@ -136,9 +137,7 @@ class ReviewScreen(WizardScreen):
 
         self.wizard.push_screen(ApplyScreen())
 
-    def _summary(self) -> str:
-        from rich.markup import escape as _esc
-
+    def _summary(self) -> Content:
         def _clip(value: str) -> str:
             return ellipsize(value, _SUMMARY_VALUE_WIDTH)
 
@@ -146,25 +145,21 @@ class ReviewScreen(WizardScreen):
         workspace = self.wizard.state.workspace
         product_label = "(no product)"
         if plan.create_product:
-            product_label = f"new: {_esc(_clip(plan.create_product))}"
+            product_label = f"new: {_clip(plan.create_product)}"
         elif plan.use_product_id and workspace:
             match = next(
                 (p for p in workspace.products if str(p.get("id")) == plan.use_product_id),
                 None,
             )
             if match:
-                # User-typed / API-supplied names can contain '[' which
-                # Rich would parse as a markup tag — escape so the
-                # summary renders verbatim instead of crashing or
-                # silently emitting garbled output on the Review
-                # screen.
-                product_label = f"existing: {_esc(_clip(str(match.get('name'))))} ({_esc(plan.use_product_id)})"
+                product_label = f"existing: {_clip(str(match.get('name')))} ({plan.use_product_id})"
             else:
-                product_label = f"existing: {_esc(plan.use_product_id)}"
+                product_label = f"existing: {plan.use_product_id}"
         formats_label = " + ".join(plan.sbom_formats) or "cyclonedx"
         attest_label = "on" if plan.attestation else "off"
         enrich_label = "on" if plan.enrich else "off"
         augmentation_label: str = plan.augmentation
+        augmentation_name = ""
         if plan.augmentation == "profile" and plan.contact_profile_id and workspace:
             # Surface which profile actually gets bound — "profile" alone
             # leaves the user wondering which one was picked.
@@ -173,24 +168,29 @@ class ReviewScreen(WizardScreen):
                 None,
             )
             if match:
-                augmentation_label = (
-                    f"profile · [b]{_esc(_clip(str(match.get('name'))))}[/]  ({_esc(plan.contact_profile_id)})"
-                )
+                augmentation_label = "profile · [b]$name[/]  ($profile_id)"
+                augmentation_name = _clip(str(match.get("name")))
             else:
-                augmentation_label = f"profile · {_esc(plan.contact_profile_id)}"
+                augmentation_label = "profile · $profile_id"
         elif plan.augmentation == "json_config" and plan.sbomify_json_data:
             data = plan.sbomify_json_data
             supplier = data.get("supplier") if isinstance(data.get("supplier"), dict) else None
             sup_name = supplier.get("name") if isinstance(supplier, dict) and supplier.get("name") else "(unnamed)"
-            augmentation_label = f"sbomify.json · supplier [b]{_esc(_clip(str(sup_name)))}[/]"
-        return (
-            f"[#CBCCCE]Product           [/]  {product_label}\n"
+            augmentation_label = "sbomify.json · supplier [b]$name[/]"
+            augmentation_name = _clip(str(sup_name))
+        # User-typed / API-supplied names can contain '[', so they are filled
+        # in after the markup is read.
+        return Content.from_markup(
+            "[#CBCCCE]Product           [/]  $product\n"
             f"[#CBCCCE]Release strategy  [/]  {plan.release_strategy}\n"
             f"[#CBCCCE]Credentials       [/]  {plan.credential_mode}\n"
             f"[#CBCCCE]Augmentation      [/]  {augmentation_label}\n"
             f"[#CBCCCE]Enrichment        [/]  {enrich_label}\n"
             f"[#CBCCCE]SBOM formats      [/]  {formats_label}\n"
-            f"[#CBCCCE]Build provenance  [/]  {attest_label}"
+            f"[#CBCCCE]Build provenance  [/]  {attest_label}",
+            product=product_label,
+            name=augmentation_name,
+            profile_id=plan.contact_profile_id,
         )
 
     def _render_diff(self, action_ref: str | None = None) -> None:

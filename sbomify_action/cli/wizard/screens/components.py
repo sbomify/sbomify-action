@@ -193,7 +193,7 @@ class ComponentsScreen(WizardScreen):
                 return
             components, error = result
             if error is not None:
-                self._set_status(f"[#F87171]Reload failed: {strip_status_codes(error)}[/]")
+                self._set_status("[#F87171]Reload failed: $error[/]", error=strip_status_codes(error))
                 return
             assert components is not None
             before = len(self.wizard.state.workspace.components) if self.wizard.state.workspace else 0
@@ -214,11 +214,11 @@ class ComponentsScreen(WizardScreen):
             self._set_status(summary)
         elif event.state == WorkerState.ERROR:
             self._reloading = False
-            self._set_status(f"[#F87171]Reload failed: {event.worker.error}[/]")
+            self._set_status("[#F87171]Reload failed: $error[/]", error=event.worker.error)
 
-    def _set_status(self, message: str) -> None:
+    def _set_status(self, markup: str, **values: object) -> None:
         try:
-            self.query_one("#components-status", Static).update(message)
+            self.query_one("#components-status", Static).update(Content.from_markup(markup, **values))
         except Exception:  # noqa: BLE001
             pass
 

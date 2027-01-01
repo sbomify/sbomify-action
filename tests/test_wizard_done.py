@@ -57,7 +57,7 @@ def test_oidc_instructions_prepend_note_when_auto_register_skipped(monkeypatch: 
     state.component_ids = {Path("a.lock"): "c1"}
     state.oidc_binding_note = "'acme/widget' looks private — register the trusted publisher manually."
 
-    text = _done_screen(monkeypatch, state)._oidc_instructions()
+    text = _done_screen(monkeypatch, state)._oidc_instructions().plain
 
     # The reason comes first, then the manual steps + per-component link to the
     # real component page (/component/{id}/ — singular; /components/{id}/settings 404s).
@@ -72,6 +72,29 @@ def test_oidc_instructions_without_note_is_plain_manual_steps(monkeypatch: pytes
     state.component_ids = {Path("a.lock"): "c1"}
     state.oidc_binding_note = None
 
-    text = _done_screen(monkeypatch, state)._oidc_instructions()
+    text = _done_screen(monkeypatch, state)._oidc_instructions().plain
 
     assert text.startswith("Trusted publishing needs an OIDC binding")
+
+
+@pytest.mark.parametrize("value", ["Acme [Internal]", "Acme [/prod] team", 'No route [A="'])
+@pytest.mark.parametrize("failed", [False, True])
+def test_paths_ids_and_errors_are_shown_as_they_are(monkeypatch: pytest.MonkeyPatch, value: str, failed: bool) -> None:
+    state = WizardState(facts=_facts())
+    state.component_ids = {Path(value, "uv.lock"): f"<dry-run:component:{value}>"}
+    state.created_product_id = f"<dry-run:product:{value}>"
+    state.written_files = [Path("/repo", value, "sboms.yml")]
+    state.attach_error = f"attach: {value}"
+    state.oidc_binding_note = f"note: {value}"
+    state.oidc_failed_components = {Path(value, "uv.lock"): value} if failed else {}
+    screen = _done_screen(monkeypatch, state)
+
+    instructions = screen._oidc_instructions().plain
+    assert f"note: {value}\n" in instructions
+    assert f"{value}/uv.lock  →  https://app.test/component/<dry-run:component:{value}>/" in instructions
+
+    summary = screen._applied_summary().plain
+    assert f"{value}/uv.lock  →  <dry-run:component:{value}>" in summary
+    assert f"<dry-run:product:{value}>" in summary
+    assert f"/repo/{value}/sboms.yml" in summary
+    assert f"reason: attach: {value}" in summary
