@@ -63,6 +63,8 @@ class TestWeldedMarkers:
             ("0.92RC0", "hadoop"),
             ("1.0m1", "a milestone build"),
             ("1.2.20260101a1", "a dated alpha"),
+            ("20260101b1", "a dated beta"),
+            ("1.0-20260101b1", "a dated beta after a version"),
         ],
     )
     def test_recognised(self, version, project):

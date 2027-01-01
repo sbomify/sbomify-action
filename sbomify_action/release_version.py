@@ -63,7 +63,8 @@ _WELDED_PRERELEASE = re.compile(r"\d(?:a|b|rc|m)\d+$", re.IGNORECASE)
 
 #: A commit instead of a version, as in ``3fa2b41``, ``main-3fa2b41`` and the
 #: ``v1.2.3-14-gabc1b23`` of git describe. One in eight ends like a welded beta.
-_COMMIT = re.compile(r"(?:^|[-_]g?)[0-9a-f]{7,64}$")
+#: A date with a marker, as in ``20260101b1``, is all hex too and stays a version.
+_COMMIT = re.compile(r"(?:^|[-_]g?)(?!20\d{6}[ab]\d{1,2}$)[0-9a-f]{7,64}$")
 
 
 def tag_from_ci() -> str | None:
