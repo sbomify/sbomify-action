@@ -15,7 +15,7 @@ _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\b"
 
 # The addresses that are set by the user and may hold a name and a password.
 _ADDRESSES = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "API_BASE_URL", "DTRACK_API_URL")
-_LOGIN_RE = re.compile(r"(?:[A-Za-z][\w+.-]*://)?([^:/]*):(.+)@")
+_LOGIN_RE = re.compile(r"(?:[A-Za-z][\w+.-]*://)?([^:/]*):(?!//)(.+)@")
 
 
 def mask_passwords(text: str) -> str:

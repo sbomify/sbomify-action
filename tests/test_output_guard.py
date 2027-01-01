@@ -166,10 +166,11 @@ def test_the_password_of_an_address_is_not_printed(monkeypatch, name: str, addre
     assert out.getvalue().endswith("' is not a valid host or port\n")
 
 
-def test_an_address_without_a_password_is_printed_as_it_is(monkeypatch) -> None:
+@pytest.mark.parametrize("address", ["https://app.example.com:8443/api", "https://app.example.com/@acme"])
+def test_an_address_without_a_password_is_printed_as_it_is(monkeypatch, address: str) -> None:
     monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example.com:3128")
-    monkeypatch.setenv("API_BASE_URL", "https://app.example.com:8443/api")
-    text = "https://app.example.com:8443/api through http://proxy.example.com:3128, pkg:npm/%40a/b@1:2\n"
+    monkeypatch.setenv("API_BASE_URL", address)
+    text = f"{address} through http://proxy.example.com:3128, pkg:npm/%40a/b@1:2\n"
     out = io.StringIO()
     GuardedStream(out).write(text)
     assert out.getvalue() == text
