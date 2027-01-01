@@ -152,7 +152,10 @@ def test_an_annotation_cannot_carry_a_second_command(capsys: pytest.CaptureFixtu
         ("http://builder:canary/1@proxy.example.com:3128", "builder:canary"),
         ("http://builder:canary?1@proxy.example.com:3128", "builder:canary"),
         ("http://builder:1@canary@proxy.example.com:3128", "builder:1@canary@proxy.example.com:3128"),
+        ("http://builder:1@Canary#1@proxy.example.com:3128", "canary"),
+        ("http://builder:it's canary#1@proxy.example.com:3128", "builder:it's canary"),
         ("http://:canary@proxy.example.com:3128", "http://:canary@proxy.example.com:3128"),
+        ("http://:canary#1@proxy.example.com:3128", ":canary"),
         ("builder:canary@proxy.example.com:3128", "builder:canary@proxy.example.com:3128"),
     ],
 )
@@ -174,3 +177,10 @@ def test_an_address_without_a_password_is_printed_as_it_is(monkeypatch, address:
     out = io.StringIO()
     GuardedStream(out).write(text)
     assert out.getvalue() == text
+
+
+def test_a_short_password_is_masked_only_behind_its_name(monkeypatch) -> None:
+    monkeypatch.setenv("HTTPS_PROXY", "http://builder:v1#2@proxy.example.com:3128")
+    out = io.StringIO()
+    GuardedStream(out).write("Failed to parse: 'builder:v1' for pkg:npm/a@v1.2\n")
+    assert out.getvalue() == "Failed to parse: 'builder:[REDACTED]' for pkg:npm/a@v1.2\n"

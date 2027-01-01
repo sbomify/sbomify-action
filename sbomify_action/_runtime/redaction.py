@@ -22,18 +22,20 @@ def mask_passwords(text: str) -> str:
     """Take the passwords out of the addresses this run was given.
 
     A runner masks a secret only where all of it is shown. An error about an
-    address quotes a part of it, and a password with an unescaped ``#``, ``/``
-    or ``?`` is then cut off where the address seemed to end.
+    address quotes a part of it: a password with an unescaped ``#``, ``/``,
+    ``?`` or ``@`` is cut in two there, and the rest can be taken for the host.
     """
     for name in _ADDRESSES:
         for value in (os.environ.get(name), os.environ.get(name.lower())):
-            if value and (login := _LOGIN_RE.match(value)):
-                user, password = login.groups()
-                if user:
-                    part = rf"(?<!\w){re.escape(user)}:(?:{re.escape(password)}|[^\s'\"@]+)"
-                    text = re.sub(part, lambda _: f"{user}:[REDACTED]", text)
-                else:
-                    text = text.replace(password, "[REDACTED]")
+            if not value or not (login := _LOGIN_RE.match(value)):
+                continue
+            user, password = login.groups()
+            parts = {password, *re.split(r"[@/?#\\]", password)} - {""}
+            for part in sorted(parts, key=len, reverse=True):
+                # A short part is masked only behind the name, or it would match unrelated text.
+                before = "" if len(part) > 3 else f"{user}:"
+                if before != ":":
+                    text = re.sub(re.escape(before + part), lambda _: f"{before}[REDACTED]", text, flags=re.IGNORECASE)
     return text
 
 

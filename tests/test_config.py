@@ -1,6 +1,7 @@
 import logging
 import os
 import tempfile
+import traceback
 import unittest
 from importlib import import_module
 from pathlib import Path
@@ -1538,7 +1539,7 @@ class TestTheThreeZeroLineIsNotOfferedAsARoute(unittest.TestCase):
 )
 def test_plain_http_is_reported_unless_it_stays_on_this_machine(url, warns, caplog):
     with caplog.at_level(logging.WARNING, logger="sbomify_action"):
-        assert check_api_url(url, "THE_URL") == url.rstrip("/")
+        assert check_api_url(url, "THE_URL", login_allowed=True) == url.rstrip("/")
     assert ("THE_URL is plain HTTP" in caplog.text) is warns
 
 
@@ -1560,6 +1561,28 @@ def test_every_command_checks_the_api_url(arguments, tmp_path, monkeypatch):
     result = CliRunner().invoke(cli, ["--token", "t", *arguments])
     assert isinstance(result.exception, ConfigurationError)
     assert "API base URL must start with http:// or https://" in str(result.exception)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://builder:canary@sbomify.example.com",
+        "https://canary@sbomify.example.com",
+        "https://builder:canary#1@sbomify.example.com",
+        "https://builder:123#canary@sbomify.example.com",
+        "https://sbomify.example.com:canary",
+    ],
+)
+def test_a_login_in_the_server_url_is_refused_without_showing_it(url: str) -> None:
+    """requests would send it in place of our token."""
+    with pytest.raises(ConfigurationError) as caught:
+        check_api_url(url, "API base URL")
+    assert "canary" not in "".join(traceback.format_exception(caught.value))
+
+
+def test_the_dependency_track_url_may_hold_the_login_of_a_proxy_before_it() -> None:
+    url = "https://builder:secret@dtrack.example.com/api"
+    assert check_api_url(url, "DTRACK_API_URL", login_allowed=True) == url
 
 
 if __name__ == "__main__":
