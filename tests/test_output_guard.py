@@ -10,6 +10,8 @@ from pathlib import Path
 
 import pytest
 
+from sbomify_action._runtime.output_guard import GuardedStream
+
 COMMAND = re.compile(r"^\s*::|##(vso|teamcity)?\[", re.IGNORECASE)
 
 
@@ -139,3 +141,35 @@ def test_an_annotation_cannot_carry_a_second_command(capsys: pytest.CaptureFixtu
 
     GitHubActionsFormatter().error("100% broken\n::add-mask::e", title="a,b::c")
     assert capsys.readouterr().out == "::error title=a%2Cb%3A%3Ac::100%25 broken%0A::add-mask::e\n"
+
+
+@pytest.mark.parametrize("name", ["HTTPS_PROXY", "https_proxy", "API_BASE_URL"])
+@pytest.mark.parametrize(
+    ("address", "quoted"),
+    [
+        ("http://builder:canary@proxy.example.com:port", "http://builder:canary@proxy.example.com:port"),
+        ("http://builder:canary#1@proxy.example.com:3128", "builder:canary"),
+        ("http://builder:canary/1@proxy.example.com:3128", "builder:canary"),
+        ("http://builder:canary?1@proxy.example.com:3128", "builder:canary"),
+        ("http://builder:1@canary@proxy.example.com:3128", "builder:1@canary@proxy.example.com:3128"),
+        ("http://:canary@proxy.example.com:3128", "http://:canary@proxy.example.com:3128"),
+        ("builder:canary@proxy.example.com:3128", "builder:canary@proxy.example.com:3128"),
+    ],
+)
+def test_the_password_of_an_address_is_not_printed(monkeypatch, name: str, address: str, quoted: str) -> None:
+    """requests quotes an address it cannot read, up to the character that made it stop."""
+    monkeypatch.setenv(name, address)
+    out = io.StringIO()
+    GuardedStream(out).write(f"Failed to parse: '{quoted}' is not a valid host or port\n")
+    assert "canary" not in out.getvalue()
+    assert out.getvalue().startswith("Failed to parse: '")
+    assert out.getvalue().endswith("' is not a valid host or port\n")
+
+
+def test_an_address_without_a_password_is_printed_as_it_is(monkeypatch) -> None:
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example.com:3128")
+    monkeypatch.setenv("API_BASE_URL", "https://app.example.com:8443/api")
+    text = "https://app.example.com:8443/api through http://proxy.example.com:3128, pkg:npm/%40a/b@1:2\n"
+    out = io.StringIO()
+    GuardedStream(out).write(text)
+    assert out.getvalue() == text

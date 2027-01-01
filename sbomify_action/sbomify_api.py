@@ -236,7 +236,7 @@ class SbomifyApiClient:
             # Without the text, because it quotes the header.
             raise APIError("API request failed: InvalidHeader") from None
         except requests.exceptions.RequestException as e:
-            raise APIError(f"API request failed: {scrub_secrets(str(e))}") from e
+            raise APIError(f"API request failed: {scrub_secrets(str(e))}") from None
 
         if response.status_code == 401:
             raise AuthError(self._build_error("Authentication failed", response))

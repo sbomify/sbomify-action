@@ -15,6 +15,8 @@ import sys
 import threading
 from typing import Any
 
+from .redaction import mask_passwords
+
 # A zero-width space before the character that completes a command keeps the
 # text readable and stops the runner from parsing it. The runner skips
 # whitespace before ``::``, so this does too.
@@ -30,7 +32,10 @@ def defuse_commands(text: str) -> str:
 
 
 class GuardedStream:
-    """A text stream that defuses runner commands, except those we send on purpose."""
+    """A text stream that defuses runner commands, except those we send on purpose.
+
+    It masks the passwords of our addresses as well, because all output passes here.
+    """
 
     def __init__(self, stream: Any) -> None:
         self._stream = stream
@@ -42,7 +47,7 @@ class GuardedStream:
         """Write ``text``, taking into account how the current line began."""
         with self._lock:
             seen = self._line
-            safe = defuse_commands(seen + text)
+            safe = defuse_commands(seen + mask_passwords(text))
             self._stream.write(safe[len(seen) :])
             line = safe[max(safe.rfind("\n"), safe.rfind("\r")) + 1 :].lstrip()
             # The "x" stands for the part cut off, so that the rest is not

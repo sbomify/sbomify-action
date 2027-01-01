@@ -16,6 +16,7 @@ import os
 import socket
 import tempfile
 import threading
+import traceback
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -33,6 +34,7 @@ from sbomify_action._upload import (
     UploadResult,
     create_registry_with_sbomify,
 )
+from sbomify_action.exceptions import APIError
 from sbomify_action.sbomify_api import SbomifyApiClient
 from sbomify_action.upload import upload_sbom, upload_to_all
 
@@ -1622,6 +1624,16 @@ def test_any_other_failed_request_is_a_failed_upload(tmp_path, monkeypatch, erro
     monkeypatch.setattr(requests.Session, "request", Mock(side_effect=error))
     result = SbomifyDestination("token", "comp-1").upload(UploadInput(sbom_file=str(sbom), sbom_format="cyclonedx"))
     assert result.error_message == f"API request failed: {shown or error}"
+
+
+def test_a_proxy_address_that_cannot_be_read_does_not_show_its_password(tmp_path, monkeypatch):
+    for name in ("http_proxy", "https_proxy", "HTTP_PROXY", "all_proxy", "no_proxy", "NO_PROXY", "ALL_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", "http://builder:canary#1@127.0.0.1:9")
+    with pytest.raises(APIError) as caught:
+        SbomifyApiClient("https://sbomify.example.com", "token").list_components()
+    assert "is not a valid host or port" in str(caught.value)
+    assert "canary" not in "".join(traceback.format_exception(caught.value))
 
 
 def test_a_token_in_an_unexpected_error_is_masked(tmp_path, caplog):
