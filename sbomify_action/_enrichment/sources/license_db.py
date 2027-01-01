@@ -35,6 +35,7 @@ from typing import Any, Dict, Optional, Tuple
 import requests
 from packageurl import PackageURL
 
+from sbomify_action.http_client import github_auth_headers
 from sbomify_action.logging_config import logger
 from sbomify_action.tool_manifest import tools_release
 
@@ -64,26 +65,6 @@ DOWNLOAD_ATTEMPTS = 3
 
 # Cache directory (XDG compliant)
 DEFAULT_CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "sbomify" / "license-db"
-
-
-def _github_auth_headers() -> Dict[str, str]:
-    """Authorization header for the GitHub API when a token is available.
-
-    The releases API is rate limited to 60 requests/hour per IP when
-    unauthenticated, and CI runners share IPs, so this call fails
-    intermittently there. The failure is silent -- assets come back empty, the
-    database is skipped, and enrichment quietly continues with the other
-    sources -- which is why it surfaces as a flaky integration test rather than
-    an error. An authenticated call gets 5000/hour.
-
-    No token is required: without one the behaviour is exactly as before. The
-    token of a job on another server, GitHub Enterprise or Gitea, is that
-    server's and not for this one.
-    """
-    if os.environ.get("GITHUB_API_URL", "").rstrip("/") not in ("", "https://api.github.com"):
-        return {}
-    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
-    return {"Authorization": f"Bearer {token}"} if token else {}
 
 
 # Supported distros and their database file patterns
@@ -586,7 +567,7 @@ class LicenseDBSource:
                 GITHUB_RELEASES_API,
                 params={"per_page": MAX_RELEASES_TO_CHECK},
                 timeout=DEFAULT_TIMEOUT,
-                headers=_github_auth_headers(),
+                headers=github_auth_headers(),
             )
             response.raise_for_status()
 
