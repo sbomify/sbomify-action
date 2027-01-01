@@ -29,6 +29,7 @@ from typing import ClassVar
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
+from textual.content import Content
 from textual.widgets import Button, Static
 
 from sbomify_action.cli.wizard.screens._base import WizardScreen
@@ -158,8 +159,8 @@ class PagedFormScreen(WizardScreen):
 
     # -- helpers for subclasses ---------------------------------------
 
-    def _set_status(self, markup: str) -> None:
-        self.query_one("#form-status", Static).update(markup)
+    def _set_status(self, markup: str, **values: object) -> None:
+        self.query_one("#form-status", Static).update(Content.from_markup(markup, **values))
 
     @property
     def next_button(self) -> Button:

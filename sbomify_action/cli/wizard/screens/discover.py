@@ -7,6 +7,7 @@ from pathlib import PurePath
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
+from textual.content import Content
 from textual.widgets import Button, SelectionList, Static
 
 from sbomify_action.cli.wizard.screens._base import WizardScreen
@@ -219,19 +220,24 @@ class DiscoverScreen(WizardScreen):
         sel = self.query_one("#lockfile-list", SelectionList)
         default = self._default_selected()
         for idx, lf in enumerate(self.wizard.state.discovered):
-            label = f"{lf.rel_path}  [#5E5E5E]({lf.ecosystem})[/]"
+            label = "$path  [#5E5E5E]($ecosystem)[/]"
+            kind = ""
             if lf.nested_repo:
                 # Both fields are optional on DiscoveredLockfile, so an
                 # unset/unknown kind falls back to a neutral label rather
                 # than claiming "vendored".
                 kind = _NESTED_REPO_LABELS.get(lf.nested_repo_kind, "nested repo")
-                label += f"  [#F4B57F]({kind}: {lf.nested_repo})[/]"
+                label += "  [#F4B57F]($kind: $repo)[/]"
             # What starts ticked is decided by _default_selected: the
             # shallowest depth that has anything selectable, with nested-repo
             # lockfiles excluded entirely because they belong to another
             # repository. So a deeper lockfile of this repo's own is listed
             # and left unticked too, not only a vendored one.
-            sel.add_option((label, idx, idx in default))
+            # Filled in after the markup is read: a directory may be called "[slug]".
+            prompt = Content.from_markup(
+                label, path=str(lf.rel_path), ecosystem=lf.ecosystem, kind=kind, repo=str(lf.nested_repo)
+            )
+            sel.add_option((prompt, idx, idx in default))
         sel.focus()
 
     def action_toggle_selection(self) -> None:

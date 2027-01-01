@@ -55,7 +55,9 @@ from typing import Any, TypeVar
 
 import requests
 
+from ._runtime.child_env import child_environment
 from .exceptions import SBOMGenerationError
+from .http_client import github_auth_headers
 from .logging_config import logger
 from .tool_manifest import STAGE_RUNTIME, TOOLS_RELEASE, Bundle, bundle_for, tools_for_stage
 
@@ -488,7 +490,7 @@ def _verify_attestation(artifact: Path, bundle_url: str, label: str) -> None:
             str(artifact),
         ]
         try:
-            environment = {**os.environ, "COSIGN_MAX_ATTACHMENT_SIZE": _ATTESTATION_MAX_BLOB}
+            environment = {**child_environment(), "COSIGN_MAX_ATTACHMENT_SIZE": _ATTESTATION_MAX_BLOB}
             result = subprocess.run(  # noqa: S603
                 cmd, capture_output=True, text=True, timeout=_ATTESTATION_TIMEOUT, env=environment
             )
@@ -897,12 +899,6 @@ def _is_missing(exc: BaseException) -> bool:
     return False
 
 
-def _github_auth_headers() -> dict[str, str]:
-    """An Authorization header when a token is available, for the 5000/hour API limit."""
-    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
-    return {"Authorization": f"Bearer {token}"} if token else {}
-
-
 def _fallback_release(bundle: Bundle, arch: str) -> str | None:
     """The newest release before the pinned one that has this bundle in full.
 
@@ -921,7 +917,7 @@ def _fallback_release(bundle: Bundle, arch: str) -> str | None:
         response = requests.get(
             _BUNDLE_RELEASES_API,
             params={"per_page": _FALLBACK_RELEASES_TO_CHECK},
-            headers={"Accept": "application/vnd.github+json", **_github_auth_headers()},
+            headers={"Accept": "application/vnd.github+json", **github_auth_headers()},
             timeout=(_CONNECT_TIMEOUT, _CONNECT_TIMEOUT),
         )
         response.raise_for_status()

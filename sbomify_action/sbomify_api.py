@@ -17,6 +17,7 @@ from typing import Any, Iterator
 
 import requests
 
+from sbomify_action._runtime.redaction import scrub_secrets
 from sbomify_action.exceptions import APIError, AuthError, ForbiddenError, PlanLimitError
 from sbomify_action.http_client import get_default_headers
 from sbomify_action.logging_config import logger
@@ -80,6 +81,25 @@ VALID_DOCUMENT_TYPES = frozenset(
 VALID_COMPLIANCE_SUBCATEGORIES = frozenset({"nda", "soc2", "iso27001"})
 
 
+def connection_failure(error: Exception) -> str:
+    """Why a connection failed, such as a certificate or a proxy, without the request around it."""
+    return str(getattr(error.args[0] if error.args else None, "reason", None) or error)
+
+
+def http_error(prefix: str, response: requests.Response) -> str:
+    """Format ``prefix [status] - detail`` from a non-2xx response.
+
+    Without a ``detail`` it is the start of the body: a size limit is refused in
+    plain text, and a gateway sends a page or JSON of its own.
+    """
+    try:
+        detail = clean_validation_error(response.json().get("detail"))
+    except (ValueError, AttributeError):
+        detail = None
+    detail = detail or scrub_secrets(" ".join(response.text.split()))[:200]
+    return f"{prefix} [{response.status_code}]" + (f" - {detail}" if detail else "")
+
+
 def clean_validation_error(detail: Any) -> str | None:
     """Render an API error ``detail`` into human-readable text.
 
@@ -117,6 +137,31 @@ def clean_validation_error(detail: Any) -> str | None:
                 parts.append(str(item))
         return "; ".join(parts) if parts else None
     return str(detail)
+
+
+def created_id(response: requests.Response, *keys: str) -> str | None:
+    """The id of what an upload created, or None if the answer does not say.
+
+    A 2xx is not enough. A login page or a proxy in front of the API answers
+    200 too, and ``requests`` follows a redirect by turning the POST into a
+    GET, which stores nothing.
+    """
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    if not isinstance(body, dict):
+        return None
+    return next((body[key] for key in keys if isinstance(body.get(key), str) and body[key]), None)
+
+
+def no_id_message(what: str, response: requests.Response) -> str:
+    """What to tell the user when :func:`created_id` found nothing."""
+    return (
+        f"The server answered [{response.status_code}] but did not say which {what} it created, so the upload "
+        "does not count. Check that API_BASE_URL is the address of sbomify itself (https, if http redirects "
+        "there), and that no login page or proxy answers in its place."
+    )
 
 
 class SbomifyApiClient:
@@ -183,10 +228,15 @@ class SbomifyApiClient:
                 files=files,
                 timeout=timeout if timeout is not None else self.timeout,
             )
-        except requests.exceptions.ConnectionError:
-            raise APIError("Failed to connect to sbomify API")
+        except requests.exceptions.ConnectionError as e:
+            raise APIError(f"Failed to connect to sbomify API: {connection_failure(e)}") from e
         except requests.exceptions.Timeout:
             raise APIError("API request timed out")
+        except requests.exceptions.InvalidHeader:
+            # Without the text, because it quotes the header.
+            raise APIError("API request failed: InvalidHeader") from None
+        except requests.exceptions.RequestException as e:
+            raise APIError(f"API request failed: {scrub_secrets(str(e))}") from None
 
         if response.status_code == 401:
             raise AuthError(self._build_error("Authentication failed", response))
@@ -195,13 +245,7 @@ class SbomifyApiClient:
     @staticmethod
     def _build_error(prefix: str, response: requests.Response) -> str:
         """Format ``prefix [status] - detail`` from a non-2xx response."""
-        message = f"{prefix} [{response.status_code}]"
-        body = SbomifyApiClient._safe_json_dict(response)
-        if body is not None:
-            detail = SbomifyApiClient._clean_validation_error(body.get("detail"))
-            if detail:
-                message += f" - {detail}"
-        return message
+        return http_error(prefix, response)
 
     @staticmethod
     def _clean_validation_error(detail: Any) -> str | None:
@@ -244,8 +288,7 @@ class SbomifyApiClient:
             page_params["page_size"] = page_size
 
             response = self._request("GET", path, params=page_params)
-            if not response.ok:
-                raise APIError(self._build_error(f"Failed to {error_context}.", response))
+            self._raise_unless_ok(response, error_context)
 
             try:
                 data = response.json()
@@ -516,20 +559,74 @@ class SbomifyApiClient:
         )
 
     def find_component_sbom(self, component_id: str, version: str, sbom_format: str) -> str | None:
-        """ID of the newest SBOM at exactly ``(version, sbom_format)``, or None.
+        """ID of the newest SBOM at exactly ``(version, sbom_format)``, or None."""
+        return next(iter(self.find_component_sboms(component_id, version, sbom_format)), None)
+
+    def find_component_sboms(self, component_id: str, version: str, sbom_format: str) -> list[str]:
+        """IDs of the SBOMs at exactly ``(version, sbom_format)``, newest first.
+
+        There can be several: the backend also tells SBOMs apart by the
+        qualifiers of the root PURL, such as the architecture of an image.
 
         The filter params are re-checked client-side: a backend that
         predates the server-side filters ignores unknown query params and
         would otherwise return the full unfiltered listing, silently
         matching the wrong SBOM.
         """
+        found = []
         for item in self.list_component_sboms(component_id, version=version, sbom_format=sbom_format):
             sbom = item.get("sbom")
             if not isinstance(sbom, dict):
                 continue
             if sbom.get("version") == version and sbom.get("format") == sbom_format and sbom.get("id"):
-                return str(sbom["id"])
-        return None
+                found.append(str(sbom["id"]))
+        return found
+
+    def download_sbom(self, sbom_id: str) -> dict[str, Any]:
+        """The SBOM document as it was uploaded."""
+        path = f"/api/v1/sboms/{sbom_id}/download"
+        response = self._request("GET", path)
+        if response.status_code == 403:
+            response = self._get_as_anyone(path)
+        return self._dict_or_raise(response, f"download SBOM {sbom_id}")
+
+    def list_component_documents(self, component_id: str) -> list[dict[str, Any]]:
+        """List a component's documents, newest first, as ``{"document": {id, name, version, ...}, ...}``."""
+        return list(
+            self._paginate(f"/api/v1/components/{component_id}/documents", error_context="list component documents")
+        )
+
+    def get_document(self, document_id: str) -> dict[str, Any]:
+        """A document's metadata, with the ``sha256_hash`` of its file."""
+        return self._dict_or_raise(
+            self._request("GET", f"/api/v1/documents/{document_id}"), f"fetch document {document_id}"
+        )
+
+    def download_public_document(self, document_id: str) -> bytes:
+        """The file of a document that everybody may read."""
+        response = self._get_as_anyone(f"/api/v1/documents/{document_id}/download")
+        self._raise_unless_ok(response, f"download document {document_id}")
+        return response.content
+
+    def _get_as_anyone(self, path: str) -> requests.Response:
+        """GET without the token.
+
+        The token's scopes are checked before the visibility of the component,
+        so one made only for publishing may not read what everybody may.
+        """
+        return SbomifyApiClient(self.base_url, None, timeout=self.timeout)._request("GET", path)
+
+    def _raise_unless_ok(self, response: requests.Response, error_context: str) -> None:
+        if not response.ok:
+            error = ForbiddenError if response.status_code == 403 else APIError
+            raise error(self._build_error(f"Failed to {error_context}.", response))
+
+    def _dict_or_raise(self, response: requests.Response, error_context: str) -> dict[str, Any]:
+        self._raise_unless_ok(response, error_context)
+        data = self._safe_json_dict(response)
+        if data is None:
+            raise APIError(f"Failed to {error_context}: the answer is not a JSON object")
+        return data
 
     def get_augmentation_meta(self, component_id: str) -> dict[str, Any]:
         """Fetch augmentation metadata for a component.
@@ -910,16 +1007,7 @@ class SbomifyApiClient:
                     logger.info(f"Found existing legacy-named release 'Release {version}' for product {product_id}")
                     return legacy
 
-        err_msg = f"Failed to create release. [{response.status_code}]"
-        body = self._safe_json_dict(response)
-        if body is not None:
-            if "detail" in body:
-                err_msg += f" - {body['detail']}"
-            else:
-                err_msg += f" - {body}"
-        elif response.text:
-            err_msg += f" - Response: {response.text[:500]}"
-        raise APIError(err_msg)
+        raise APIError(self._build_error("Failed to create release.", response))
 
     def tag_sbom_with_release(self, sbom_id: str, release_id: str) -> None:
         """Associate an SBOM with a release. Idempotent on DUPLICATE_ARTIFACT."""
@@ -948,11 +1036,7 @@ class SbomifyApiClient:
                 logger.info(f"{label} {artifact_id} already tagged with release {release_id}")
                 return
 
-        err_msg = f"Failed to tag {label} with release. [{response.status_code}]"
-        body = self._safe_json_dict(response)
-        if body is not None and "detail" in body:
-            err_msg += f" - {body['detail']}"
-        raise APIError(err_msg)
+        raise APIError(self._build_error(f"Failed to tag {label} with release.", response))
 
     def link_release(self, release_id: str, product_id: str, version: str) -> None:
         """Link another product's release, by product and version, into ``release_id``.
@@ -970,10 +1054,7 @@ class SbomifyApiClient:
         if response.status_code == 409 and body is not None and body.get("error_code") == "CONFLICT":
             logger.info(f"Release {release_id} already includes {product_id}:{version}")
             return
-        err_msg = f"Failed to include {product_id}:{version} in release. [{response.status_code}]"
-        if body is not None and "detail" in body:
-            err_msg += f" - {body['detail']}"
-        raise APIError(err_msg)
+        raise APIError(self._build_error(f"Failed to include {product_id}:{version} in release.", response))
 
     # ------------------------------------------------------------------
     # OIDC trusted publishing

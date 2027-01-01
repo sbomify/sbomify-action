@@ -253,7 +253,13 @@ def obtain_sbomify_token_via_oidc(
             "ensure the workflow grants `permissions: id-token: write`."
         )
 
-    requested_audience = audience or default_audience_for(api_base_url)
+    own_audience = default_audience_for(api_base_url)
+    requested_audience = audience or own_audience
+    if requested_audience == DEFAULT_OIDC_AUDIENCE != own_audience:
+        logger.warning(
+            f"The OIDC token for {own_audience} names sbomify.com as its audience, so it is meant for another "
+            f"server. Set OIDC_GITHUB_AUDIENCE to '{own_audience}' on your server, then remove OIDC_AUDIENCE here."
+        )
     logger.info(
         f"Authenticating to sbomify via {provider.exchange_slug} OIDC "
         f"(component={component_id}, audience={requested_audience})"

@@ -9,18 +9,22 @@ multi-strategy emission lives outside the wizard.
 
 Templates are plain f-strings. PyYAML round-tripping silently mangles
 quoting of GitHub Actions expressions (``${{ … }}``) and reorders keys,
-which would force snapshot churn for cosmetic-only changes.
+which would force snapshot churn for cosmetic-only changes. Only the values
+that come from the user or the repository go through it, one at a time, so
+that they are quoted when they have to be (see ``_yaml``).
 """
 
 from __future__ import annotations
 
 import functools
+import json
 import logging
 import re
 import threading
 from pathlib import Path
 
 import requests
+import yaml
 
 from sbomify_action import __version__ as _PACKAGE_VERSION
 from sbomify_action.cli.wizard.discovery import slugify
@@ -246,6 +250,41 @@ def resolve_action_ref() -> str:
 resolve_action_ref.cache_clear = _resolve_action_ref_cached.cache_clear  # type: ignore[attr-defined]
 
 
+#: Numbers in YAML 1.2, which GitHub reads, but not in the YAML 1.1 PyYAML
+#: writes. A component id such as ``12e456`` would arrive as infinity.
+_YAML_1_2_NUMBER = re.compile(r"[-+]?(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][-+]?[0-9]+)?|0o[0-7]+")
+
+
+def _yaml(value: str, *, style: str | None = None, flow: bool = False) -> str:
+    """``value`` as YAML that reads back as the same string, on one line.
+
+    A value that needs no quotes stays plain, unless ``style`` names the quote
+    to use. ``flow`` returns a list with the value as its only item.
+    """
+    if not value.isprintable():
+        style = '"'  # The only style that can escape a line break.
+    elif _YAML_1_2_NUMBER.fullmatch(value):
+        style = "'"
+    dumped = yaml.safe_dump(
+        [value] if flow else value,
+        default_style=style,
+        default_flow_style=flow,
+        width=float("inf"),
+        allow_unicode=True,
+    )
+    return dumped.removesuffix("...\n").rstrip("\n")
+
+
+def _literal(value: str) -> str:
+    """``value`` for a place where GitHub evaluates expressions, which it must not be."""
+    return value.replace("${{", "${{ '${{' }}")
+
+
+def _filter(value: str) -> str:
+    """``value`` for a filter under ``on:``, where GitHub accepts no expression at all."""
+    return value.replace("${{", "*")
+
+
 def _format_extension(fmt: SbomFormat) -> str:
     """Map an SBOM format to the conventional output-file extension."""
     return "cdx.json" if fmt == "cyclonedx" else "spdx.json"
@@ -299,10 +338,10 @@ def _matrix_block(
             row_name = f"{row_slug}-{fmt}" if multi_format else row_slug
             output_file = f"{row_slug}.{ext}"
             row = (
-                "          - name: " + row_name + "\n"
-                "            component_name: " + c.name + "\n"
-                "            component_id: " + cid + "\n"
-                "            lockfile: " + rel + "\n"
+                "          - name: " + _yaml(row_name) + "\n"
+                "            component_name: " + _yaml(_literal(c.name)) + "\n"
+                "            component_id: " + _yaml(_literal(cid)) + "\n"
+                "            lockfile: " + _yaml(_literal(rel)) + "\n"
                 "            sbom_format: " + fmt + "\n"
                 "            output_file: " + output_file + "\n"
             )
@@ -311,12 +350,12 @@ def _matrix_block(
                 # it resolves the pinned commit to a version, attaches the
                 # component's existing SBOM at that version when one
                 # exists, and only generates + uploads otherwise.
-                row += "            submodule_path: " + c.lockfile.nested_repo + "\n"
+                row += "            submodule_path: " + _yaml(_literal(c.lockfile.nested_repo)) + "\n"
             if attestation:
                 if c.lockfile.nested_repo:
                     kind = "submodule" if c.lockfile.nested_repo_kind == "submodule" else "vendored repo"
                     row += (
-                        f"            # Deliberately NOT signed: {c.lockfile.nested_repo} is a {kind} — "
+                        f"            # Deliberately NOT signed: {_yaml(c.lockfile.nested_repo)} is a {kind} — "
                         "another repository's code. An attestation from this repo's workflow\n"
                         "            # would carry the wrong Sigstore identity and fail verification "
                         "against the repository the code actually comes from.\n"
@@ -330,10 +369,11 @@ def _matrix_block(
 
 def _trigger_block(strategy: ReleaseStrategy, branch: str, lockfile_paths: list[str]) -> str:
     """``on:`` block — picks push branches vs. tags vs. workflow_dispatch."""
-    paths_lines = "".join(f"      - '{p}'\n" for p in lockfile_paths)
+    paths_lines = "".join("      - " + _yaml(_filter(p), style="'") + "\n" for p in lockfile_paths)
     paths_lines += "      - '.github/workflows/sboms.yml'\n"
     if strategy == "trunk":
-        return f"on:\n  push:\n    branches: [{branch}]\n    paths:\n{paths_lines}  workflow_dispatch:\n"
+        branches = _yaml(_filter(branch), flow=True)
+        return f"on:\n  push:\n    branches: {branches}\n    paths:\n{paths_lines}  workflow_dispatch:\n"
     if strategy == "tag":
         # Version tags come in two common shapes: v-prefixed (v1.2.3) and
         # bare-numeric — plain SemVer (1.2.3) or CalVer (2026.7.1). ``v*``
@@ -375,15 +415,13 @@ def _version_step(strategy: ReleaseStrategy) -> str:
 
 
 def _permissions_block(mode: CredentialMode, attestation: bool) -> str:
-    """Job-level ``permissions:`` — only emitted when needed.
+    """The ``permissions:`` of the job, which gets the default of the repository without them.
 
+    - The checkout needs ``contents: read``.
     - OIDC mode adds ``id-token: write`` so the runner can mint a JWT.
     - Attestation needs ``attestations: write`` to upload the
-      provenance artifact, and ``contents: read`` to read the
-      workspace contents subject-path points at.
+      provenance artifact.
     """
-    if mode != "oidc" and not attestation:
-        return ""
     lines: list[str] = ["    permissions:"]
     if mode == "oidc":
         lines.append("      id-token: write   # required to mint the GitHub OIDC JWT")
@@ -433,7 +471,7 @@ def _env_block(
             *(["          NORMALIZE_VERSION: 'true'"] if normalize_version else []),
             "          SBOM_FORMAT: ${{ matrix.sbom_format }}",
             "          OUTPUT_FILE: ${{ matrix.output_file }}",
-            f"          API_BASE_URL: {api_base_url}",
+            f"          API_BASE_URL: {_yaml(_literal(api_base_url))}",
             "          SBOMIFY_CACHE_DIR: ${{ github.workspace }}/.sbomify-cache",
             "          SYFT_CACHE_DIR: ${{ github.workspace }}/.sbomify-cache/syft",
         ]
@@ -448,11 +486,9 @@ def _env_block(
         # [\"product_id:v1.2.3\"]" validation. The previous scalar
         # emission ("PRODUCT_RELEASE: 'pid:ver'") failed json.loads at
         # runtime and aborted the workflow before upload. Emit the
-        # JSON-array form so the parser accepts it. The literal
-        # ``\"`` inside YAML single quotes survives without further
-        # escaping because YAML treats single-quoted scalars as raw
-        # text (double-quote is the only escapable character there).
-        lines.append(f"          PRODUCT_RELEASE: '[\"{product_id}:${{{{ steps.ver.outputs.v }}}}\"]'")
+        # JSON-array form so the parser accepts it.
+        release = json.dumps([_literal(product_id) + ":${{ steps.ver.outputs.v }}"])
+        lines.append("          PRODUCT_RELEASE: " + _yaml(release, style="'"))
     return "\n".join(lines) + "\n"
 
 
@@ -599,7 +635,12 @@ def emit_workflow(
             "          submodules: recursive\n"
         )
     else:
-        checkout_step = f"      - uses: actions/checkout@{PINNED_CHECKOUT_SHA}  # {PINNED_CHECKOUT_VERSION}\n"
+        # Not with submodules, whose tags the action reads from the remote.
+        checkout_step = (
+            f"      - uses: actions/checkout@{PINNED_CHECKOUT_SHA}  # {PINNED_CHECKOUT_VERSION}\n"
+            "        with:\n"
+            "          persist-credentials: false\n"
+        )
 
     # Resolved by the caller (apply / review) so the GitHub lookup happens
     # once per run. Omitted by snapshot tests and ad-hoc callers — fall back

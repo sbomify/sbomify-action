@@ -245,6 +245,12 @@ class TestProjectNamesContainingDigits:
             ("bzip2-1.0.8", "bzip2"),
             ("log4j-2.25.0", "log4j"),
             ("sqlite3-3.45.0", "sqlite3"),
+            ("s2n-tls-1.5.0", "s2n-tls"),
+            ("socket.io@4.8.3", "socket.io"),
+            ("jackson-databind-2.17.0", "jackson-databind"),
+            ("release/My_App-1.2.3", "my-app"),
+            ("my-app-1.2.3", "MyApp"),
+            ("release-please-v16.3.0", "release-please"),
         ],
     )
     def test_not_mistaken_for_another_package(self, tag, repo):
@@ -264,6 +270,9 @@ class TestPathScopedTags:
             ("otelhttp/v1.20.0", "opentelemetry-go-contrib"),
             ("packages/meta/v1.3.0", "sdk"),
             ("bridges/otelslog/v0.5.0", "opentelemetry-go-contrib"),
+            ("jackson-databind-2.17.0", "jackson"),
+            ("tls-1.5.0", "s2n-tls"),
+            ("packages/my-app/v1.0.0", "my-app"),
         ],
     )
     def test_a_submodule_tag_is_another_package(self, tag, repo):

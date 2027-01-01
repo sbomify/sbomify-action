@@ -1,16 +1,24 @@
+import logging
 import os
 import tempfile
+import traceback
 import unittest
 from importlib import import_module
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+from click.testing import CliRunner
+
+from sbomify_action._yocto.models import YoctoPipelineResult
 from sbomify_action.cli.main import (
     SBOMIFY_PRODUCTION_API,
     Config,
+    cli,
     load_config,
 )
 from sbomify_action.exceptions import ConfigurationError
+from sbomify_action.http_client import check_api_url
 
 # Import the module using importlib to avoid shadowing by __init__.py exports
 cli_main_module = import_module("sbomify_action.cli.main")
@@ -28,6 +36,22 @@ class TestConfig(unittest.TestCase):
             config.validate()
 
         self.assertIn("sbomify API token is not defined", str(cm.exception))
+
+    def test_a_token_is_cleaned_or_refused_before_any_work(self):
+        """A trailing line break is common in a CI secret; anything else inside is a paste error."""
+        config = Config(token="test-token\r\n", component_id="test-component", sbom_file="/path/to/sbom.json")
+        config.validate()
+        self.assertEqual(config.token, "test-token")
+
+        for broken in ("canary\ncanary", "canary canary", "canary\u2026"):
+            config = Config(token=broken, component_id="test-component", sbom_file="/path/to/sbom.json")
+            with self.assertRaises(ConfigurationError) as cm:
+                config.validate()
+            self.assertIn("API token", str(cm.exception))
+            self.assertNotIn("canary", str(cm.exception))
+
+        # A run that sends nothing to sbomify does not use the token.
+        Config(token="a b", sbom_file="/path/to/sbom.json", component_id="", upload=False).validate()
 
     def test_config_validation_missing_component_id(self):
         """Test that Config raises ConfigurationError when component_id is missing and UPLOAD=true."""
@@ -401,7 +425,7 @@ class TestConfig(unittest.TestCase):
 
         self.assertIn("API base URL must include a valid hostname", str(cm.exception))
 
-    @patch.object(cli_main_module, "logger")
+    @patch("sbomify_action.http_client.logger")
     def test_config_url_validation_http_warning(self, mock_logger):
         """Test that Config issues warning for HTTP on non-localhost."""
         config = Config(
@@ -412,11 +436,9 @@ class TestConfig(unittest.TestCase):
         )
 
         config.validate()
-        mock_logger.warning.assert_called_with(
-            "Using HTTP (not HTTPS) for API communication - consider using HTTPS in production"
-        )
+        self.assertIn("API base URL is plain HTTP", mock_logger.warning.call_args.args[0])
 
-    @patch.object(cli_main_module, "logger")
+    @patch("sbomify_action.http_client.logger")
     def test_config_url_validation_http_localhost_no_warning(self, mock_logger):
         """Test that Config does not warn for HTTP on localhost."""
         config = Config(
@@ -1401,8 +1423,8 @@ class TestSpdx3AdviceIsRoutableAdvice(unittest.TestCase):
         self.assertIn("3.0.1", message)
 
     def test_the_empty_sbom_route_says_which_version_it_writes(self):
-        """create_empty_sbom writes 3.0.1 whatever was asked for, so naming it
-        beats implying the request is honoured."""
+        """create_empty_sbom writes no SPDX 3 but 3.0.1, so naming it beats
+        implying the request is honoured."""
         message = self._error("3.0.0")
 
         self.assertIn("which writes 3.0.1", message)
@@ -1498,6 +1520,69 @@ class TestTheThreeZeroLineIsNotOfferedAsARoute(unittest.TestCase):
 
     def test_the_versions_that_are_readable_still_are(self):
         self.assertIn("pass an existing 3.0.1 document", self._error("3.0.1"))
+
+
+@pytest.mark.parametrize(
+    ("url", "warns"),
+    [
+        ("http://sbomify.example.com", True),
+        ("http://localhost.example.com", True),
+        ("http://127.0.0.1.example.com:8000", True),
+        ("http://user@10.0.0.7/localhost", True),
+        ("https://sbomify.example.com/", False),
+        ("http://localhost:8000/", False),
+        ("http://sbomify.localhost", False),
+        ("http://127.0.0.1:8000", False),
+        ("http://0.0.0.0:8000", False),
+        ("http://[::1]:8000", False),
+    ],
+)
+def test_plain_http_is_reported_unless_it_stays_on_this_machine(url, warns, caplog):
+    with caplog.at_level(logging.WARNING, logger="sbomify_action"):
+        assert check_api_url(url, "THE_URL", login_allowed=True) == url.rstrip("/")
+    assert ("THE_URL is plain HTTP" in caplog.text) is warns
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["--api-base-url", "sbomify.example.com", "yocto", "image.spdx.json", "--release", "product:1.0"],
+        ["wizard", "--api-base-url", "sbomify.example.com"],
+    ],
+    ids=["yocto", "wizard"],
+)
+def test_every_command_checks_the_api_url(arguments, tmp_path, monkeypatch):
+    """Only the pipeline did. The other two sent the token to whatever was named."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli_main_module, "_wizard_in_ci", lambda: False)
+    monkeypatch.setattr("sbomify_action.cli.wizard.app.launch_wizard", lambda opts: 0)
+    monkeypatch.setattr("sbomify_action._yocto.pipeline.run_yocto_pipeline", lambda config: YoctoPipelineResult())
+    (tmp_path / "image.spdx.json").write_text("{}")
+    result = CliRunner().invoke(cli, ["--token", "t", *arguments])
+    assert isinstance(result.exception, ConfigurationError)
+    assert "API base URL must start with http:// or https://" in str(result.exception)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://builder:canary@sbomify.example.com",
+        "https://canary@sbomify.example.com",
+        "https://builder:canary#1@sbomify.example.com",
+        "https://builder:123#canary@sbomify.example.com",
+        "https://sbomify.example.com:canary",
+    ],
+)
+def test_a_login_in_the_server_url_is_refused_without_showing_it(url: str) -> None:
+    """requests would send it in place of our token."""
+    with pytest.raises(ConfigurationError) as caught:
+        check_api_url(url, "API base URL")
+    assert "canary" not in "".join(traceback.format_exception(caught.value))
+
+
+def test_the_dependency_track_url_may_hold_the_login_of_a_proxy_before_it() -> None:
+    url = "https://builder:secret@dtrack.example.com/api"
+    assert check_api_url(url, "DTRACK_API_URL", login_allowed=True) == url
 
 
 if __name__ == "__main__":

@@ -20,7 +20,6 @@ ConfigureSbom, which auto-selects the freshly-created profile.
 
 from __future__ import annotations
 
-from rich.markup import escape as rich_escape
 from textual.app import ComposeResult
 from textual.containers import Vertical
 from textual.widgets import Input, Static
@@ -236,9 +235,8 @@ class CreateProfileScreen(PagedFormScreen):
             # error message, which is both confusing and re-prompts
             # the user to submit a duplicate.
             if isinstance(result, str):
-                # API/exception text: drop the developer-facing status code
-                # and escape stray ``[`` so it can't be parsed as markup.
-                self._set_status(f"[#F87171]✗  {rich_escape(strip_status_codes(result))}[/]")
+                # API/exception text: drop the developer-facing status code.
+                self._set_status("[#F87171]✗  $error[/]", error=strip_status_codes(result))
                 self.next_button.disabled = False
                 return
             if isinstance(result, dict) and result.get("id"):
@@ -262,5 +260,5 @@ class CreateProfileScreen(PagedFormScreen):
             )
             self.next_button.disabled = False
         elif event.state == WorkerState.ERROR:
-            self._set_status(f"[#F87171]✗  Unexpected error: {event.worker.error}[/]")
+            self._set_status("[#F87171]✗  Unexpected error: $error[/]", error=event.worker.error)
             self.next_button.disabled = False

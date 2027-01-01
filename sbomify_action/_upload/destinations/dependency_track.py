@@ -25,16 +25,22 @@ import base64
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Optional
+from urllib.parse import urljoin, urlsplit
 
 import requests
 
+from sbomify_action.http_client import check_api_url, clean_credential
 from sbomify_action.logging_config import logger
+from sbomify_action.sbomify_api import connection_failure
 
 from ..protocol import DestinationConfig, UploadInput
 from ..result import UploadResult
 
 # Upload timeout in seconds
 UPLOAD_TIMEOUT = 120
+
+# Dependency Track takes 20,000,000 characters of base64 in JSON, which is this many bytes.
+MAX_JSON_BOM_SIZE = 15_000_000
 
 
 @dataclass
@@ -104,6 +110,16 @@ class DependencyTrackConfig(DestinationConfig):
         return bool(self.api_key and self.api_url)
 
 
+def _report_redirect(response: requests.Response, **_kwargs: Any) -> None:
+    """Warn when DTRACK_API_URL is not the final address, and name the host to set."""
+    if response.is_redirect:
+        target = urlsplit(urljoin(response.url, response.headers["Location"]))
+        logger.warning(
+            f"DTRACK_API_URL redirects to {target.scheme}://{target.hostname}, and the API key is sent there too. "
+            "Set DTRACK_API_URL to the final address."
+        )
+
+
 class DependencyTrackDestination:
     """
     Destination for uploading SBOMs to Dependency Track.
@@ -171,8 +187,7 @@ class DependencyTrackDestination:
 
         # Read SBOM file
         try:
-            with Path(input.sbom_file).open("r", encoding="utf-8") as f:
-                sbom_data = f.read()
+            sbom_data = Path(input.sbom_file).read_bytes()
         except FileNotFoundError:
             return UploadResult.failure_result(
                 destination_name=self.name,
@@ -185,20 +200,14 @@ class DependencyTrackDestination:
             )
 
         # Build the upload URL - append /v1/bom to the API base URL
-        url = f"{self._config.api_url}/v1/bom"
+        url = f"{check_api_url(self._config.api_url, 'DTRACK_API_URL', login_allowed=True)}/v1/bom"
 
         # Prepare headers
         headers = {
-            "X-Api-Key": self._config.api_key,
-            "Content-Type": "application/json",
+            "X-Api-Key": clean_credential(self._config.api_key, "DTRACK_API_KEY"),
         }
 
-        # Prepare payload
-        # Dependency Track expects base64-encoded BOM
-        bom_base64 = base64.b64encode(sbom_data.encode()).decode()
-
         payload: Dict[str, Any] = {
-            "bom": bom_base64,
             "autoCreate": self._config.auto_create,
             "isLatest": self._config.is_latest,
         }
@@ -237,18 +246,31 @@ class DependencyTrackDestination:
                 ),
             )
 
+        body: Dict[str, Any]
+        if len(sbom_data) <= MAX_JSON_BOM_SIZE:
+            send = requests.put
+            body = {"json": {**payload, "bom": base64.b64encode(sbom_data).decode()}}
+        else:
+            # The same fields as a form, which has no list of objects for the tags.
+            send = requests.post
+            form = {key: str(value).lower() if isinstance(value, bool) else value for key, value in payload.items()}
+            if self._config.project_tags:
+                form["projectTags"] = ",".join(self._config.project_tags)
+            body = {"data": form, "files": {"bom": sbom_data}}
+
         # Execute the upload
         try:
-            response = requests.put(
+            response = send(
                 url,
                 headers=headers,
-                json=payload,
                 timeout=UPLOAD_TIMEOUT,
+                hooks={"response": _report_redirect},
+                **body,
             )
-        except requests.exceptions.ConnectionError:
+        except requests.exceptions.ConnectionError as e:
             return UploadResult.failure_result(
                 destination_name=self.name,
-                error_message=f"Failed to connect to Dependency Track at {self._config.api_url}",
+                error_message=f"Failed to connect to Dependency Track at {self._config.api_url}: {connection_failure(e)}",
             )
         except requests.exceptions.Timeout:
             return UploadResult.failure_result(
@@ -280,23 +302,28 @@ class DependencyTrackDestination:
                 error_message=err_msg,
             )
 
-        # Extract token from response
-        token = None
-        response_metadata: Dict[str, Any] = {}
+        # Dependency Track answers every BOM it takes with the token of the task
+        # that processes it. A 2xx without one came from something else.
         try:
             response_data = response.json()
-            token = response_data.get("token")
-            response_metadata = response_data
-            if token:
-                logger.info(f"Dependency Track upload token: {token}")
-        except (ValueError, Exception):
-            logger.debug("Could not extract token from Dependency Track response")
+        except ValueError:
+            response_data = None
+        token = response_data.get("token") if isinstance(response_data, dict) else None
+        if not token:
+            return UploadResult.failure_result(
+                destination_name=self.name,
+                error_message=(
+                    f"The server answered [{response.status_code}] without an upload token, so the upload does not "
+                    "count. Check that DTRACK_API_URL is the address of the Dependency Track API server, and that no "
+                    "login page or proxy answers in its place."
+                ),
+            )
+        logger.info(f"Dependency Track upload token: {token}")
 
         logger.info("SBOM uploaded successfully to Dependency Track")
 
         return UploadResult.success_result(
             destination_name=self.name,
             sbom_id=token,  # Use token as sbom_id for consistency
-            validated=False,
-            metadata=response_metadata,
+            metadata=response_data,
         )

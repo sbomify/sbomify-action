@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 from sbomify_action.cli.main import _apply_sbom_version_override
+from sbomify_action.exceptions import SBOMValidationError
 
 
 def _make_spdx2_json(root_spdxid: str = "SPDXRef-Root", root_version: str = "1.0.0") -> dict:
@@ -76,14 +77,12 @@ class TestSpdx2VersionOverride(unittest.TestCase):
         """Without documentDescribes, packages[0] is a dependency, not the root."""
         sbom = _make_spdx2_json()
         del sbom["documentDescribes"]
-        result = self._write_and_override(sbom, "v3.0.0")
-
-        self.assertEqual(result["packages"], sbom["packages"])
+        with self.assertRaisesRegex(SBOMValidationError, "COMPONENT_VERSION 'v3.0.0'.*describes no package"):
+            self._write_and_override(sbom, "v3.0.0")
 
     def test_invalid_document_describes_type_versions_nothing(self):
         """If documentDescribes is not a list, nothing is described."""
         sbom = _make_spdx2_json()
         sbom["documentDescribes"] = {"invalid": "type"}
-        result = self._write_and_override(sbom, "v4.0.0")
-
-        self.assertEqual(result["packages"], sbom["packages"])
+        with self.assertRaisesRegex(SBOMValidationError, "describes no package"):
+            self._write_and_override(sbom, "v4.0.0")

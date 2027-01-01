@@ -27,7 +27,9 @@ from sbomify_action.sbomify_api import (
     VALID_COMPLIANCE_SUBCATEGORIES,
     VALID_DOCUMENT_TYPES,
     SbomifyApiClient,
-    clean_validation_error,
+    created_id,
+    http_error,
+    no_id_message,
 )
 
 # Default sbomify production API (kept in step with the SBOM destination).
@@ -110,10 +112,8 @@ class DocumentUploadResult:
     """Result of a document upload.
 
     Deliberately separate from :class:`~sbomify_action._upload.result.UploadResult`:
-    that one carries ``sbom_id``, ``validated`` and ``validation_error``, none of
-    which mean anything for a PDF, and stuffing a document id into a field named
-    ``sbom_id`` is exactly the kind of thing that later gets tagged into a
-    release as the wrong artifact kind.
+    stuffing a document id into its ``sbom_id`` is exactly the kind of thing that
+    later gets tagged into a release as the wrong artifact kind.
     """
 
     success: bool
@@ -239,30 +239,21 @@ def upload_document(
                 error_code="COMPONENT_NOT_FOUND",
             )
 
-        error_code = None
-        err_msg = f"Failed to upload document. [{response.status_code}]"
-        body = None
         try:
-            body = response.json()
-        except ValueError:
-            body = None
-        if isinstance(body, dict):
-            error_code = body.get("error_code")
-            cleaned = clean_validation_error(body.get("detail"))
-            if cleaned:
-                err_msg += f" - {cleaned}"
-        return DocumentUploadResult(success=False, error_message=err_msg, error_code=error_code)
+            error_code = response.json().get("error_code")
+        except (ValueError, AttributeError):
+            error_code = None
+        return DocumentUploadResult(
+            success=False,
+            error_message=http_error("Failed to upload document.", response),
+            error_code=error_code,
+        )
 
-    document_id = None
-    try:
-        data = response.json()
-        if isinstance(data, dict):
-            document_id = data.get("id") or data.get("document_id")
-    except ValueError:
-        logger.warning("Could not extract document ID from upload response")
+    document_id = created_id(response, "id", "document_id")
+    if document_id is None:
+        return DocumentUploadResult(success=False, error_message=no_id_message("document", response))
 
-    if document_id:
-        logger.info(f"Document ID: {document_id}")
+    logger.info(f"Document ID: {document_id}")
     logger.info("Document uploaded successfully to sbomify")
 
-    return DocumentUploadResult(success=True, document_id=str(document_id) if document_id else None)
+    return DocumentUploadResult(success=True, document_id=document_id)

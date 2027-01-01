@@ -5,6 +5,7 @@ from __future__ import annotations
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
+from textual.content import Content
 from textual.widgets import Button, Static
 
 from sbomify_action.cli.wizard.screens._base import WizardScreen
@@ -123,11 +124,14 @@ class DoneScreen(WizardScreen):
         if event.button.id == "finish":
             self.wizard.exit(0)
 
-    def _applied_summary(self) -> str:
+    def _applied_summary(self) -> Content:
         state = self.wizard.state
-        lines: list[str] = []
+        # Paths, ids and errors can contain '[', so they are filled in after
+        # the markup of their line is read.
+        fill = Content.from_markup
+        lines: list[str | Content] = []
         if state.created_product_id:
-            lines.append(f"[#86EFAC]✓[/]  [#CBCCCE]Product[/]    {state.created_product_id}")
+            lines.append(fill("[#86EFAC]✓[/]  [#CBCCCE]Product[/]    $id", id=state.created_product_id))
         if state.component_ids:
             # Reused components don't deserve the same green-checkmark
             # weight as newly-created ones — re-running the wizard
@@ -141,12 +145,12 @@ class DoneScreen(WizardScreen):
                 if cid in state.reused_component_ids:
                     glyph = "[#5E5E5E]·[/]"  # muted dot — reused, nothing changed
                     label = "[#5E5E5E]reused[/]"
-                    cid_style = f"[#5E5E5E]{cid}[/]"
+                    cid_style = "[#5E5E5E]$cid[/]"
                 else:
                     glyph = "[#86EFAC]+[/]"  # green plus — newly created
                     label = "[#86EFAC]created[/]"
-                    cid_style = f"[b]{cid}[/]"
-                lines.append(f"     {glyph}  {rel}  [#5E5E5E]→[/]  {cid_style}  {label}")
+                    cid_style = "[b]$cid[/]"
+                lines.append(fill(f"     {glyph}  $rel  [#5E5E5E]→[/]  {cid_style}  {label}", rel=rel, cid=cid))
         if state.attach_error:
             # Components were created but attach failed — surface this
             # prominently so the user knows their workflow file points at
@@ -154,19 +158,19 @@ class DoneScreen(WizardScreen):
             lines.append(
                 "[#F87171]✗[/]  [#CBCCCE]Attach[/]     [#F87171]failed — components are not linked to the product[/]"
             )
-            lines.append(f"     [#5E5E5E]reason: {state.attach_error}[/]")
+            lines.append(fill("     [#5E5E5E]reason: $error[/]", error=state.attach_error))
         # Dry-run "would write" rows use a muted glyph + label so the user
         # can tell from the summary that nothing actually hit disk. The
         # real-apply branch keeps the existing green ✓ + "Wrote" labeling.
         if state.is_dry_run:
             for path in state.written_files:
-                lines.append(f"[#5E5E5E]◌  would write[/]  {path}")
+                lines.append(fill("[#5E5E5E]◌  would write[/]  $path", path=path))
         else:
             for path in state.written_files:
-                lines.append(f"[#86EFAC]✓[/]  [#CBCCCE]Wrote[/]      {path}")
+                lines.append(fill("[#86EFAC]✓[/]  [#CBCCCE]Wrote[/]      $path", path=path))
         if not lines:
             lines.append("[#5E5E5E]◌  (nothing applied)[/]")
-        return "\n".join(lines)
+        return Content("\n").join(map(fill, lines))
 
     def _oidc_success(self) -> str:
         state = self.wizard.state
@@ -193,15 +197,15 @@ class DoneScreen(WizardScreen):
             ]
         )
 
-    def _oidc_instructions(self) -> str:
+    def _oidc_instructions(self) -> Content:
         state = self.wizard.state
         api_base = self.wizard.opts.api_base_url
         slug = state.facts.owner_repo_slug or "<owner>/<repo>"
-        lines: list[str] = []
+        lines: list[str | Content] = []
         # Explain WHY auto-registration didn't happen (private repo, missing
         # slug, not owner/admin, backend error) before the manual steps.
         if state.oidc_binding_note:
-            lines.extend([state.oidc_binding_note, ""])
+            lines.extend([Content(state.oidc_binding_note), ""])
         lines += [
             "Trusted publishing needs an OIDC binding per component in the sbomify UI.",
             "",
@@ -223,13 +227,13 @@ class DoneScreen(WizardScreen):
                 lines.append("For each component:")
             for rel, _err in state.oidc_failed_components.items():
                 cid = state.component_ids.get(rel, "")
-                lines.append(f"  · {rel}  →  {api_base}/component/{cid}/")
+                lines.append(Content(f"  · {rel}  →  {api_base}/component/{cid}/"))
         else:
             # Whole-step skip (no slug detected, or no components yet) — list
             # every applied component for manual setup.
             lines.append("For each component:")
             for rel, cid in state.component_ids.items():
-                lines.append(f"  · {rel}  →  {api_base}/component/{cid}/")
+                lines.append(Content(f"  · {rel}  →  {api_base}/component/{cid}/"))
         lines.extend(
             [
                 "",
@@ -237,7 +241,7 @@ class DoneScreen(WizardScreen):
                 "After that, pushing to the default branch will mint a short-lived token via OIDC and publish your first SBOM.",
             ]
         )
-        return "\n".join(lines)
+        return Content("\n").join(map(Content.from_markup, lines))
 
     def _oidc_dry_run_preview(self) -> str:
         state = self.wizard.state

@@ -7,6 +7,9 @@ OUTPUT_FILE are exactly the authored bytes.
 
 from __future__ import annotations
 
+import codecs
+import json
+
 import pytest
 
 from sbomify_action.cli.main import build_config, run_pipeline
@@ -171,6 +174,54 @@ def test_validate_sbom_accepts_utf8_bom(tmp_path):
     good = tmp_path / "bom.json"
     good.write_bytes(b'\xef\xbb\xbf{"bomFormat": "CycloneDX"}')
     assert validate_sbom(str(good)) == "cyclonedx"
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        {
+            "bomFormat": "CycloneDX",
+            "specVersion": "1.6",
+            "version": 1,
+            "metadata": {"component": {"type": "application", "name": "app", "version": "1"}},
+        },
+        {
+            "spdxVersion": "SPDX-2.3",
+            "dataLicense": "CC0-1.0",
+            "SPDXID": "SPDXRef-DOCUMENT",
+            "name": "app",
+            "documentNamespace": "https://example.com/app",
+            "creationInfo": {"created": "2026-01-01T00:00:00Z", "creators": ["Tool: x"]},
+            "packages": [{"name": "app", "SPDXID": "SPDXRef-app", "downloadLocation": "NOASSERTION"}],
+            "relationships": [
+                {
+                    "spdxElementId": "SPDXRef-DOCUMENT",
+                    "relationshipType": "DESCRIBES",
+                    "relatedSpdxElement": "SPDXRef-app",
+                }
+            ],
+        },
+    ],
+    ids=["cyclonedx", "spdx"],
+)
+def test_every_step_reads_a_file_with_a_utf8_bom(tmp_path, monkeypatch, document):
+    """Step 1 accepted it, and then packages were left out and augmentation crashed."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ADDITIONAL_PACKAGES", "pkg:pypi/extra-package@1.0.0")
+    (tmp_path / "sbomify.json").write_text('{"supplier": {"name": "Our Supplier"}}')
+    (tmp_path / "in.json").write_bytes(codecs.BOM_UTF8 + json.dumps(document).encode())
+    run_pipeline(build_config(sbom_file="in.json", upload=False, augment=True, output_file="out.json"))
+    written = (tmp_path / "out.json").read_text(encoding="utf-8")
+    assert json.loads(written)
+    assert "extra-package" in written
+    assert "Our Supplier" in written
+
+
+def test_a_utf8_bom_in_a_verbatim_artifact_stays(tmp_path, monkeypatch):
+    config, src = _vex_config(tmp_path, monkeypatch)
+    src.write_bytes(codecs.BOM_UTF8 + AUTHORED_VEX)
+    run_pipeline(config)
+    assert (tmp_path / "out.vex.json").read_bytes() == codecs.BOM_UTF8 + AUTHORED_VEX
 
 
 def test_detect_external_vex_format_accepts_utf8_bom(tmp_path):

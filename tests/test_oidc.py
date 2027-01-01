@@ -1,10 +1,13 @@
 """Unit tests for OIDC trusted-publishing support (sbomify_action.oidc)."""
 
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
+import pytest
 import requests
 
+from sbomify_action.cli.main import build_config, run_pipeline
 from sbomify_action.exceptions import OIDCBindingMissingError, OIDCExchangeError
 from sbomify_action.oidc import (
     DEFAULT_OIDC_AUDIENCE,
@@ -432,6 +435,24 @@ class TestObtainAudienceDefault(unittest.TestCase):
             )
         self.assertEqual(mock_get.call_args.kwargs["params"]["audience"], "stage.sbomify.com")
 
+    def test_the_audience_of_production_is_reported_for_any_other_server(self):
+        for url, audience, warns in (
+            ("https://sbomify.example.com", "sbomify.com", True),
+            ("https://sbomify.example.com", "other.example.com", False),
+            ("https://sbomify.example.com", None, False),
+            ("https://app.sbomify.com", "sbomify.com", False),
+            ("https://app.sbomify.com", None, False),
+        ):
+            with (
+                self.subTest(url=url, audience=audience),
+                patch.dict("os.environ", _gha_env(), clear=True),
+                patch("sbomify_action.oidc.requests.get", return_value=Mock(ok=True, json=lambda: {"value": "jwt"})),
+                patch("sbomify_action.oidc.exchange_for_sbomify_token", return_value=("t", 900)),
+                patch("sbomify_action.oidc.logger") as mock_logger,
+            ):
+                self.assertEqual(obtain_sbomify_token_via_oidc("comp-x", url, audience), "t")
+                self.assertIs(mock_logger.warning.called, warns)
+
 
 if __name__ == "__main__":
     unittest.main()
@@ -461,3 +482,24 @@ class TestProviderSlugIsValidated(unittest.TestCase):
             mock_post.return_value = Mock(status_code=200, json=lambda: {"access_token": "t", "expires_in": 900})
             exchange_for_sbomify_token("jwt", "component", "https://app.sbomify.com")
         assert mock_post.call_args.args[0] == "https://app.sbomify.com/api/v1/auth/oidc/github/exchange"
+
+
+@pytest.mark.parametrize("error", [OIDCBindingMissingError, OIDCExchangeError])
+@pytest.mark.parametrize("upload", [False, True])
+def test_only_a_run_that_needs_the_token_ends_when_there_is_none(tmp_path, monkeypatch, error, upload):
+    """``id-token: write`` may be there for another step, and AUGMENT has other sources."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sbomify_action.oidc.is_oidc_available", lambda: True)
+    monkeypatch.setattr("sbomify_action.oidc.obtain_sbomify_token_via_oidc", Mock(side_effect=error("refused")))
+    Path("sbomify.json").write_text('{"supplier": {"name": "Our Supplier"}}')
+    Path("in.json").write_text('{"bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1}')
+    config = build_config(
+        component_id="component", sbom_file="in.json", output_file="out.json", augment=True, upload=upload
+    )
+    if upload:
+        with pytest.raises(SystemExit) as stopped:
+            run_pipeline(config)
+        assert stopped.value.code == 1
+    else:
+        run_pipeline(config)
+        assert "Our Supplier" in Path("out.json").read_text()

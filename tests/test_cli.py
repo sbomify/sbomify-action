@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 from click.testing import CliRunner
 
+from sbomify_action._runtime.platforms.local import LocalPlatform
 from sbomify_action.cli.main import (
     SBOMIFY_PRODUCTION_API,
     SBOMIFY_VERSION,
@@ -27,6 +28,7 @@ from sbomify_action.cli.main import (
     evaluate_boolean,
 )
 from sbomify_action.exceptions import ConfigurationError
+from sbomify_action.logging_config import logger
 
 # Import the module object explicitly so we can patch its attributes (e.g. logger).
 # sbomify_action.cli.__init__.py re-exports the `main` function, so
@@ -64,7 +66,8 @@ class TestCLIHelp(unittest.TestCase):
 
     def test_no_args_shows_help_with_banner(self):
         """Test that running without arguments shows banner and help."""
-        result = self.runner.invoke(cli, [])
+        with patch.object(cli_main_module, "get_platform", return_value=LocalPlatform()):
+            result = self.runner.invoke(cli, [])
         self.assertEqual(result.exit_code, 0)
         # Check banner is shown (ASCII art contains "sbomify")
         self.assertIn("sbomify", result.output.lower())
@@ -72,6 +75,16 @@ class TestCLIHelp(unittest.TestCase):
         self.assertIn("--help", result.output)
         self.assertIn("--lock-file", result.output)
         self.assertIn("--sbom-file", result.output)
+
+    def test_no_input_in_ci_fails_and_names_the_inputs(self):
+        """A job whose input came out empty must not go green having made nothing."""
+        for env in ({"CI": "true"}, {"GITHUB_ACTIONS": "true", "LOCK_FILE": "", "SBOM_FILE": ""}):
+            with self.subTest(env=env), patch.object(cli_main_module.logger, "error") as error:
+                result = self.runner.invoke(cli, [], env=env)
+                self.assertEqual(result.exit_code, 1)
+                self.assertNotIn("Usage:", result.output)
+                for name in ("SBOM_FILE", "LOCK_FILE", "SOURCE_DIR", "DOCKER_IMAGE", "DOCUMENT_FILE"):
+                    self.assertIn(name, error.call_args.args[0])
 
     def test_env_var_input_does_not_show_help(self):
         """Test that env vars for input sources bypass the help screen (CI behavior)."""
@@ -661,6 +674,14 @@ class TestCLIVerboseQuiet(unittest.TestCase):
             self.assertNotEqual(result.exit_code, 0)
             self.assertIn("Cannot use both --verbose and --quiet", result.output)
 
+    @patch("sbomify_action.cli.main.run_pipeline")
+    def test_debug_messages_are_shown_with_verbose_only(self, _run):
+        """The handler had a level of its own, INFO, which --verbose did not lower."""
+        self.addCleanup(logger.setLevel, logger.level)
+        for flags, shown in ([], False), (["--verbose"], True):
+            result = self.runner.invoke(cli, [*flags, "--source-dir", ".", "--no-upload", "--no-telemetry"])
+            self.assertEqual("Telemetry disabled via --no-telemetry flag" in result.output, shown, result.output)
+
 
 class TestDeprecatedEnvVars(unittest.TestCase):
     """Test handling of deprecated environment variables."""
@@ -964,7 +985,8 @@ class TestSourceDirIsRecognisedAsInput(unittest.TestCase):
 
     def test_no_input_at_all_still_shows_help(self):
         """The guard must still fire when nothing is supplied."""
-        result = self.runner.invoke(cli, [], env={"UPLOAD": "false"})
+        with patch.object(cli_main_module, "get_platform", return_value=LocalPlatform()):
+            result = self.runner.invoke(cli, [], env={"UPLOAD": "false"})
         self.assertEqual(result.exit_code, 0)
         self.assertIn("Usage:", result.output)
 

@@ -43,11 +43,14 @@ import os
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
+from functools import cached_property
 from pathlib import Path
 from typing import Any
 
 from packageurl import PackageURL
 
+from sbomify_action._runtime import workspace_candidates
+from sbomify_action._runtime.child_env import child_environment
 from sbomify_action.logging_config import logger
 
 PLATFORMIO_INI = "platformio.ini"
@@ -72,6 +75,10 @@ _VARIABLE = re.compile(r"\$\{(?:([^\.\}\()]+)\.)?([^\}]+)\}")
 _INLINE_COMMENT = re.compile(r"\s+;.*$")
 
 
+#: What a log line has instead of an entry that cannot be printed.
+_UNSHOWN = "(an entry that may hold a secret)"
+
+
 class _Unresolvable(Exception):
     """An interpolation PlatformIO would resolve from something we cannot see."""
 
@@ -83,6 +90,10 @@ class ProjectConfig:
     handling, the same `extends` walk, the same multi-value splitting and the
     same interpolation rules. Anything it cannot resolve is left as the
     literal `${...}` so callers can treat it as unknown rather than guess.
+
+    Unlike PlatformIO it reads `extra_configs` only from inside the checkout:
+    the file belongs to the project being scanned, and must not be able to
+    name any other file of the machine that scans it.
     """
 
     _SYSENV_DIRS = {
@@ -115,7 +126,12 @@ class ProjectConfig:
         if resolved in seen:
             return
         seen.add(resolved)
-        self._parser.read(path, encoding="utf-8")
+        try:
+            self._parser.read(path, encoding="utf-8")
+        except configparser.Error as e:
+            # Its own message quotes the line, and the line may be anything.
+            line = getattr(e, "lineno", None) or next((number for number, _ in getattr(e, "errors", [])), "unknown")
+            raise configparser.Error(f"{path.name} is not a valid configuration file (line {line})") from None
         for pattern in self.get_list("platformio", "extra_configs"):
             if "${" in pattern:
                 continue
@@ -123,7 +139,45 @@ class ProjectConfig:
             if not os.path.isabs(pattern):
                 pattern = str(self.project_dir / pattern)
             for item in sorted(glob.glob(pattern, recursive=True)):
-                self._read(Path(item), seen)
+                if self._in_checkout(Path(item)):
+                    self._read(Path(item), seen)
+                else:
+                    logger.warning(
+                        f"PlatformIO: extra_configs file {item} is outside the checkout {self._checkout}; it is not read"
+                    )
+
+    @cached_property
+    def _checkout(self) -> Path:
+        """The outermost directory that is known to belong to the scanned checkout.
+
+        Its repository or the run's workspace, whichever holds more. A source
+        archive or a build context has no `.git`, and a submodule has its own
+        below the repository it is a part of.
+        """
+        above = (self.project_dir, *self.project_dir.parents)
+        roots = [self.project_dir]
+        # A home directory, even one that is kept in git, holds more than the project.
+        home = Path(os.path.expanduser("~")).resolve()
+        for directory in above:
+            if home.is_relative_to(directory):
+                break
+            git = directory / ".git"
+            if git.exists():
+                roots.append(directory)
+                if not git.is_file() or "/modules/" not in git.read_text(encoding="utf-8", errors="replace"):
+                    break
+        workspaces = (workspace.resolve() for workspace in workspace_candidates())
+        roots += [root for root in workspaces if root in above and not home.is_relative_to(root)]
+        return min(roots, key=lambda root: len(root.parts))
+
+    def _in_checkout(self, path: Path) -> bool:
+        """Whether `path`, with symlinks followed, is a file of the checkout itself."""
+        resolved = path.resolve()
+        if not resolved.is_relative_to(self._checkout):
+            return False
+        # .git/config is an INI file as well, and a CI checkout can keep its token
+        # there. A disk that ignores case opens it as .GIT too.
+        return all(part.casefold() != ".git" for part in resolved.relative_to(self._checkout).parts)
 
     @staticmethod
     def parse_multi_values(value: str) -> list[str]:
@@ -173,6 +227,10 @@ class ProjectConfig:
             return value
         if _depth > 20:
             raise _Unresolvable(f"{section}.{option} recurses")
+        return self._expand(section, value, _depth)
+
+    def _expand(self, section: str, value: str, _depth: int = 0) -> str:
+        """`value`, which an option of `section` holds, with interpolations expanded."""
 
         def expand(match: re.Match[str]) -> str:
             ref_section, ref_option = match.group(1), match.group(2)
@@ -182,7 +240,7 @@ class ProjectConfig:
                 # Build-time (SCons) variables stay as written.
                 return match.group(0)
             if ref_section == "sysenv":
-                return os.environ.get(ref_option, "")
+                return child_environment().get(ref_option, "")
             if ref_section == "this":
                 if ref_option == "__env__":
                     if not section.startswith("env:"):
@@ -205,6 +263,26 @@ class ProjectConfig:
         except _Unresolvable:
             value = self._raw(section, option)
         return self.parse_multi_values(value) if value else []
+
+    def shown(self, section: str, option: str, value: str) -> str:
+        """`value`, one entry of an option, for a log line: as the configuration writes it.
+
+        A `${sysenv.TOKEN}` in a library's URL is how PlatformIO documents
+        access to a private repository. The expanded URL is needed to match
+        the library, and must not be printed. The same goes for a variable
+        that names another option, which can come from any file that
+        `extra_configs` read. An entry spelled out under this option's own
+        name, as in a shared `[common] lib_deps`, is still named itself, but
+        without a login that its URL spells out.
+        """
+        for name in self._parser.sections():
+            raw = self._parser.get(name, option, fallback="")
+            if value == raw or value in self.parse_multi_values(raw):
+                return _without_login(value) or _UNSHOWN
+        for item in self.parse_multi_values(self._raw(section, option) or ""):
+            if value in self.parse_multi_values(self._expand(section, item)):
+                return _without_login(item) or _UNSHOWN
+        return _UNSHOWN
 
     def get_dir(self, option: str) -> Path | None:
         """A `[platformio]` directory option, or None if it cannot be resolved."""
@@ -260,6 +338,8 @@ class InstalledLibrary:
     #: Descriptive fields from the author's manifest. Never the version:
     #: that comes from what was installed.
     manifest: Manifest = field(default_factory=Manifest, compare=False)
+    #: Where it was fetched from, to match a requirement. May hold a token.
+    source: tuple[str, str] | None = field(default=None, compare=False, repr=False)
 
     @property
     def from_registry(self) -> bool:
@@ -648,17 +728,19 @@ def _read_metadata(library_dir: Path) -> InstalledLibrary | None:
     spec = data.get("spec")
     if not isinstance(spec, dict):
         spec = {}
-    uri = spec.get("uri") or None
+    source = spec.get("uri") or ""
+    owner, uri = _origin(spec)
     manifest, requires = _read_manifest(library_dir)
     return InstalledLibrary(
         name=name,
         version=version,
-        owner=spec.get("owner") or None,
+        owner=owner,
         uri=uri,
         commit=_git_commit(library_dir / ".git") if uri and _is_git_uri(uri) else None,
         spec_name=spec.get("name") or None,
         requires=requires,
         manifest=manifest,
+        source=_normalise_source(source) if source else None,
     )
 
 
@@ -684,10 +766,49 @@ def _parse_spec(entry: str) -> Requirement:
     return Requirement(name=name.strip(), owner=owner.strip() or None, spec=version.strip() or None)
 
 
+def _without_login(uri: str) -> str:
+    """`https://user:token@host/x?private_token=y#v1` -> `https://host/x#v1`, to print or publish.
+
+    PlatformIO records the URL it fetched from with the login in it, and the
+    URL becomes part of the SBOM. The query goes as a whole, because every
+    host has its own name for a token in it. The `git@` of an SSH URL is not
+    a secret.
+
+    Empty if an "@" is left after that, or a client may see the host end
+    earlier. It can belong to a password with a slash in it or to the URL
+    behind a mirror's, and a guess could print a password, or name a host the
+    library never came from. A plain "@" in a path costs that library its URL.
+    """
+    start, separator, rest = uri.partition("://")
+    if not separator:
+        return uri
+    authority, slash, path = rest.partition("/")
+    login, at, host = authority.rpartition("@")
+    if "@" in path or (at and re.search(r"[\\?#]", authority)):
+        return ""
+    url, hash_sign, ref = f"{host}{slash}{path}".partition("#")
+    return f"{start}://{'git@' if login == 'git' else ''}{url.partition('?')[0]}{hash_sign}{ref}"
+
+
+def _origin(spec: dict[str, Any]) -> tuple[str | None, str | None]:
+    """(registry account, URL) an installed package came from, as far as it can be published.
+
+    Neither if its URL cannot be: the account alone would claim the registry.
+    """
+    source = spec.get("uri") or ""
+    uri = _without_login(source)
+    return (spec.get("owner") or None, uri or None) if uri or not source else (None, None)
+
+
 def _normalise_source(uri: str) -> tuple[str, str]:
-    """(repository URL, ref) with the spelling differences PlatformIO ignores removed."""
+    """(repository URL, ref) with the spelling differences PlatformIO ignores removed.
+
+    Only to compare, never to show: it keeps the query, which can be all that
+    tells two downloads apart. A login is left out, since a token changes
+    between the install and the scan.
+    """
     url, _, ref = uri.partition("#")
-    url = url[4:] if url.startswith("git+") else url
+    url = re.sub(r"(://)[^/?\\]*@", r"\1", url.removeprefix("git+"), count=1)
     return url.rstrip("/").removesuffix(".git").lower(), ref.strip()
 
 
@@ -744,8 +865,8 @@ def _find(installed: list[InstalledLibrary], requirement: Requirement) -> Instal
     spec = requirement.spec or ""
     if "://" in spec or spec.startswith("git@"):
         wanted_url, wanted_ref = _normalise_source(spec)
-        same = [library for library in installed if library.uri and _normalise_source(library.uri)[0] == wanted_url]
-        exact = [library for library in same if not wanted_ref or _normalise_source(str(library.uri))[1] == wanted_ref]
+        same = [library for library in installed if library.source and library.source[0] == wanted_url]
+        exact = [library for library in same if not wanted_ref or library.source == (wanted_url, wanted_ref)]
         if exact or same:
             return (exact or same)[0]
         spec = ""
@@ -860,7 +981,7 @@ def _bundled_idf(directory: Path) -> tuple[str, str | None, str | None] | None:
 def _framework_package(
     directory: Path, metadata: dict[str, Any], manifest: dict[str, Any], kind: str
 ) -> list[FrameworkPackage]:
-    spec = _mapping(metadata.get("spec"))
+    owner, uri = _origin(_mapping(metadata.get("spec")))
     name = str(metadata.get("name") or manifest.get("name") or directory.name.split("@", 1)[0])
     version = str(metadata["version"])
     found: list[FrameworkPackage] = []
@@ -893,8 +1014,8 @@ def _framework_package(
             name=name,
             version=version,
             kind=kind,
-            owner=spec.get("owner") or None,
-            uri=spec.get("uri") or None,
+            owner=owner,
+            uri=uri,
             manifest=_json_manifest(manifest),
             cpe_product=cpe_product,
             bundles=tuple(package.purl for package in found),
@@ -992,7 +1113,10 @@ def _env_frameworks(config: ProjectConfig, env: str) -> tuple[str, list[Framewor
             if found:
                 break
     if found is None:
-        logger.info(f"PlatformIO: platform {platform_value} for env:{env} is not installed; it is left out")
+        logger.info(
+            f"PlatformIO: platform {config.shown(section, 'platform', platform_value)} for env:{env} is not installed; "
+            "it is left out"
+        )
         return name, []
     directory, metadata, platform = found
     platform_name = str(metadata.get("name") or platform.get("name") or name)
@@ -1171,9 +1295,10 @@ def resolve(ini_path: Path) -> Resolution:
         walk(reached)
         if unmatched:
             leftover = [library for library in installed if library not in reached]
+            shown = dict.fromkeys(config.shown(section, "lib_deps", entry) for entry in unmatched)
             logger.warning(
-                f"PlatformIO: env:{env} lib_deps {', '.join(unmatched)} could not be matched to an installed "
-                f"library; keeping {len(leftover)} installed but unreached libraries rather than guess"
+                f"PlatformIO: env:{env} lib_deps {', '.join(shown)} could not be matched to an "
+                f"installed library; keeping {len(leftover)} installed but unreached libraries rather than guess"
             )
             reached.extend(leftover)
             walk(leftover)

@@ -17,6 +17,7 @@ import os
 import subprocess
 from pathlib import Path
 
+from .child_env import child_environment
 from .protocol import VcsInfo
 from .vcs_url import normalize_repo_url
 
@@ -106,7 +107,7 @@ def _run_git(args: list[str], cwd: Path) -> str | None:
             text=True,
             timeout=GIT_TIMEOUT_SECONDS,
             check=False,
-            env={**os.environ, **git_safe_directory_env()},
+            env={**child_environment(), **git_safe_directory_env()},
         )
     except FileNotFoundError:
         # Raised both for a missing git binary and for a cwd that does not

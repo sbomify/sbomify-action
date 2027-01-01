@@ -14,6 +14,7 @@ from __future__ import annotations
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
+from textual.content import Content
 from textual.widgets import Button, Static
 from textual.worker import Worker, WorkerState
 
@@ -46,8 +47,6 @@ class ComponentsScreen(WizardScreen):
         self._reloading = False
 
     def compose_body(self) -> ComposeResult:
-        from rich.markup import escape as _esc
-
         existing = self.wizard.state.workspace.components if self.wizard.state.workspace else []
         # The API returns components in no particular order — sort by
         # name (case-insensitive) so the picker reads alphabetically.
@@ -58,20 +57,10 @@ class ComponentsScreen(WizardScreen):
                 str(c.get("id") or ""),
             ),
         )
-        # Escape API-supplied names before passing them as picker
-        # labels — PickOrCreate's OptionList renders labels as Rich
-        # markup, so a component literally named "widget [pre-release]"
-        # would otherwise have ``[pre-release]`` parsed as a markup tag
-        # and either crash the render or emit garbled output. The
-        # auto-match map keys by RAW name so a lockfile's
-        # suggested_name (eg "widget-py") still matches the picker
-        # entry — escaping is purely a rendering concern.
         existing_pairs = [
-            (_esc(str(c.get("name") or c.get("id") or "(unnamed)")), str(c.get("id"))) for c in existing if c.get("id")
+            (str(c.get("name") or c.get("id") or "(unnamed)"), str(c.get("id"))) for c in existing if c.get("id")
         ]
-        existing_by_name = {
-            str(c.get("name") or c.get("id") or "(unnamed)"): str(c.get("id")) for c in existing if c.get("id")
-        }
+        existing_by_name = dict(existing_pairs)
 
         # id so the responsive layer can hide the whole card in compact mode.
         # Its only child is ``wizard-help`` prose, so hiding just the prose
@@ -94,7 +83,7 @@ class ComponentsScreen(WizardScreen):
         # and the subtitle carries the ecosystem badge.
         for idx, lockfile in enumerate(self.wizard.state.selected):
             card = Vertical(classes="wizard-panel")
-            card.border_title = f"◇  {lockfile.rel_path}"
+            card.border_title = Content(f"◇  {lockfile.rel_path}")
             card.border_subtitle = lockfile.ecosystem
             with card:
                 # After a reload, prefer what the user had already chosen over
@@ -204,7 +193,7 @@ class ComponentsScreen(WizardScreen):
                 return
             components, error = result
             if error is not None:
-                self._set_status(f"[#F87171]Reload failed: {strip_status_codes(error)}[/]")
+                self._set_status("[#F87171]Reload failed: $error[/]", error=strip_status_codes(error))
                 return
             assert components is not None
             before = len(self.wizard.state.workspace.components) if self.wizard.state.workspace else 0
@@ -225,11 +214,11 @@ class ComponentsScreen(WizardScreen):
             self._set_status(summary)
         elif event.state == WorkerState.ERROR:
             self._reloading = False
-            self._set_status(f"[#F87171]Reload failed: {event.worker.error}[/]")
+            self._set_status("[#F87171]Reload failed: $error[/]", error=event.worker.error)
 
-    def _set_status(self, message: str) -> None:
+    def _set_status(self, markup: str, **values: object) -> None:
         try:
-            self.query_one("#components-status", Static).update(message)
+            self.query_one("#components-status", Static).update(Content.from_markup(markup, **values))
         except Exception:  # noqa: BLE001
             pass
 

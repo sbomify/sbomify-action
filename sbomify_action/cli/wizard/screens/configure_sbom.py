@@ -18,6 +18,7 @@ from typing import cast
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
+from textual.content import Content
 from textual.css.query import NoMatches
 from textual.widgets import Button, OptionList, RadioButton, RadioSet, Static
 from textual.widgets.option_list import Option
@@ -267,7 +268,7 @@ class ConfigureSbomScreen(WizardScreen):
                 id=self._CREATE_PROFILE_SENTINEL,
             )
         ]
-        options.extend(Option(label, id=pid) for label, pid in self._profiles)
+        options.extend(Option(Content(label), id=pid) for label, pid in self._profiles)
         return options
 
     def on_mount(self) -> None:
@@ -554,21 +555,20 @@ class ConfigureSbomScreen(WizardScreen):
         owns it (``__sbomify_wizard__`` sentinel present); keep
         as-is otherwise.
         """
-        from rich.markup import escape as _esc
-
         from sbomify_action.cli.wizard.io import sbomify_json_has_wizard_sentinel
 
         status = self.query_one("#json-config-status", Static)
         data = self.wizard.state.plan.sbomify_json_data
 
         lines: list[str] = []
+        sup_name: object = None
 
         # Form-fill status — what the user has typed so far.
         if data:
             supplier = data.get("supplier") if isinstance(data, dict) else None
             sup_name = supplier.get("name") if isinstance(supplier, dict) and supplier.get("name") else "(unnamed)"
             lines.append(
-                f"[#86EFAC]✓  Configured.[/] Supplier: [b]{_esc(str(sup_name))}[/]. "
+                "[#86EFAC]✓  Configured.[/] Supplier: [b]$supplier[/]. "
                 "[#5E5E5E]Press [b]Next[/] to review, or pick the radio again to edit.[/]"
             )
         else:
@@ -598,7 +598,7 @@ class ConfigureSbomScreen(WizardScreen):
                     'the file or add a top-level [b]"__sbomify_wizard__": {}[/] key.[/]'
                 )
 
-        status.update("\n\n".join(lines))
+        status.update(Content.from_markup("\n\n".join(lines), supplier=sup_name))
 
     def _selected_profile_id(self) -> str | None:
         """Read the picker's highlighted profile id, or None when nothing

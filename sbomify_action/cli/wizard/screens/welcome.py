@@ -6,6 +6,7 @@ from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
+from textual.content import Content
 from textual.css.query import NoMatches
 from textual.widgets import Button, Static
 
@@ -204,7 +205,10 @@ class WelcomeScreen(WizardScreen):
         repo = Vertical(classes="wizard-panel")
         repo.border_title = "This repository"
         with repo:
-            yield Static("\n".join(self._repo_lines()))
+            facts = self.wizard.state.facts
+            branch = facts.current_branch or facts.default_branch
+            lines = "\n".join(self._repo_lines())
+            yield Static(Content.from_markup(lines, name=facts.suggested_repo_name, branch=branch))
 
     def compose_actions(self) -> ComposeResult:
         with Horizontal(classes="button-row"):
@@ -282,8 +286,8 @@ class WelcomeScreen(WizardScreen):
         facts = self.wizard.state.facts
         lockfile_count = len(self.wizard.state.discovered)
         lines = [
-            f"[#CBCCCE]Repository[/]  [b]{facts.suggested_repo_name}[/]",
-            f"[#CBCCCE]Branch    [/]  {facts.current_branch or facts.default_branch}",
+            "[#CBCCCE]Repository[/]  [b]$name[/]",
+            "[#CBCCCE]Branch    [/]  $branch",
             f"[#CBCCCE]Visibility[/]  {self._visibility_chip(facts.visibility)}",
             f"[#CBCCCE]Lockfiles [/]  [b]{lockfile_count}[/] found",
         ]

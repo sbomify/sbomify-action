@@ -127,7 +127,7 @@ def test_reload_reports_api_failure_without_losing_state(tmp_path: Path, _):
 
     app = _app(tmp_path)
     api = MagicMock()
-    api.list_components.side_effect = APIError("boom [503]")
+    api.list_components.side_effect = APIError('No route [GET] [/api/v1] [A=" [503]')
     app.state.api = api
 
     async def scenario():
@@ -142,7 +142,7 @@ def test_reload_reports_api_failure_without_losing_state(tmp_path: Path, _):
             assert app.state.workspace.components == EXISTING
             assert _rows(screen, 0) == 2
             status = str(screen.query_one("#components-status").visual)
-            assert "failed" in status.lower()
+            assert status == 'Reload failed: No route [GET] [/api/v1] [A="'
 
     asyncio.run(scenario())
 

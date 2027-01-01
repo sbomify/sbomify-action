@@ -18,11 +18,11 @@ from sbomify_action.exceptions import SBOMGenerationError
 from sbomify_action.logging_config import logger
 from sbomify_action.runtimes import ensure_runtime, fetching_is_enabled, host_runs_runtimes
 
-from ..protocol import FormatVersion, GenerationInput
+from ..protocol import SPDX_VERSIONS, FormatVersion, GenerationInput
 from ..result import GenerationResult
 from ..utils import convert_to_spdx, run_command
 
-#: Versions cyclonedx-gomod can emit via --spec-version.
+#: Versions cyclonedx-gomod can emit via -output-version.
 GOMOD_CYCLONEDX_VERSIONS = ("1.4", "1.5", "1.6")
 GOMOD_CYCLONEDX_DEFAULT = "1.6"
 
@@ -31,8 +31,8 @@ GOMOD_CYCLONEDX_DEFAULT = "1.6"
 #: actions/checkout and actions/setup-go, read out of .github/workflows and
 #: not part of the shipped software. The resolver knows the build closure; a
 #: scanner is guessing at it from files on disk.
-GOMOD_SPDX_VERSIONS = ("SPDX-2.3",)
-GOMOD_SPDX_DEFAULT = "SPDX-2.3"
+GOMOD_SPDX_VERSIONS = SPDX_VERSIONS
+GOMOD_SPDX_DEFAULT = "2.3"
 
 
 def _has_go_source(lock_file: str | None) -> bool:
@@ -138,6 +138,7 @@ class CycloneDXGomodGenerator:
         # gomod writes CycloneDX; SPDX is converted from it.
         produced = output.with_suffix(".cyclonedx.json") if wants_spdx else output
         output_file_abs = str(produced)
+        tool_version = GOMOD_CYCLONEDX_DEFAULT if wants_spdx else spec_version
 
         try:
             ensure_runtime("cyclonedx-gomod")
@@ -148,17 +149,19 @@ class CycloneDXGomodGenerator:
                 "cyclonedx-gomod",
                 "mod",
                 "-json",
+                "-output-version",
+                tool_version,
                 "-output",
                 output_file_abs,
                 "-std",
                 str(project_dir),
             ]
-            logger.info(f"Running cyclonedx-gomod for {input.lock_file_name} (CycloneDX {spec_version})")
+            logger.info(f"Running cyclonedx-gomod for {input.lock_file_name} (CycloneDX {tool_version})")
             run_command(cmd, "cyclonedx-gomod", timeout=600, cwd=str(project_dir))
             if wants_spdx:
                 if not produced.exists():
                     raise SBOMGenerationError("cyclonedx-gomod produced no document to convert")
-                convert_to_spdx(produced, output, project_dir)
+                convert_to_spdx(produced, output, project_dir, spec_version)
                 produced.unlink(missing_ok=True)
         except SBOMGenerationError as e:
             return GenerationResult.failure_result(

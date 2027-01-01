@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
+import os
 from concurrent.futures import ThreadPoolExecutor
 
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Container, Horizontal, Vertical
+from textual.content import Content
 from textual.widgets import Button, Input, LoadingIndicator, Static
 from textual.worker import Worker, WorkerState
 
 from sbomify_action.cli.wizard.screens._base import WizardScreen, strip_status_codes
 from sbomify_action.cli.wizard.state import WorkspaceSnapshot
-from sbomify_action.exceptions import APIError, AuthError, ForbiddenError
+from sbomify_action.exceptions import APIError, AuthError, ConfigurationError, ForbiddenError
 from sbomify_action.logging_config import logger
 from sbomify_action.sbomify_api import SbomifyApiClient
 
@@ -197,7 +199,14 @@ class AuthenticateScreen(WizardScreen):
         input_box = self.query_one("#token", Input)
         if existing:
             input_box.value = existing
-            self._start_auth(existing)
+            if existing == os.environ.get("TOKEN") != os.environ.get("SBOMIFY_TOKEN"):
+                # A common name, so it may hold the token of some other service.
+                self._set_status(
+                    "Filled in from [b]TOKEN[/] in your shell env. Press [b]Enter[/] if it is for sbomify."
+                )
+                self.query_one("#submit", Button).focus()
+            else:
+                self._start_auth(existing)
         else:
             input_box.focus()
 
@@ -236,6 +245,9 @@ class AuthenticateScreen(WizardScreen):
             thread=True,
             exclusive=True,
             description="Talking to sbomify…",
+            # on_worker_state_changed shows the error. Textual would otherwise
+            # exit and print a traceback with every local, the token included.
+            exit_on_error=False,
         )
 
     def _auth_worker(self, token: str) -> tuple[SbomifyApiClient | None, WorkspaceSnapshot | None, str | None]:
@@ -249,6 +261,8 @@ class AuthenticateScreen(WizardScreen):
         client = SbomifyApiClient(base_url, token)
         try:
             client.whoami()
+        except ConfigurationError as e:
+            return None, None, str(e)
         except AuthError as e:
             return None, None, f"Token rejected: {e}"
         except APIError as e:
@@ -359,32 +373,30 @@ class AuthenticateScreen(WizardScreen):
         # scoped tokens; surfacing the name lets the user catch a
         # misdirection here before any components are created.
         if workspace.display_name:
-            ws_clause = f"  Workspace: [b]{workspace.display_name}[/]."
+            ws_clause = "  Workspace: [b]$name[/]."
         else:
             ws_clause = ""
         self._set_status(
             f"[#86EFAC]✓  Authenticated.[/]{ws_clause}  Loaded "
             f"[b]{len(workspace.products)}[/] product(s), "
             f"[b]{len(workspace.components)}[/] component(s), "
-            f"[b]{len(workspace.contact_profiles)}[/] contact profile(s)."
+            f"[b]{len(workspace.contact_profiles)}[/] contact profile(s).",
+            name=workspace.display_name,
         )
         from sbomify_action.cli.wizard.screens.product import ProductScreen
 
         self.wizard.push_screen(ProductScreen())
 
     def _on_auth_error(self, message: str) -> None:
-        from rich.markup import escape as rich_escape
-
         self.query_one("#auth-progress", Container).remove_children()
         self.query_one("#submit", Button).disabled = False
         self.query_one("#token", Input).disabled = False
         self.query_one("#token", Input).focus()
-        # API error text: drop the developer-facing status code and escape
-        # stray ``[`` so it can't be parsed as markup.
-        self._set_status(f"[#F87171]{rich_escape(strip_status_codes(message))}[/]")
+        # API error text: drop the developer-facing status code.
+        self._set_status("[#F87171]$error[/]", error=strip_status_codes(message))
 
-    def _set_status(self, markup: str) -> None:
-        self.query_one("#auth-status", Static).update(markup)
+    def _set_status(self, markup: str, **values: object) -> None:
+        self.query_one("#auth-status", Static).update(Content.from_markup(markup, **values))
 
     def _token_help(self) -> str:
         return (

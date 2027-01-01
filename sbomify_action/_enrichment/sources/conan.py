@@ -1,9 +1,18 @@
 """Conan Center data source for C/C++ package metadata.
 
-Uses the Conan Python API to fetch package metadata from Conan Center on-demand.
-This is the authoritative source for Conan packages.
+Reads the metadata out of a recipe without running it. A Conan recipe is a
+Python program, and so is what Conan's own library loads on the way to one:
+``.conanrc`` and ``conanws.py`` from the working directory, profile plugins,
+and the recipes of all dependencies. In our case that would be code from the
+scanned project and from strangers, in a process that holds the user's tokens.
+
+So this asks Conan Center for the text of ``conanfile.py`` and takes the
+attributes that are written as plain values. One that is computed is left out,
+and the generic sources that come after this one may still have it.
 """
 
+import ast
+import re
 from typing import Any, Dict, Optional
 
 import requests
@@ -11,78 +20,73 @@ from packageurl import PackageURL
 
 from sbomify_action.logging_config import logger
 
+from ..exceptions import TransientSourceError
 from ..metadata import NormalizedMetadata
 from ..sanitization import normalize_vcs_url
 from .purl import PURL_TYPE_TO_SUPPLIER
 
+CONAN_CENTER_API = "https://center2.conan.io/v2/conans"
+DEFAULT_TIMEOUT = 10  # seconds
+
+#: The longest recipe on Conan Center is far below this.
+MAX_RECIPE_BYTES = 1_000_000
+
+#: What Conan allows in a name and in a version. It leaves out "/", "#" and
+#: "@", which would make the request ask for something else.
+_REFERENCE_PART = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_+.-]*")
+
+_METADATA_ATTRIBUTES = frozenset({"license", "description", "homepage", "url", "author"})
+
 # Simple in-memory cache
 _cache: Dict[str, Optional[NormalizedMetadata]] = {}
-
-# Cache for Conan API instance and initialization state
-_conan_api: Optional[Any] = None
-_conan_available: Optional[bool] = None
-_profiles: Optional[tuple[Any, Any]] = None
 
 
 def clear_cache() -> None:
     """Clear the Conan metadata cache."""
-    global _conan_api, _conan_available, _profiles
     _cache.clear()
-    _conan_api = None
-    _conan_available = None
-    _profiles = None
 
 
-def _get_conan_api() -> Optional[Any]:
-    """Get or create the Conan API instance."""
-    global _conan_api, _conan_available
+def read_recipe(source: str) -> dict[str, Any]:
+    """The metadata attributes a ``conanfile.py`` writes as plain values.
 
-    if _conan_available is False:
-        return None
-
-    if _conan_api is not None:
-        return _conan_api
-
+    The text is parsed, never executed.
+    """
     try:
-        from conan.api.conan_api import ConanAPI
+        module = ast.parse(source)
+    except (SyntaxError, ValueError, MemoryError, RecursionError) as e:
+        logger.debug(f"Could not parse a Conan recipe: {type(e).__name__}")
+        return {}
 
-        _conan_api = ConanAPI()
-        _conan_available = True
-        logger.debug("Conan API initialized successfully")
-        return _conan_api
-    except ImportError:
-        logger.debug("Conan library not available")
-        _conan_available = False
-        return None
-    except Exception as e:
-        logger.warning(f"Failed to initialize Conan API: {e}")
-        _conan_available = False
-        return None
-
-
-def _get_profiles(api: Any) -> Optional[tuple[Any, Any]]:
-    """Get or create Conan profiles."""
-    global _profiles
-
-    if _profiles is not None:
-        return _profiles
-
-    try:
-        # Get default profiles (will auto-detect if not configured)
-        profile_host = api.profiles.get_profile([])
-        profile_build = api.profiles.get_profile([])
-        _profiles = (profile_host, profile_build)
-        return _profiles
-    except Exception as e:
-        logger.warning(f"Failed to get Conan profiles: {e}")
-        return None
+    recipe = next(
+        (
+            node
+            for node in module.body
+            if isinstance(node, ast.ClassDef)
+            and any(ast.unparse(base).rpartition(".")[2] == "ConanFile" for base in node.bases)
+        ),
+        None,
+    )
+    attributes: dict[str, Any] = {}
+    for statement in recipe.body if recipe else []:
+        match statement:
+            case ast.Assign(targets=[ast.Name(id=name)], value=value) if name in _METADATA_ATTRIBUTES:
+                try:
+                    literal = ast.literal_eval(value)
+                except (ValueError, TypeError, MemoryError, RecursionError):
+                    logger.debug(f"The Conan recipe computes its {name}; leaving it out")
+                    continue
+                # Only a license may be a list.
+                items = literal if name == "license" and isinstance(literal, (list, tuple)) else [literal]
+                if all(isinstance(item, str) for item in items):
+                    attributes[name] = literal
+    return attributes
 
 
 class ConanSource:
     """
     Data source for Conan Center (C/C++ package registry) packages.
 
-    This source uses the Conan Python API to fetch package metadata from Conan Center.
+    This source reads the package's recipe on Conan Center.
     It's the authoritative source for Conan packages and should be tried first
     before generic sources like ecosyste.ms.
 
@@ -105,32 +109,30 @@ class ConanSource:
 
     def fetch(self, purl: PackageURL, session: requests.Session) -> Optional[NormalizedMetadata]:
         """
-        Fetch metadata from Conan Center via Python API.
+        Fetch metadata from the package's recipe on Conan Center.
 
         Args:
             purl: Parsed PackageURL for a Conan package
-            session: requests.Session (not used, but required by protocol)
+            session: requests.Session with configured headers
 
         Returns:
             NormalizedMetadata if successful, None otherwise
         """
-        # Get Conan API
-        api = _get_conan_api()
-        if api is None:
-            logger.debug("Conan API not available, skipping Conan enrichment")
+        # A recipe belongs to one version, so without one there is nothing to look up.
+        if not purl.version or not all(_REFERENCE_PART.fullmatch(part) for part in (purl.name, purl.version)):
+            logger.debug(f"Not a Conan Center reference: {purl.name}/{purl.version}")
             return None
 
-        # Get profiles
-        profiles = _get_profiles(api)
-        if profiles is None:
-            logger.debug("Conan profiles not available, skipping Conan enrichment")
+        # Conan Center has only packages without a user and channel ("_" stands for
+        # none). One that has them is somebody's own, with the same name at best.
+        # The namespace is where some tools put the user.
+        owners = (purl.namespace, purl.qualifiers.get("user"), purl.qualifiers.get("channel"))
+        if any(owner not in (None, "", "_") for owner in owners):
+            logger.debug(f"Not a Conan Center package: {purl.name}/{purl.version} has a user or channel")
             return None
-
-        profile_host, profile_build = profiles
 
         # Build cache key
-        version = purl.version or "latest"
-        cache_key = f"conan:{purl.name}:{version}"
+        cache_key = f"conan:{purl.name}:{purl.version}"
 
         # Check cache
         if cache_key in _cache:
@@ -138,68 +140,52 @@ class ConanSource:
             return _cache[cache_key]
 
         try:
-            # Build the requires string
-            if purl.version:
-                requires = f"{purl.name}/{purl.version}"
-            else:
-                requires = purl.name
+            logger.debug(f"Fetching Conan metadata for: {purl.name}/{purl.version}")
+            recipe = self._fetch_recipe(f"{CONAN_CENTER_API}/{purl.name}/{purl.version}/_/_", session)
+        except requests.exceptions.Timeout:
+            logger.warning(f"Timeout fetching Conan metadata for {purl.name}")
+            raise TransientSourceError(f"Timeout from {self.name}") from None
+        except (requests.exceptions.RequestException, ValueError) as e:
+            logger.warning(f"Error fetching Conan metadata for {purl.name}: {e}")
+            raise TransientSourceError(f"{type(e).__name__} from {self.name}") from None
 
-            logger.debug(f"Fetching Conan metadata for: {requires}")
+        metadata = self._normalize_recipe(purl.name, read_recipe(recipe)) if recipe else None
+        if metadata is None:
+            logger.debug(f"No metadata on Conan Center for: {purl.name}/{purl.version}")
 
-            # Get remotes
-            remotes = api.remotes.list()
+        # Cache result
+        _cache[cache_key] = metadata
+        return metadata
 
-            # Load dependency graph
-            graph = api.graph.load_graph_requires(
-                requires=[requires],
-                tool_requires=None,
-                profile_host=profile_host,
-                profile_build=profile_build,
-                lockfile=None,
-                remotes=remotes,
-                update=False,
-            )
-
-            # Find our package in the graph
-            metadata = self._extract_metadata_from_graph(purl.name, graph)
-
-            # Cache result
-            _cache[cache_key] = metadata
-            return metadata
-
-        except Exception as e:
-            error_msg = str(e).lower()
-            if "not found" in error_msg or "unable to find" in error_msg:
-                logger.debug(f"Package not found in Conan Center: {purl.name}")
-            else:
-                logger.warning(f"Error fetching Conan metadata for {purl.name}: {e}")
-            _cache[cache_key] = None
+    def _fetch_recipe(self, reference_url: str, session: requests.Session) -> str | None:
+        """The text of the latest revision's ``conanfile.py``, or None if there is none."""
+        latest = session.get(f"{reference_url}/latest", timeout=DEFAULT_TIMEOUT)
+        if latest.status_code == 404:
+            return None
+        latest.raise_for_status()
+        revision = str(latest.json().get("revision"))
+        if not _REFERENCE_PART.fullmatch(revision):
             return None
 
-    def _extract_metadata_from_graph(self, package_name: str, graph: Any) -> Optional[NormalizedMetadata]:
+        response = session.get(f"{reference_url}/revisions/{revision}/files/conanfile.py", timeout=DEFAULT_TIMEOUT)
+        if response.status_code == 404 or len(response.content) > MAX_RECIPE_BYTES:
+            return None
+        response.raise_for_status()
+        return response.content.decode("utf-8", errors="replace")
+
+    def _normalize_recipe(self, package_name: str, recipe: dict[str, Any]) -> Optional[NormalizedMetadata]:
         """
-        Extract metadata from a Conan dependency graph.
+        Turn the attributes of a recipe into NormalizedMetadata.
 
         Args:
-            package_name: Name of the package to find
-            graph: Conan Deps graph object
+            package_name: Name of the package
+            recipe: The attributes, as :func:`read_recipe` returns them
 
         Returns:
-            NormalizedMetadata with extracted fields, or None if not found
+            NormalizedMetadata with extracted fields, or None if there are none
         """
-        # Find the node matching our package name
-        conanfile = None
-        for node in graph.nodes:
-            if node.conanfile and node.conanfile.name == package_name:
-                conanfile = node.conanfile
-                break
-
-        if not conanfile:
-            logger.debug(f"Package not found in Conan graph: {package_name}")
-            return None
-
         # Extract license
-        license_val = getattr(conanfile, "license", None)
+        license_val = recipe.get("license")
         licenses = []
         if license_val:
             # License can be a string or tuple
@@ -209,10 +195,10 @@ class ConanSource:
                 licenses = [str(license_val)]
 
         # Extract other fields
-        description = getattr(conanfile, "description", None)
-        homepage = getattr(conanfile, "homepage", None)
-        url = getattr(conanfile, "url", None)  # Usually the conan-center-index repo
-        author = getattr(conanfile, "author", None)
+        description = recipe.get("description")
+        homepage = recipe.get("homepage")
+        url = recipe.get("url")  # Usually the conan-center-index repo
+        author = recipe.get("author")
 
         # Normalize repository URL
         repository_url = normalize_vcs_url(url) if url else None

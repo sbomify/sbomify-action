@@ -627,6 +627,24 @@ class TestAuditEntry(unittest.TestCase):
         self.assertIn("supplier.name", summary)
 
 
+def test_an_audit_entry_is_one_line_whatever_it_records(tmp_path, capsys):
+    """Names and licences come from the scanned project; they must not add lines of their own."""
+    trail = AuditTrail()
+    forged = '\n[2026-01-01T00:00:00Z] OVERRIDE component.version SET "9.9"'
+    trail.record_license_sanitized("MIT" + forged, "name:MIT\r::add-mask::e", component="left-pad" + forged)
+    trail.record_url_rejected("homepage", "javascript:x\u2028" + forged, "scheme\x1b[2K")
+
+    trail.write_audit_file(str(tmp_path / "audit_trail.txt"))
+    trail.print_to_stdout_for_attestation()
+
+    for text in ((tmp_path / "audit_trail.txt").read_text(encoding="utf-8"), capsys.readouterr().out):
+        entries = [line for line in text.splitlines() if line.startswith("[")]
+        assert len(entries) == 2
+        assert all(" SANITIZATION " in entry for entry in entries)
+        assert not any(line.startswith("::add-mask") for line in text.splitlines())
+        assert "left-pad\\n[2026" in text
+
+
 class TestAuditTrail(unittest.TestCase):
     """Tests for the AuditTrail class."""
 

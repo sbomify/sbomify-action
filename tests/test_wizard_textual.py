@@ -9,6 +9,7 @@ visual fidelity checks.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -185,6 +186,76 @@ async def test_escape_from_authenticate_returns_to_discover(tmp_path: Path, monk
         await pilot.press("escape")
         await pilot.pause()
         assert isinstance(app.screen, DiscoverScreen)
+
+
+@pytest.mark.parametrize(
+    ("environment", "waits"),
+    [({"TOKEN": "t"}, True), ({"SBOMIFY_TOKEN": "t"}, False), ({"SBOMIFY_TOKEN": "t", "TOKEN": "other"}, False)],
+)
+async def test_a_token_from_the_common_variable_waits_for_enter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, environment: dict[str, str], waits: bool
+) -> None:
+    """$TOKEN may belong to another service, and it was sent before anyone was asked."""
+    from sbomify_action.cli.wizard.screens.authenticate import AuthenticateScreen
+    from sbomify_action.cli.wizard.screens.product import ProductScreen
+
+    for name in "TOKEN", "SBOMIFY_TOKEN":
+        monkeypatch.delenv(name, raising=False)
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    _stub_discovery(monkeypatch, [])
+    client = _stub_client(monkeypatch)
+    app = WizardApp(replace(_opts(tmp_path), token="t"))
+    async with app.run_test() as pilot:
+        app.push_screen(AuthenticateScreen())
+        await pilot.pause(0.5)
+        assert client.whoami.called is not waits
+        if waits:
+            assert "TOKEN in your shell" in str(app.screen.query_one("#auth-status").render())
+            await pilot.press("enter")
+            await pilot.pause(0.5)
+        client.whoami.assert_called_once()
+        assert isinstance(app.screen, ProductScreen)
+
+
+@pytest.mark.parametrize(
+    ("token", "crash", "message"),
+    [
+        ("canary secret", None, "The API token contains a space"),
+        ("canary-secret", RuntimeError("boom"), "Unexpected error: boom"),
+    ],
+)
+async def test_a_failed_login_stays_on_the_screen_and_never_shows_the_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, token: str, crash: Exception | None, message: str
+) -> None:
+    """A crashed worker ends the app with a traceback that prints every local."""
+    from textual.widgets import Input, Static
+
+    from sbomify_action.cli.wizard.screens.authenticate import AuthenticateScreen
+
+    _stub_discovery(monkeypatch, [])
+    if crash:
+        _stub_client(monkeypatch).whoami.side_effect = crash
+    opts = WizardOptions(
+        token=None,
+        api_base_url="https://app.sbomify.test",
+        repo_root=tmp_path,
+        output_dir=tmp_path / ".github" / "workflows",
+        dry_run=True,
+    )
+    app = WizardApp(opts)
+    async with app.run_test() as pilot:
+        app.push_screen(AuthenticateScreen())
+        await pilot.pause()
+        app.screen.query_one("#token", Input).value = token
+        await pilot.press("enter")
+        for _ in range(100):
+            await pilot.pause(0.02)
+            if status := str(app.screen.query_one("#auth-status", Static).render()):
+                break
+        assert message in status
+        assert "canary" not in status
+        assert not app.screen.query_one("#token", Input).disabled
 
 
 async def test_welcome_to_discover_navigates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -806,7 +877,7 @@ async def test_apply_plan_limit_offers_reuse_and_retries(tmp_path: Path, monkeyp
     app = WizardApp(_opts(tmp_path, dry_run=False))
     async with app.run_test() as pilot:
         app.state.api = MagicMock()
-        app.state.workspace = WorkspaceSnapshot(products=[{"id": "p1", "name": "Existing"}], team_key="acme")
+        app.state.workspace = WorkspaceSnapshot(products=[{"id": "p1", "name": "Existing [/prod]"}], team_key="acme")
         app.state.plan.create_product = "Notipus"
         app.push_screen(ApplyScreen())
         await pilot.pause()
@@ -817,7 +888,7 @@ async def test_apply_plan_limit_offers_reuse_and_retries(tmp_path: Path, monkeyp
         assert isinstance(screen, ApplyScreen)
         continue_btn = screen.query_one("#continue", Button)
         assert not continue_btn.disabled, "reuse-existing must be actionable after a product plan-limit failure"
-        assert "retry" in str(continue_btn.label).lower()
+        assert str(continue_btn.label) == "Use 'Existing [/prod]' & retry ▸"
         # The pinned banner must NOT leak the HTTP status code.
         banner = screen.query_one("#apply-error-banner")
         assert "[403]" not in str(banner.render())

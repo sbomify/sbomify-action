@@ -1,4 +1,5 @@
 import atexit
+import codecs
 import json
 import logging
 import os
@@ -18,12 +19,19 @@ if TYPE_CHECKING:
 
 import click
 import sentry_sdk
+from sentry_sdk.integrations.atexit import AtexitIntegration
+from sentry_sdk.integrations.dedupe import DedupeIntegration
+from sentry_sdk.integrations.excepthook import ExcepthookIntegration
 from sentry_sdk.integrations.logging import LoggingIntegration
+from sentry_sdk.integrations.threading import ThreadingIntegration
 
 # Add cyclonedx imports for proper SBOM handling
 from .. import format_display_name
 from .._runtime import CIPlatform, get_platform, legacy_workspaces, workspace_candidates
-from .._upload import VALID_BOM_TYPES, VALID_DESTINATIONS
+from .._runtime.child_env import close_own_environment
+from .._runtime.output_guard import guard_output
+from .._upload import VALID_BOM_TYPES, VALID_DESTINATIONS, DocumentUploadInput
+from .._upload.published import find_published_document, find_published_sbom
 from ..additional_packages import inject_additional_packages
 from ..augmentation import augment_sbom_from_file
 from ..console import (
@@ -63,6 +71,7 @@ from ..generation import (
     generate_sbom,
     process_lock_file,
 )
+from ..http_client import check_api_url, clean_credential
 from ..logging_config import logger
 from ..release_version import (
     names_another_package,
@@ -158,7 +167,6 @@ SPDX_LOGICAL_OPERATORS = [" OR ", " AND ", " WITH "]
 SBOMIFY_PRODUCTION_API = "https://app.sbomify.com"
 SBOMIFY_TOOL_NAME = "sbomify-action"
 SBOMIFY_VENDOR_NAME = "sbomify"
-LOCALHOST_PATTERNS = ["127.0.0.1", "localhost", "0.0.0.0"]
 VALID_SBOM_FORMATS: tuple[str, ...] = ("cyclonedx", "spdx")
 NONE_SENTINEL = "none"
 
@@ -398,6 +406,8 @@ class Config:
         # - Managing releases (uses sbomify API)
         # Augmentation is opportunistic — handled separately at runtime.
         if self.requires_sbomify_api:
+            # Now rather than after the SBOM is built, which can take an hour.
+            self.token = clean_credential(self.token, "The sbomify API token")
             if not self.token:
                 # Allow missing token when GitHub OIDC trusted publishing is available —
                 # the pipeline will exchange the OIDC JWT for a short-lived token at runtime.
@@ -425,6 +435,12 @@ class Config:
                     operations.append("PRODUCT_RELEASE is set")
                 reason = " or ".join(operations)
                 raise ConfigurationError(f"Component ID is not defined (required when {reason})")
+
+        if self.product_releases and self.upload and not self.uploads_to_sbomify:
+            raise ConfigurationError(
+                "PRODUCT_RELEASE needs the 'sbomify' upload destination: a release is made of artifacts stored "
+                "there. Add 'sbomify' to UPLOAD_DESTINATIONS or remove PRODUCT_RELEASE."
+            )
 
         inputs = [self.sbom_file, self.lock_file, self.source_dir, self.docker_image, self.document_file]
         if sum(bool(x) for x in inputs) > 1:
@@ -529,14 +545,38 @@ class Config:
                 self.augment = False
                 self.enrich = False
 
+        if self.component_purl:
+            from packageurl import PackageURL
+
+            try:
+                PackageURL.from_string(self.component_purl)
+            except ValueError as e:
+                raise ConfigurationError(
+                    f"Invalid COMPONENT_PURL '{self.component_purl}': {e}. "
+                    "Expected format: pkg:type/namespace/name@version"
+                ) from e
+
         # Validate spec_version against sbom_format.
         #
         # Only lock files and Docker images run through the generator plugins whose
         # capabilities these tuples describe, so the check is scoped to them:
-        #   * additional-packages-only mode builds the document itself and can
-        #     bootstrap SPDX 3.0.1 (additional_packages.create_empty_sbom)
+        #   * additional-packages-only mode builds the document itself, with
+        #     limits of its own (additional_packages.create_empty_sbom)
         #   * a real SBOM_FILE never consults spec_version at all
         # Enforcing generator limits on those would reject workflows that work.
+        if self.spec_version and self.is_additional_packages_only:
+            from .._generation import SPDX_VERSIONS
+            from ..serialization import get_supported_cyclonedx_versions
+
+            writable = (
+                get_supported_cyclonedx_versions() if self.sbom_format == "cyclonedx" else [*SPDX_VERSIONS, "3.0.1"]
+            )
+            if self.spec_version not in writable:
+                raise ConfigurationError(
+                    f"Invalid spec_version '{self.spec_version}' for an SBOM built only from additional packages. "
+                    f"Supported for {format_display_name(self.sbom_format)}: {', '.join(writable)}."
+                )
+
         uses_generator_plugin = not self.is_additional_packages_only and bool(self.lock_file or self.docker_image)
 
         if self.spec_version and uses_generator_plugin:
@@ -571,9 +611,9 @@ class Config:
                         " Docker image -- no generator plugin emits any SPDX 3."
                     )
                     if readable:
-                        # The empty-SBOM route always writes 3.0.1, whatever
-                        # was asked for, so say which version it hands back
-                        # rather than implying it honours this one.
+                        # The empty-SBOM route writes no SPDX 3 but 3.0.1, so
+                        # say which version it hands back rather than implying
+                        # it honours this one.
                         hint += (
                             " Two other routes produce one:"
                             f" pass an existing {self.spec_version} document as SBOM_FILE, or use"
@@ -660,38 +700,7 @@ class Config:
                     "RELEASE_INCLUDES needs PRODUCT_RELEASE: it says what the releases in PRODUCT_RELEASE include."
                 )
 
-        # Validate API base URL format with proper parsing
-        self._validate_api_url()
-
-    def _validate_api_url(self) -> None:
-        """
-        Validate and normalize the API base URL.
-
-        Raises:
-            ConfigurationError: If URL format is invalid
-        """
-        from urllib.parse import urlparse
-
-        try:
-            parsed = urlparse(self.api_base_url)
-        except Exception as e:
-            raise ConfigurationError(f"Invalid API base URL format: {e}")
-
-        # Validate scheme
-        if not parsed.scheme or parsed.scheme not in ("http", "https"):
-            raise ConfigurationError("API base URL must start with http:// or https://")
-
-        # Validate hostname
-        if not parsed.netloc:
-            raise ConfigurationError("API base URL must include a valid hostname")
-
-        # Security warning for HTTP on non-localhost
-        if parsed.scheme == "http" and not any(localhost in parsed.netloc for localhost in LOCALHOST_PATTERNS):
-            logger.warning("Using HTTP (not HTTPS) for API communication - consider using HTTPS in production")
-
-        # Remove trailing slash if present for consistency
-        if self.api_base_url.endswith("/"):
-            self.api_base_url = self.api_base_url.rstrip("/")
+        self.api_base_url = check_api_url(self.api_base_url, "API base URL")
 
 
 def _repository_name() -> Optional[str]:
@@ -1175,8 +1184,68 @@ def _is_user_error_record(hint: dict[str, Any]) -> bool:
     return bool(getattr(hint.get("log_record"), "sbomify_user_error", False))
 
 
+#: What an event may say about the run and the release. The tags and the ``ci``
+#: context name the repository only when it is public (``telemetry_tags``).
+_TELEMETRY_EVENT_KEYS = ("event_id", "timestamp", "level", "platform", "release", "environment", "sdk", "tags")
+_TELEMETRY_CONTEXTS = ("ci", "runtime", "trace")
+
+
+def _without_content(event: dict[str, Any], hint: dict[str, Any]) -> dict[str, Any]:
+    """Reduce an event to what failed and where in our code.
+
+    The action runs in other people's jobs. A tool's output, an exception's
+    text and the command line can hold their paths, package names and
+    credentials, and there is no telling which. So the event is built again from
+    a list of what may be sent, and everything else, including whatever a later
+    SDK adds, stays on the runner.
+    """
+    reduced = {key: event[key] for key in _TELEMETRY_EVENT_KEYS if key in event}
+    if contexts := {key: value for key, value in event.get("contexts", {}).items() if key in _TELEMETRY_CONTEXTS}:
+        reduced["contexts"] = contexts
+
+    if values := event.get("exception", {}).get("values"):
+        reduced["exception"] = {"values": [_exception_without_content(value) for value in values]}
+
+    if record := hint.get("log_record"):
+        # Set by the generators to group by tool; see _log_error_grouped.
+        fingerprint = event.get("fingerprint") or []
+        if fingerprint[:1] == ["tool-error"]:
+            message = f"{fingerprint[1]} failed"
+        else:
+            message = f"Error logged at {record.module}.{record.funcName}:{record.lineno}"
+            fingerprint = ["log", record.module, record.funcName or ""]
+        reduced["logentry"] = {"message": message}
+        # An exception already groups by its type and stack.
+        if "exception" not in reduced:
+            reduced["fingerprint"] = fingerprint
+
+    return reduced
+
+
+def _exception_without_content(value: dict[str, Any]) -> dict[str, Any]:
+    """Keep an exception's type and stack, without its message, source lines or local paths."""
+    reduced: dict[str, Any] = {key: value[key] for key in ("type", "module") if key in value}
+    if mechanism := value.get("mechanism"):
+        reduced["mechanism"] = {key: mechanism[key] for key in ("type", "handled") if key in mechanism}
+    if frames := (value.get("stacktrace") or {}).get("frames"):
+        reduced["stacktrace"] = {
+            "frames": [
+                {
+                    key: frame[key]
+                    for key in ("filename", "function", "module", "lineno", "in_app")
+                    # Relative to the package it belongs to, unless Python could not tell.
+                    if key in frame and not (key == "filename" and os.path.isabs(frame[key] or ""))
+                }
+                for frame in frames
+            ]
+        }
+    return reduced
+
+
 def initialize_sentry() -> None:
     """Initialize Sentry for error tracking.
+
+    SECURITY.md lists what is sent; keep it in step with ``_without_content``.
 
     Can be disabled by setting TELEMETRY to any recognised false value
     (``false``, ``0``, ``no``, ``off``, ``disabled``, …).
@@ -1251,21 +1320,19 @@ def initialize_sentry() -> None:
         if _is_auth_failure(message):
             return None
 
-        return event
+        return _without_content(event, hint)
 
     sentry_sdk.init(
         dsn=sentry_dsn,
-        traces_sample_rate=1.0,
-        # sentry-sdk 3 replaced transaction-based profiles_sample_rate with
-        # a session sample rate; "trace" profiles while a transaction runs.
-        profile_session_sample_rate=1.0,
-        profile_lifecycle="trace",
         before_send=before_send,  # type: ignore[arg-type]
         release=f"sbomify-action@{SBOMIFY_VERSION}",
-        # sentry-sdk 3 folds send_default_pii and include_local_variables into
-        # data_collection. user_info keeps what send_default_pii=True sent.
+        # Unset, the SDK takes SENTRY_ENVIRONMENT, which names the environment of
+        # the scanned project. Only a report to the user's own Sentry may say it.
+        environment=None if os.getenv("SENTRY_DSN") else "production",
+        # before_send drops these too; not collecting them is cheaper.
+        max_breadcrumbs=0,
         data_collection={
-            "user_info": True,
+            "user_info": False,
             # Don't capture frame locals — they can hold OIDC JWTs / Bearer
             # tokens if an unexpected exception fires inside sbomify_action.oidc.
             "stack_frame_variables": False,
@@ -1276,7 +1343,16 @@ def initialize_sentry() -> None:
         # filters in before_send above keep applying to them). level=None turns
         # off 3.x's Sentry Logs upload, which ships INFO+ records past
         # before_send and so past the user-error and auth-failure filters.
-        integrations=[LoggingIntegration(level=None, event_level=logging.ERROR)],
+        # Named one by one: the defaults also record the command line and the
+        # installed packages, and add tracing headers to every request made.
+        default_integrations=False,
+        integrations=[
+            LoggingIntegration(level=None, event_level=logging.ERROR),
+            ExcepthookIntegration(),
+            ThreadingIntegration(),
+            DedupeIntegration(),
+            AtexitIntegration(),
+        ],
     )
 
     # Set the action version as a tag (always safe to send)
@@ -1837,18 +1913,16 @@ def load_sbom_from_file(file_path: str) -> tuple[str, dict[str, Any], object]:
         SBOMValidationError: If SBOM cannot be parsed
     """
     try:
-        with Path(file_path).open("r", encoding="utf-8") as f:
+        with Path(file_path).open("r", encoding="utf-8-sig") as f:
             sbom_json = json.load(f)
 
         # Detect format silently (format should already be known at this point)
         if sbom_json.get("bomFormat") == "CycloneDX":
             sbom_format = "cyclonedx"
             # The shared door for the metadata overrides, which run on a
-            # user-supplied SBOM before augmentation gets near it and
-            # log-and-continue on failure — so without the repair inside
-            # load_cyclonedx_bom a bare license.text drops
-            # COMPONENT_VERSION/NAME/PURL on the floor with only a warning,
-            # rather than failing loudly.
+            # user-supplied SBOM before augmentation gets near it. Without the
+            # repair inside load_cyclonedx_bom a bare license.text would fail
+            # every run that sets COMPONENT_VERSION/NAME/PURL.
             parsed_object = load_cyclonedx_bom(sbom_json)
             logger.debug(f"Successfully loaded CycloneDX SBOM from {file_path}")
         elif sbom_json.get("spdxVersion") is not None or is_spdx3(sbom_json):
@@ -2123,9 +2197,11 @@ def _run_post_upload_processing(
     except Exception as e:
         # Crash in orchestrator setup. A processor's own failure already
         # comes back as a failure_result (handled above), so this only
-        # catches setup/import errors; keep it non-fatal as before.
+        # catches setup/import errors. Fatal only if there was work to do.
         logger.error(f"Step {step_number} (post-upload processing) failed: {e}")
         _log_step_end(step_number, success=False)
+        if config.product_releases:
+            sys.exit(1)
 
 
 def _finalize_run(config: "Config") -> None:
@@ -2174,7 +2250,21 @@ def _run_document_pipeline(config: "Config") -> None:
         compliance_subcategory=config.document_compliance_subcategory,
     )
 
-    if not result.success:
+    document_id = result.document_id
+    if result.error_code == "DUPLICATE_ARTIFACT" and config.product_releases:
+        # As for an SBOM: the release is still to be tagged.
+        document_id = find_published_document(
+            config.api_base_url,
+            config.token,
+            str(config.component_id),
+            config.document_file,
+            DocumentUploadInput(config.document_file, name=config.document_name).resolved_name,
+            config.document_version or "1.0",
+        )
+        if document_id:
+            logger.info(f"This document is already published, continuing with it (id: {document_id}).")
+
+    if not result.success and not document_id:
         if result.error_code == "COMPONENT_NOT_FOUND":
             print_component_not_found_error(config.component_id)
         if result.error_code == "DUPLICATE_ARTIFACT":
@@ -2194,12 +2284,13 @@ def _run_document_pipeline(config: "Config") -> None:
 
     _log_step_end(1)
 
-    if result.document_id and config.product_releases:
-        _run_post_upload_processing(config, result.document_id, artifact_kind="document", step_number=2)
+    if document_id and config.product_releases:
+        _run_post_upload_processing(config, document_id, artifact_kind="document", step_number=2)
     elif config.product_releases:
         _log_step_header(2, "Post-upload Processing - SKIPPED")
-        logger.warning("Product releases specified but the upload returned no document ID")
+        logger.error("PRODUCT_RELEASE is set, but the upload returned no document ID to add to the release.")
         _log_step_end(2, success=False)
+        sys.exit(1)
 
     # The audit trail records modifications to an SBOM; a document has none by
     # construction, so print the summary without writing a trail file next to
@@ -2266,12 +2357,11 @@ def run_pipeline(config: Config) -> None:
                     audience=config.oidc_audience,
                 )
                 config.token_is_oidc_minted = True
-            except OIDCBindingMissingError as exc:
-                logger.error(str(exc), extra=USER_ERROR)
-                sys.exit(1)
-            except OIDCExchangeError as exc:
-                logger.error(f"OIDC trusted publishing failed: {exc}", extra=USER_ERROR)
-                sys.exit(1)
+            except (OIDCBindingMissingError, OIDCExchangeError) as exc:
+                if config.requires_sbomify_api:
+                    logger.error(f"OIDC trusted publishing failed: {exc}", extra=USER_ERROR)
+                    sys.exit(1)
+                logger.warning(f"Going on without the metadata kept in sbomify. OIDC trusted publishing failed: {exc}")
         elif config.requires_sbomify_api:
             # validate() let this config through assuming OIDC would be
             # available at run-time. Env state drifted (caller bypassed
@@ -2352,7 +2442,12 @@ def run_pipeline(config: Config) -> None:
 
         logger.info("Additional packages only mode: creating empty SBOM")
         try:
-            FORMAT = create_empty_sbom(step_1_file, config.sbom_format, config.spec_version)
+            # The overrides below are written to the package an SPDX document
+            # describes, so give it one when there is something to write.
+            root_name = (
+                (config.component_name or "unknown") if config.component_version or config.component_purl else None
+            )
+            FORMAT = create_empty_sbom(step_1_file, config.sbom_format, config.spec_version, root_name)
         except Exception as e:
             logger.error(f"Failed to create empty SBOM: {e}")
             _log_step_end(1, success=False)
@@ -2382,7 +2477,11 @@ def run_pipeline(config: Config) -> None:
                             f"BOM_TYPE='{config.bom_type}' requires {accepted}, but the file "
                             f"content is {FORMAT}; it would be re-serialized and break the verbatim upload."
                         )
-                shutil.copy(FILE, step_1_file)
+                if config.bom_type and config.bom_type != "sbom":
+                    shutil.copy(FILE, step_1_file)
+                else:
+                    # Windows tools put a byte order mark first. No later step reads past one.
+                    Path(step_1_file).write_bytes(Path(FILE).read_bytes().removeprefix(codecs.BOM_UTF8))
 
                 # Sanitize SPDX licenses in input SBOMs (e.g. RPM-style "GPLv2+", "ASL 2.0")
                 # so that downstream steps can parse the file with spdx_tools
@@ -2424,7 +2523,7 @@ def run_pipeline(config: Config) -> None:
                     try:
                         spdx_sbom = fetch_chainguard_sbom(chainguard_info)
                     except RuntimeError as e:
-                        logger.warning(f"Failed to fetch Chainguard SBOM, falling back to normal generation: {e}")
+                        logger.warning(f"Not using a Chainguard SBOM, falling back to normal generation: {e}")
                         chainguard_info = None
 
                 if chainguard_info:
@@ -2447,7 +2546,7 @@ def run_pipeline(config: Config) -> None:
                             )
 
                     log_warning(
-                        "Using the SBOM published by Chainguard for this image. It covers the "
+                        "Using the SBOM signed by Chainguard for this image. It covers the "
                         "packages in the Chainguard base image only — anything your Dockerfile "
                         "adds on top (your application binary, files brought in via COPY/ADD, "
                         "artifacts from other build stages via COPY --from=..., etc.) will NOT "
@@ -2560,35 +2659,41 @@ def run_pipeline(config: Config) -> None:
 
     _log_step_end(1)
 
-    # Apply component version override if specified (regardless of augmentation settings)
-    if config.component_version:
-        logger.info(f"Applying component version override: {config.component_version}")
-        _apply_sbom_version_override(step_1_file, config)
+    # The values the user asked for. One that cannot be written stops the run:
+    # an SBOM published under another name or version is the wrong SBOM.
+    try:
+        # Apply component version override if specified (regardless of augmentation settings)
+        if config.component_version:
+            logger.info(f"Applying component version override: {config.component_version}")
+            _apply_sbom_version_override(step_1_file, config)
 
-    # Apply component name override if specified (regardless of augmentation settings)
-    if config.component_name:
-        logger.info(f"Applying component name override: {config.component_name}")
-        _apply_sbom_name_override(step_1_file, config)
+        # Apply component name override if specified (regardless of augmentation settings)
+        if config.component_name:
+            logger.info(f"Applying component name override: {config.component_name}")
+            _apply_sbom_name_override(step_1_file, config)
 
-    # Everything below here edits the document itself, and none of it applies
-    # to a non-SBOM artifact: a VEX, CBOM or HBOM is uploaded verbatim, which
-    # is the same reason the injection step further down skips them.
-    is_sbom = not config.bom_type or config.bom_type == "sbom"
+        # Everything below here edits the document itself, and none of it applies
+        # to a non-SBOM artifact: a VEX, CBOM or HBOM is uploaded verbatim, which
+        # is the same reason the injection step further down skips them.
+        is_sbom = not config.bom_type or config.bom_type == "sbom"
 
-    if is_sbom:
-        # First, because it changes how the rest of the document should be
-        # read: are these versions a record of what the project committed to,
-        # or a resolution performed just now.
-        _disclose_inferred_resolution(step_1_file, config)
+        if is_sbom:
+            # First, because it changes how the rest of the document should be
+            # read: are these versions a record of what the project committed to,
+            # or a resolution performed just now.
+            _disclose_inferred_resolution(step_1_file, config)
 
-    # Apply component PURL override if specified (regardless of augmentation settings)
-    if config.component_purl:
-        logger.info(f"Applying component PURL override: {config.component_purl}")
-        _apply_sbom_purl_override(step_1_file, config)
-    elif is_sbom:
-        # No explicit PURL, so check the generator did not name the root
-        # component after the directory it was pointed at.
-        _repair_directory_derived_purl(step_1_file, config)
+        # Apply component PURL override if specified (regardless of augmentation settings)
+        if config.component_purl:
+            logger.info(f"Applying component PURL override: {config.component_purl}")
+            _apply_sbom_purl_override(step_1_file, config)
+        elif is_sbom:
+            # No explicit PURL, so check the generator did not name the root
+            # component after the directory it was pointed at.
+            _repair_directory_derived_purl(step_1_file, config)
+    except SBOMValidationError as e:
+        logger.error(f"Step 1 failed: {e}", extra=USER_ERROR)
+        sys.exit(1)
 
     # Inject additional packages if specified (file or environment variables).
     # Non-SBOM artifacts upload verbatim, so injection is skipped for them.
@@ -2833,7 +2938,6 @@ def run_pipeline(config: Config) -> None:
                     component_name=config.component_name,
                     component_version=config.component_version,
                     destination=destination,
-                    validate_before_upload=(FORMAT == "cyclonedx"),
                     bom_type=config.bom_type,
                 )
 
@@ -2856,6 +2960,22 @@ def run_pipeline(config: Config) -> None:
                             f"this SBOM first; reusing the existing one (id: {recovered})."
                         )
                         sbom_id = recovered
+                        continue
+
+                # Something is left to do after this upload, so a job that is
+                # run again must get past it. Without that a repeated version
+                # fails as before: this run published nothing new.
+                if (
+                    upload_result.error_code == "DUPLICATE_ARTIFACT"
+                    and destination == "sbomify"
+                    and (config.product_releases or len(config.upload_destinations or []) > 1)
+                ):
+                    published = find_published_sbom(
+                        config.api_base_url, config.token, str(config.component_id), config.output_file, FORMAT
+                    )
+                    if published:
+                        logger.info(f"This SBOM is already published, continuing with it (id: {published}).")
+                        sbom_id = published
                         continue
 
                 if not upload_result.success:
@@ -2921,9 +3041,13 @@ def run_pipeline(config: Config) -> None:
     # Step 6: Post-upload Processing (releases, signing, etc.)
     if sbom_id:
         _run_post_upload_processing(config, sbom_id)
-    elif config.product_releases and not sbom_id:
+    elif config.product_releases:
         _log_step_header(6, "Post-upload Processing - SKIPPED")
-        logger.warning("Product releases specified but no SBOM ID available (upload may have been disabled or failed)")
+        if config.upload:
+            logger.error("PRODUCT_RELEASE is set, but there is no uploaded SBOM to add to the release.")
+            _log_step_end(6, success=False)
+            sys.exit(1)
+        logger.warning("Nothing was added to the product releases, because UPLOAD is false.")
         _log_step_end(6, success=False)
 
     _finalize_run(config)
@@ -3013,8 +3137,7 @@ def _apply_sbom_version_override(sbom_file: str, config: "Config") -> None:
         config: Configuration with version override settings
 
     Raises:
-        SBOMValidationError: If SBOM cannot be processed
-        FileProcessingError: If file operations fail
+        SBOMValidationError: If the override could not be applied
     """
     if not config.component_version:
         return  # No version override specified
@@ -3094,7 +3217,7 @@ def _apply_sbom_version_override(sbom_file: str, config: "Config") -> None:
                     audit_trail.record_component_version_override(config.component_version, old_version)
                     write_spdx3_file(payload, sbom_file)
                 else:
-                    logger.warning("SPDX 3 SBOM has no root package - cannot set version override")
+                    raise SBOMValidationError("the SPDX 3 SBOM has no root package")
             else:
                 # SPDX 2.x - the package the document describes, not packages[0]
                 main_package = get_spdx_json_root_package(original_json)
@@ -3107,14 +3230,13 @@ def _apply_sbom_version_override(sbom_file: str, config: "Config") -> None:
                     # Record to audit trail
                     audit_trail.record_component_version_override(config.component_version, old_version)
                 else:
-                    logger.warning("SPDX SBOM describes no package - cannot set version override")
+                    raise SBOMValidationError("the SPDX SBOM describes no package")
 
                 with Path(sbom_file).open("w", encoding="utf-8") as f:
                     json.dump(original_json, f, indent=2)
 
     except Exception as e:
-        logger.warning(f"Failed to apply component version override: {e}")
-        # Don't fail the entire process for version override issues
+        raise SBOMValidationError(f"Could not apply COMPONENT_VERSION '{config.component_version}': {e}") from e
 
 
 def _apply_sbom_name_override(sbom_file: str, config: "Config") -> None:
@@ -3127,8 +3249,7 @@ def _apply_sbom_name_override(sbom_file: str, config: "Config") -> None:
         config: Configuration with name override settings
 
     Raises:
-        SBOMValidationError: If SBOM cannot be processed
-        FileProcessingError: If file operations fail
+        SBOMValidationError: If the override could not be applied
     """
     if not config.component_name:
         return  # No name override specified
@@ -3181,7 +3302,7 @@ def _apply_sbom_name_override(sbom_file: str, config: "Config") -> None:
                 doc = get_spdx3_document(payload)
                 root_pkg = get_spdx3_root_package(payload)
                 if not doc and not root_pkg:
-                    logger.warning("SPDX 3 SBOM has no document or root package - cannot set name override")
+                    raise SBOMValidationError("the SPDX 3 SBOM has no document or root package")
                 else:
                     old_name = (doc.name if doc else None) or "unknown"
                     if old_name != config.component_name:
@@ -3204,8 +3325,7 @@ def _apply_sbom_name_override(sbom_file: str, config: "Config") -> None:
                         json.dump(original_json, f, indent=2)
 
     except Exception as e:
-        logger.warning(f"Failed to apply component name override: {e}")
-        # Don't fail the entire process for name override issues
+        raise SBOMValidationError(f"Could not apply COMPONENT_NAME '{config.component_name}': {e}") from e
 
 
 #: Directory names that identify a mount point rather than a project.
@@ -3626,26 +3746,18 @@ def _apply_sbom_purl_override(sbom_file: str, config: "Config") -> None:
         config: Configuration with PURL override settings
 
     Raises:
-        SBOMValidationError: If SBOM cannot be processed
-        FileProcessingError: If file operations fail
+        SBOMValidationError: If the override could not be applied
     """
     if not config.component_purl:
         return  # No PURL override specified
 
-    # Validate PURL format before applying
+    audit_trail = get_audit_trail()
+
     try:
         from packageurl import PackageURL
 
         purl_obj = PackageURL.from_string(config.component_purl)
-    except ValueError as e:
-        logger.warning(
-            f"Invalid COMPONENT_PURL '{config.component_purl}': {e}. Expected format: pkg:type/namespace/name@version"
-        )
-        return  # Skip invalid PURLs
 
-    audit_trail = get_audit_trail()
-
-    try:
         # Load SBOM from file
         sbom_format, original_json, parsed_object = load_sbom_from_file(sbom_file)
 
@@ -3700,7 +3812,7 @@ def _apply_sbom_purl_override(sbom_file: str, config: "Config") -> None:
                         audit_trail.record_component_purl_override(config.component_purl, old_purl)
                         write_spdx3_file(payload, sbom_file)
                 else:
-                    logger.warning("SPDX 3 SBOM has no root package - cannot set PURL override")
+                    raise SBOMValidationError("the SPDX 3 SBOM has no root package")
             else:
                 # SPDX 2.x - apply PURL override to external references
                 main_package = get_spdx_json_root_package(original_json)
@@ -3742,11 +3854,10 @@ def _apply_sbom_purl_override(sbom_file: str, config: "Config") -> None:
                     with Path(sbom_file).open("w", encoding="utf-8") as f:
                         json.dump(original_json, f, indent=2)
                 else:
-                    logger.warning("SPDX SBOM describes no package - cannot set PURL override")
+                    raise SBOMValidationError("the SPDX SBOM describes no package")
 
     except Exception as e:
-        logger.warning(f"Failed to apply component PURL override: {e}")
-        # Don't fail the entire process for PURL override issues
+        raise SBOMValidationError(f"Could not apply COMPONENT_PURL '{config.component_purl}': {e}") from e
 
 
 # =============================================================================
@@ -4057,7 +4168,8 @@ def _parse_upload_destinations_callback(
     show_default=True,
     callback=_make_bool_envvar_callback("TELEMETRY", True),
     is_eager=True,
-    help="Enable/disable error telemetry (Sentry). [env: TELEMETRY]",
+    help="Enable/disable error reports to sbomify: what failed and where in the tool, never your project's "
+    "content. [env: TELEMETRY]",
 )
 @click.option(
     "--working-dir",
@@ -4195,6 +4307,15 @@ def cli(
             )
             ctx.exit(1)
         print_banner()
+        if get_platform().is_ci:
+            # Exit 0 here is a green step that made nothing: the usual cause is
+            # an input fed from a variable that turned out to be empty.
+            logger.error(
+                "Nothing to do: provide one of SBOM_FILE, LOCK_FILE, SOURCE_DIR, DOCKER_IMAGE or DOCUMENT_FILE. "
+                "An empty value counts as not set, so check where the value comes from.",
+                extra=USER_ERROR,
+            )
+            ctx.exit(1)
         click.echo(ctx.get_help())
         ctx.exit(0)
 
@@ -4372,7 +4493,7 @@ def yocto_cmd(
         token=yocto_token,
         product_id=product_id,
         release_version=release_version,
-        api_base_url=api_base_url.rstrip("/"),
+        api_base_url=check_api_url(api_base_url, "API base URL"),
         augment=augment,
         enrich=enrich,
         dry_run=dry_run,
@@ -4532,7 +4653,7 @@ def _run_wizard_cli(
 
     opts = WizardOptions(
         token=_resolve_token(token),
-        api_base_url=api_base_url.rstrip("/"),
+        api_base_url=check_api_url(api_base_url, "API base URL"),
         repo_root=repo_root,
         output_dir=output_dir,
         dry_run=dry_run,
@@ -4626,7 +4747,14 @@ def main() -> None:
     When called without arguments, it will use environment variables for configuration.
     When called with CLI arguments, those take precedence over environment variables.
     """
-    cli(standalone_mode=True)
+    guard_output()
+    close_own_environment()
+    try:
+        cli(standalone_mode=True)
+    except (ConfigurationError, InputPathNotFoundError) as e:
+        # The user's to fix, so the message says it all. before_send knows the prefix.
+        logger.error(f"Configuration error: {e}")
+        sys.exit(1)
 
 
 if __name__ == "__main__":
