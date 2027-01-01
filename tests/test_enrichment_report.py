@@ -5,7 +5,7 @@ from functools import reduce
 
 import pytest
 from cyclonedx.model.bom import Bom
-from cyclonedx.model.component import Component
+from cyclonedx.model.component import Component, ComponentType
 from cyclonedx.model.contact import OrganizationalEntity
 from packageurl import PackageURL
 from spdx_tools.spdx.model import (
@@ -177,6 +177,27 @@ def test_a_component_names_each_source_that_gave_it_a_field(supplier, sources):
     _enrich_cyclonedx_bom_with_plugin_architecture(bom, _Enricher(MERGED))
 
     assert [p.value for p in component.properties if p.name == "sbomify:enrichment:source"] == sources
+
+
+def test_no_source_is_named_for_what_follows_from_the_type_of_a_component():
+    reset_audit_trail()
+    bom = _bom()
+    component = next(iter(bom.components))
+    component.type = ComponentType.APPLICATION
+    component.description = "an application"
+    metadata = NormalizedMetadata(source="deps.dev", description="a library").merge(
+        NormalizedMetadata(source="ecosyste.ms", homepage="https://lib.example")
+    )
+
+    _enrich_cyclonedx_bom_with_plugin_architecture(bom, _Enricher(metadata))
+
+    assert _recorded() == {
+        "homepage": "ecosyste.ms",
+        "bsi:component:archive": "sbomify",
+        "bsi:component:executable": "sbomify",
+        "bsi:component:structured": "sbomify",
+    }
+    assert [p.value for p in component.properties if p.name == "sbomify:enrichment:source"] == ["ecosyste.ms"]
 
 
 @each_supplier

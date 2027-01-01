@@ -381,10 +381,15 @@ _VALUE_FROM = {
     "comment": ("cle_eos", "cle_eol", "cle_release_date"),
 }
 
+#: What follows from the type of a component alone is from no source, but from us.
+_DERIVED = "sbomify"
+
 
 def _source_of(added_field: str, metadata: NormalizedMetadata) -> str:
     """The source an added field came from, which is not always the first that knew the package."""
     name = _re.split("[ :]", added_field)[0]
+    if name == "bsi" and not metadata.distribution_filename:
+        return _DERIVED
     fields = _VALUE_FROM.get(added_field) or _VALUE_FROM.get(name, (name,))
     field_name = next((f for f in fields if getattr(metadata, f)), "")
     return metadata.field_sources.get(field_name) or metadata.source or "unknown"
@@ -1439,8 +1444,8 @@ def _enrich_cyclonedx_bom_with_plugin_architecture(bom: Bom, enricher: Enricher)
                 if added_fields:
                     # Track by primary source
                     sources[primary_source] = sources.get(primary_source, 0) + 1
-                for field_name in added_fields:
-                    _add_enrichment_source_property(component, _source_of(field_name, metadata))
+                for source in {_source_of(field_name, metadata) for field_name in added_fields} - {_DERIVED}:
+                    _add_enrichment_source_property(component, source)
 
         if added_fields:
             stats["components_enriched"] += 1
