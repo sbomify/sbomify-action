@@ -1,6 +1,5 @@
 """Debian Sources data source for Debian package metadata."""
 
-import json
 from typing import Any, Dict, Optional, Tuple
 
 import requests
@@ -10,7 +9,8 @@ from sbomify_action.logging_config import logger
 
 from ..exceptions import TransientSourceError
 from ..metadata import NormalizedMetadata
-from ..sanitization import normalize_vcs_url
+from ..session import PARALLEL_REQUESTS
+from ..utils import get_json, path_segment
 
 DEBIAN_SOURCES_BASE = "https://sources.debian.org"
 DEFAULT_TIMEOUT = 10  # seconds
@@ -39,6 +39,8 @@ class DebianSource:
     Priority: 10 (Tier 1 - native source for Debian packages)
     Supports: pkg:deb/debian/* packages only
     """
+
+    max_parallel = PARALLEL_REQUESTS
 
     @property
     def name(self) -> str:
@@ -100,29 +102,18 @@ class DebianSource:
         Returns:
             NormalizedMetadata if successful, None otherwise
         """
-        try:
-            # Try exact version first
-            api_data, actual_version = self._try_fetch_version(package_name, version, session)
+        # Try exact version first
+        api_data, actual_version = self._try_fetch_version(package_name, version, session)
 
-            # If exact version not found and we weren't already requesting latest, try latest
-            if api_data is None and version != "latest":
-                logger.debug(f"Version {version} not found for {package_name}, trying latest")
-                api_data, actual_version = self._try_fetch_version(package_name, "latest", session)
+        # If exact version not found and we weren't already requesting latest, try latest
+        if api_data is None and version != "latest":
+            logger.debug(f"Version {version} not found for {package_name}, trying latest")
+            api_data, actual_version = self._try_fetch_version(package_name, "latest", session)
 
-            if api_data is None:
-                return None
-
-            return self._parse_api_response(package_name, api_data, actual_version)
-
-        except requests.exceptions.Timeout:
-            logger.warning(f"Timeout fetching Debian Sources metadata for {package_name}")
-            raise TransientSourceError(f"Timeout from {self.name}") from None
-        except requests.exceptions.RequestException as e:
-            logger.warning(f"Error fetching Debian Sources metadata for {package_name}: {e}")
-            raise TransientSourceError(f"RequestException from {self.name}") from None
-        except json.JSONDecodeError as e:
-            logger.warning(f"JSON decode error for Debian Sources {package_name}: {e}")
+        if api_data is None:
             return None
+
+        return self._parse_api_response(package_name, api_data, actual_version)
 
     def _try_fetch_version(
         self, package_name: str, version: str, session: requests.Session
@@ -138,26 +129,18 @@ class DebianSource:
         Returns:
             Tuple of (api_data, actual_version) if found, (None, version) if not found
         """
-        api_url = f"{DEBIAN_SOURCES_BASE}/api/info/package/{package_name}/{version}/"
+        api_url = f"{DEBIAN_SOURCES_BASE}/api/info/package/{path_segment(package_name)}/{path_segment(version)}/"
         logger.debug(f"Fetching Debian package info: {package_name}@{version}")
 
-        response = session.get(api_url, timeout=DEFAULT_TIMEOUT)
+        api_data = get_json(session, api_url, self.name, timeout=DEFAULT_TIMEOUT)
 
-        if response.status_code == 404:
+        # The API also puts the status in the body. Only a 404 there is about the package.
+        error = None if api_data is None else api_data.get("error")
+        if api_data is None or str(error) == "404":
             logger.debug(f"Package/version not found on Debian Sources: {package_name}@{version}")
             return None, version
-        elif response.status_code != 200:
-            logger.warning(
-                f"Failed to fetch Debian Sources metadata for {package_name}@{version}: HTTP {response.status_code}"
-            )
-            return None, version
-
-        api_data = response.json()
-
-        # Check for API error response
-        if "error" in api_data:
-            logger.debug(f"Debian Sources API error for {package_name}: {api_data.get('error')}")
-            return None, version
+        if error is not None:
+            raise TransientSourceError(f"Error {error} from {self.name}")
 
         # Get the actual version from the response (important when requesting 'latest')
         actual_version = api_data.get("version", version)
@@ -202,10 +185,9 @@ class DebianSource:
         registry_url = f"https://sources.debian.org/src/{package_name}/{version}/"
         field_sources["registry_url"] = self.name
 
-        # Extract VCS/repository URL and normalize to SPDX VCS format
+        # Extract VCS/repository URL
         repository_url = self._parse_vcs(pkg_infos.get("vcs"))
         if repository_url:
-            repository_url = normalize_vcs_url(repository_url)
             field_sources["repository_url"] = self.name
 
         logger.debug(f"Successfully parsed Debian package info for: {package_name}@{version}")

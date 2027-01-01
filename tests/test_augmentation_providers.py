@@ -14,6 +14,7 @@ from sbomify_action._augmentation import (
     create_default_registry,
 )
 from sbomify_action._augmentation.providers import JsonConfigProvider, SbomifyApiProvider
+from sbomify_action.augmentation import augment_sbom_from_file
 
 
 class TestAugmentationMetadata:
@@ -318,6 +319,67 @@ class TestAugmentationMetadata:
 
         # Internal field name should take precedence
         assert metadata.support_period_end == "2027-06-30"
+
+    @pytest.mark.parametrize(
+        "key, value, used",
+        [
+            ("licenses", "MIT", ["MIT"]),
+            ("licenses", {"name": "Acme EULA"}, [{"name": "Acme EULA"}]),
+            ("licenses", ["MIT", 5], ["MIT"]),
+            ("authors", {"name": "Jane"}, [{"name": "Jane"}]),
+            (
+                "supplier",
+                {"name": "Acme", "contacts": {"name": "Jane"}},
+                {"name": "Acme", "contacts": [{"name": "Jane"}]},
+            ),
+            ("supplier", {"name": "Acme", "contacts": "Jane"}, {"name": "Acme", "contacts": []}),
+            ("supplier", {"name": 5, "url": "https://a.example"}, {"name": "5", "url": ["https://a.example"]}),
+            ("supplier", {"address": {"city": "Berlin"}}, {"address": {"city": "Berlin"}}),
+            ("lifecycle_phase", 5, "5"),
+            ("vcs_ref", 2026, "2026"),
+        ],
+    )
+    def test_from_dict_takes_what_it_can_read(self, key, value, used):
+        assert getattr(AugmentationMetadata.from_dict({key: value}), key) == used
+
+    @pytest.mark.parametrize(
+        "key, value",
+        [
+            ("supplier", "Acme"),
+            ("manufacturer", ["Acme"]),
+            ("authors", ["Jane"]),
+            ("licenses", 5),
+            ("release_date", {"year": 2026}),
+        ],
+    )
+    def test_from_dict_leaves_out_what_it_cannot_read_and_names_it(self, key, value, caplog):
+        metadata = AugmentationMetadata.from_dict({key: value, "end_of_life": "2028-12-31"}, source="json-config")
+
+        assert not getattr(metadata, key)
+        assert metadata.end_of_life == "2028-12-31"
+        assert f"json-config: left out what does not have the documented form in {key}" in caplog.text
+
+    @pytest.mark.parametrize("sbom", ["syft.cdx.json", "syft.spdx.json", "spdx3_conformant.json"])
+    @pytest.mark.parametrize("wrong", [{"a": 1}, [5]])
+    def test_what_cannot_be_read_inside_a_value_does_not_end_the_run(self, sbom, wrong, tmp_path, monkeypatch, caplog):
+        person = {"name": wrong, "email": wrong, "phone": wrong}
+        organization = {"name": "Acme", "url": wrong, "contacts": [person]}
+        license_data = {"name": "Acme EULA", "url": wrong, "text": wrong, "comment": wrong}
+        config = {
+            "supplier": organization,
+            "manufacturer": organization,
+            "authors": [person, {"name": "Jane", "email": []}],
+            "licenses": ["MIT", "", license_data, {"name": wrong}],
+        }
+        (tmp_path / "sbomify.json").write_text(json.dumps(config))
+        input_file = Path(__file__).parent / "test-data" / sbom
+        monkeypatch.chdir(tmp_path)
+
+        augment_sbom_from_file(str(input_file), "out.json", override_sbom_metadata=True)
+
+        assert "Acme EULA" in Path("out.json").read_text()
+        for key in ("supplier.url", "manufacturer.contacts.email", "authors.name", "licenses", "licenses.text"):
+            assert f"json-config: left out what does not have the documented form in {key}\n" in caplog.text
 
 
 class TestJsonConfigProvider:
@@ -754,6 +816,28 @@ class TestSbomifyApiProvider:
         assert result.supplier["name"] == "Contact Profile Supplier"
         assert result.supplier["url"] == ["https://supplier.com"]
 
+    @pytest.mark.parametrize("empty", [{}, {"contacts": []}, {"name": None, "url": None, "contacts": []}])
+    def test_an_empty_supplier_hides_nobody(self, empty):
+        """The API answers with a supplier even when none is configured."""
+        profile = {"entities": [{"name": "Acme", "is_supplier": True}]}
+
+        with patch.object(
+            SbomifyApiProvider, "_fetch_backend_metadata", return_value={"supplier": empty, "contact_profile": profile}
+        ):
+            result = SbomifyApiProvider().fetch(component_id="c", api_base_url="https://api.test", token="t")
+
+        assert result.supplier == {"name": "Acme"}
+
+    def test_an_empty_supplier_does_not_hide_that_of_another_provider(self):
+        with patch.object(
+            SbomifyApiProvider,
+            "_fetch_backend_metadata",
+            return_value={"supplier": {"contacts": []}, "licenses": ["MIT"]},
+        ):
+            result = SbomifyApiProvider().fetch(component_id="c", api_base_url="https://api.test", token="t")
+
+        assert result.merge(AugmentationMetadata(supplier={"name": "Acme"})).supplier == {"name": "Acme"}
+
     @patch("sbomify_action._augmentation.providers.sbomify_api.SbomifyApiProvider._fetch_backend_metadata")
     def test_fetch_preserves_explicit_supplier(self, mock_get):
         """Test that explicit supplier takes precedence over contact_profile."""
@@ -1031,6 +1115,34 @@ class TestLifecyclePhasePrecedence:
 
             assert metadata is not None
             assert metadata.lifecycle_phase == "build"
+
+    @pytest.mark.parametrize(
+        "image, in_sbomify, phase",
+        [
+            (None, "operations", "operations"),
+            (None, None, "pre-build"),
+            # What an image is scanned for is known, not assumed
+            ("ubuntu:24.04", "operations", "post-build"),
+        ],
+    )
+    def test_the_phase_set_in_sbomify_goes_before_the_one_assumed_on_ci(
+        self, tmp_path, monkeypatch, image, in_sbomify, phase
+    ):
+        monkeypatch.chdir(tmp_path)
+        registry = self._registry_no_api()
+        registry.register(SbomifyApiProvider())
+        env = {"GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "owner/repo", "GITHUB_SHA": "a" * 40}
+        env.update({"DOCKER_IMAGE": image} if image else {})
+        answer = {"supplier": {"name": "Acme"}, "lifecycle_phase": in_sbomify}
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(SbomifyApiProvider, "_fetch_backend_metadata", return_value=answer),
+        ):
+            metadata = registry.fetch_metadata(component_id="c", api_base_url="https://api.example", token="t")
+
+        assert metadata.lifecycle_phase == phase
+        assert metadata.supplier == {"name": "Acme"}
+        assert metadata.vcs_commit_sha == "a" * 40
 
     def test_gitlab_defaults_to_pre_build(self):
         """Same spec-alignment applies to GitLab CI and Bitbucket

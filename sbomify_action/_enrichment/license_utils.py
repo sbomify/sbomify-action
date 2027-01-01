@@ -11,6 +11,7 @@ schema requirements across all versions.
 """
 
 import functools
+import hashlib
 import logging
 import re
 from typing import Any, Optional, Tuple
@@ -21,6 +22,9 @@ logger = logging.getLogger(__name__)
 
 # Get the SPDX licensing instance (contains all official SPDX license IDs)
 _spdx_licensing = get_spdx_licensing()
+# The library builds this on first use, where another thread sees the half of it
+# that is there and reads a licence with that.
+_spdx_licensing.get_advanced_tokenizer()
 
 # SPDX special values that are always valid
 SPDX_SPECIAL_VALUES = {"NOASSERTION", "NONE"}
@@ -237,8 +241,9 @@ def normalize_license(license_str: str) -> Tuple[str, Optional[str]]:
     # Check if it's full license text
     if is_license_text(stripped):
         # DO NOT try to identify - store as LicenseRef with full text
-        # Let humans review the actual license
-        return ("LicenseRef-Custom", stripped)
+        # Let humans review the actual license. The same text gets the same
+        # reference in every package, and another text never does.
+        return (f"LicenseRef-Custom-{hashlib.sha256(stripped.encode()).hexdigest()[:16]}", stripped)
 
     # Strip parenthesized descriptions like "LGPL2.1+ (the library)" or "Expat (MIT/X11)"
     # These are informational annotations, not part of the license identifier
@@ -286,32 +291,65 @@ def normalize_license(license_str: str) -> Tuple[str, Optional[str]]:
     return (stripped, None)
 
 
-def _split_license_string(license_str: str) -> list[str]:
+#: An operator between two licenses. "or later" is not one, it belongs to the name before it.
+_OPERATOR = r" (?:AND|OR|and|or(?! (?:any )?(?:later|newer|above|higher)\b)) "
+
+
+def _normalize_several(license_str: str) -> list[str]:
     """
-    Split a license string that may contain comma, lowercase "and"/"or" separators.
+    Normalize a string that names several licenses.
 
     Some enrichment sources (deps.dev, ecosyste.ms, Repology) return license strings
     like "MPL-1.1, GPL-2 and LGPL-2.1" or "GPLv2+ or LGPLv3+" which are not valid
-    SPDX expressions. This splits them into individual license identifiers for
-    separate normalization.
+    SPDX expressions.
 
-    Note: Uppercase "AND" / "OR" are valid SPDX operators and are NOT split.
+    Returns:
+        One expression when the string says how the licenses combine, one item per
+        license when it only lists them, and nothing when a part of it is not a
+        license we know. Then the string is all we can pass on: half of it would
+        be a different statement.
     """
-    # First split on commas
-    parts = license_str.split(",")
 
-    # Then split each part on lowercase " and " / " or " (word boundary to avoid
-    # splitting words like "Standard")
-    # Uppercase "AND"/"OR" are valid SPDX operators, so we leave them alone
-    result: list[str] = []
-    for part in parts:
-        sub_parts = re.split(r"\s+(?:and|or)\s+", part)
-        for sp in sub_parts:
-            stripped = sp.strip()
-            if stripped:
-                result.append(stripped)
+    def known(name: str) -> str | None:
+        normalized, text = normalize_license(name)
+        unknown = text or normalized in SPDX_SPECIAL_VALUES or not validate_spdx_expression(normalized)
+        return None if unknown else normalized
 
-    return result
+    if "\n" in license_str:
+        return []
+    license_str = " ".join(license_str.split())
+    operators = {operator.strip().upper() for operator in re.findall(_OPERATOR, license_str)}
+    if not operators:
+        parts = [known(part) for part in license_str.split(",")]
+        return [part for part in parts if part] if len(parts) > 1 and all(parts) else []
+
+    if "," in license_str:
+        if len(operators) > 1:
+            return []  # "A, B and C or D" does not say what the comma stands for
+        [operator] = operators
+        license_str = re.sub(r" ?, ?(?:(?:AND|OR|and|or) )?", f" {operator} ", license_str)
+
+    # Parentheses group licenses, or else describe the one before them
+    for delimiters in (rf"({_OPERATOR}|[()])", rf"({_OPERATOR})"):
+        tokens: list[str | None] = []
+        for index, token in enumerate(re.split(delimiters, license_str)):
+            if index % 2:
+                tokens.append(token if token in "()" else f" {token.strip().upper()} ")
+            elif token.strip():
+                tokens.append(known(token))
+        if not all(tokens):
+            continue
+        expression = "".join(token for token in tokens if token)
+        try:
+            parsed = _spdx_licensing.parse(expression)
+        except ExpressionError:
+            continue
+        # AND goes before OR in an expression, but who writes "A and B or C" may
+        # mean something else. The parser renders every group, so it is clear when
+        # the source has them too.
+        if len(operators) == 1 or not re.search(r" (?:and|or) ", license_str) or str(parsed) == expression:
+            return [expression]
+    return []
 
 
 def normalize_license_list(licenses: list[str]) -> Tuple[list[str], dict[str, str]]:
@@ -322,46 +360,25 @@ def normalize_license_list(licenses: list[str]) -> Tuple[list[str], dict[str, st
         licenses: List of raw license strings
 
     Returns:
-        Tuple of (list of normalized identifiers, dict of license_id -> full text)
+        Tuple of (list of normalized identifiers or expressions, dict of license_id -> full text).
+        How the items of the list combine is not known, unless there is only one.
     """
     normalized = []
     texts = {}
 
     for lic in licenses:
-        if not lic:
+        lic = (lic or "").strip()
+        if not lic or lic in SPDX_SPECIAL_VALUES:
             continue
-        # If this looks like full license text, do NOT split — preserve as one blob
-        if is_license_text(lic.strip()):
-            spdx_id, text = normalize_license(lic)
-            normalized.append(spdx_id)
-            if text:
-                key = spdx_id
-                if key in texts:
-                    counter = 2
-                    while f"{key}-{counter}" in texts:
-                        counter += 1
-                    key = f"{key}-{counter}"
-                    normalized[-1] = key
-                texts[key] = text
+        if several := _normalize_several(lic):
+            normalized.extend(several)
             continue
-        # Split comma/"and"-separated license strings into individual licenses
-        for split_lic in _split_license_string(lic):
-            spdx_id, text = normalize_license(split_lic)
-            normalized.append(spdx_id)
-            if text:
-                # Use a unique key if we have multiple custom licenses
-                key = spdx_id
-                if key in texts:
-                    # Already have this key - make it unique
-                    counter = 2
-                    while f"{key}-{counter}" in texts:
-                        counter += 1
-                    key = f"{key}-{counter}"
-                    # Also update the normalized list
-                    normalized[-1] = key
-                texts[key] = text
+        spdx_id, text = normalize_license(lic)
+        normalized.append(spdx_id)
+        if text:
+            texts[spdx_id] = text
 
-    return (normalized, texts)
+    return (list(dict.fromkeys(normalized)), texts)
 
 
 @functools.lru_cache(maxsize=1)

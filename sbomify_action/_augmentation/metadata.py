@@ -3,6 +3,46 @@
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
+from sbomify_action.logging_config import logger
+
+#: What is read of an organization, a person or a license.
+_PARTS = {"name", "email", "phone", "url", "contacts", "contact", "text", "comment", "spdx_id"}
+
+
+def _usable(key: str, value: Any, source: str | None) -> Any:
+    """The value in the form augmentation reads it in. What has another one is left out, with a warning."""
+    if not value:
+        return value if isinstance(value, str) else None
+    name = key.rpartition(".")[2]
+    if name in ("supplier", "manufacturer") and isinstance(value, dict):
+        return _usable_parts(key, value, source)
+    usable = None
+    # One that is not in a list is a list of one
+    entries = value if isinstance(value, list) else [value]
+    if name in ("authors", "contacts", "contact", "licenses"):
+        usable = [
+            _usable_parts(key, entry, source)
+            for entry in entries
+            if isinstance(entry, dict) or name == "licenses" and _is_text(entry)
+        ]
+    elif key in ("supplier.url", "manufacturer.url"):
+        usable = [entry for entry in entries if _is_text(entry)]
+    elif name not in ("supplier", "manufacturer") and not isinstance(value, (dict, list)):
+        return str(value)
+    if usable is None or len(usable) < len(entries):
+        logger.warning(f"Augmentation data from {source}: left out what does not have the documented form in {key}")
+    return usable
+
+
+def _is_text(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _usable_parts(key: str, value: Any, source: str | None) -> Any:
+    if not isinstance(value, dict):
+        return value
+    return {k: _usable(f"{key}.{k}", v, source) if k in _PARTS else v for k, v in value.items()}
+
 
 @dataclass
 class AugmentationMetadata:
@@ -42,6 +82,7 @@ class AugmentationMetadata:
     licenses: Optional[List[Any]] = None
     lifecycle_phase: Optional[str] = None
     source: Optional[str] = None
+    lifecycle_phase_assumed: bool = False  # Nobody stated the phase, it is what is usual
 
     # VCS fields for CI environment enrichment
     vcs_url: Optional[str] = None
@@ -95,6 +136,8 @@ class AugmentationMetadata:
           ``gitlab-ci`` (priority 20) beats ``sbomify-api`` (priority 50).
         * Lower-priority providers only fill fields higher-priority
           providers left empty — they never override an earlier choice.
+        * A lifecycle phase that is only assumed is no choice: one that a
+          later provider states goes before it.
 
         New providers slotting in between existing priorities inherit
         the same contract.
@@ -113,12 +156,16 @@ class AugmentationMetadata:
             sources.append(other.source)
         merged_source = ", ".join(sources) if sources else None
 
+        settled = self.lifecycle_phase and not self.lifecycle_phase_assumed
+        phase = self if settled or not other.lifecycle_phase else other
+
         return AugmentationMetadata(
             supplier=self.supplier if self.supplier else other.supplier,
             manufacturer=self.manufacturer if self.manufacturer else other.manufacturer,
             authors=self.authors if self.authors else other.authors,
             licenses=self.licenses if self.licenses else other.licenses,
-            lifecycle_phase=self.lifecycle_phase if self.lifecycle_phase else other.lifecycle_phase,
+            lifecycle_phase=phase.lifecycle_phase,
+            lifecycle_phase_assumed=phase.lifecycle_phase_assumed,
             source=merged_source,
             # VCS fields
             vcs_url=self.vcs_url if self.vcs_url else other.vcs_url,
@@ -220,6 +267,8 @@ class AugmentationMetadata:
             "name",  # Component name from API
         }
         extra = {k: v for k, v in data.items() if k not in known_keys}
+        used = {*cls.__dataclass_fields__, "end_of_support"}
+        data = {k: _usable(k, v, source) for k, v in data.items() if k in used}
 
         # Map API field names to internal names
         # API uses 'end_of_support', we use 'support_period_end'

@@ -30,6 +30,7 @@ Version support:
     - SPDX: 2.2, 2.3
 """
 
+import copy
 import os
 import re
 from pathlib import Path
@@ -57,9 +58,6 @@ from spdx_tools.spdx.model import (  # type: ignore[attr-defined]
     ExtractedLicensingInfo,
     Package,
 )
-from spdx_tools.spdx.parser.jsonlikedict.license_expression_parser import LicenseExpressionParser
-from spdx_tools.spdx.parser.parse_anything import parse_file as spdx_parse_file
-from spdx_tools.spdx.writer.write_anything import write_file as spdx_write_file
 
 # Import augmentation plugin architecture
 from ._augmentation import create_default_registry
@@ -71,13 +69,23 @@ from .console import get_audit_trail
 from .exceptions import SBOMValidationError
 from .logging_config import logger
 from .serialization import (
+    NO_LICENSE_TEXT,
+    LicenseRefs,
+    _canonical_spdx_license_id,
     get_spdx_root_package,
+    is_unset,
+    license_ref_properties,
+    license_refs,
+    license_refs_of,
     link_root_dependencies,
     load_cyclonedx_bom,
-    restore_spdx_document_describes,
+    load_spdx_document,
+    parse_license_expression,
+    purl_at_version,
     sanitize_dependency_graph,
-    sanitize_spdx_json_file,
+    sanitize_license_expression,
     serialize_cyclonedx_bom,
+    write_spdx_document,
 )
 from .spdx3 import is_spdx3
 from .validation import validate_sbom_file_auto
@@ -114,7 +122,7 @@ def _propagate_supplier_to_lockfile_components(bom: Bom) -> None:
     propagated_count = 0
     for component in bom.components:
         if _is_lockfile_component(component) and not component.supplier:
-            component.supplier = bom.metadata.supplier
+            component.supplier = _for_another_place(bom.metadata.supplier)
             propagated_count += 1
             logger.debug(f"Propagated supplier to lockfile component: {component.name}")
 
@@ -152,7 +160,7 @@ def _propagate_supplier_to_lockfile_packages(document: Document, supplier: Actor
 
     propagated_count = 0
     for package in document.packages:
-        if _is_lockfile_package(package) and not package.supplier:
+        if _is_lockfile_package(package) and is_unset(package.supplier):
             package.supplier = supplier
             propagated_count += 1
             logger.debug(f"Propagated supplier to lockfile package: {package.name}")
@@ -201,15 +209,20 @@ sanitize_name_for_purl = _sanitize_name_for_purl
 
 def _update_component_purl_version(component: Component, new_version: str) -> bool:
     """
-    Update the version in a CycloneDX component's PURL and bom-ref if present.
+    Update the version in a CycloneDX component's PURL if present.
 
     When COMPONENT_VERSION is set to override the component version, this function
-    ensures the PURL and bom-ref are also updated to maintain consistency between
-    the component's version field, PURL, and bom-ref.
+    ensures the PURL is also updated to maintain consistency between the
+    component's version field and PURL.
+
+    The bom-ref stays as it is, also when it is spelled like a PURL. It is an
+    opaque identifier: the dependency graph, compositions, annotations and any VEX
+    document about this SBOM name the component by it, and changing it here cut
+    every one of them loose.
 
     Args:
         component: The CycloneDX Component object with optional purl attribute
-        new_version: The new version to set in the PURL and bom-ref
+        new_version: The new version to set in the PURL
 
     Returns:
         True if PURL was updated, False if component has no PURL or update failed
@@ -225,40 +238,10 @@ def _update_component_purl_version(component: Component, new_version: str) -> bo
             logger.debug(f"Skipping PURL version update - no existing version: {old_purl}")
             return False
 
-        old_version = old_purl.version
-
         # Create new PURL with updated version, preserving all other fields
-        new_purl = PackageURL(
-            type=old_purl.type,
-            namespace=old_purl.namespace,
-            name=old_purl.name,
-            version=new_version,
-            qualifiers=old_purl.qualifiers,
-            subpath=old_purl.subpath,
-        )
+        new_purl = purl_at_version(old_purl, new_version)
         component.purl = new_purl
         logger.debug(f"Updated component PURL version: {old_purl} -> {new_purl}")
-
-        # Also update bom-ref if it is a PURL-based bom-ref with a matching version
-        if component.bom_ref and component.bom_ref.value:
-            old_bom_ref = component.bom_ref.value
-            try:
-                bom_ref_purl = PackageURL.from_string(old_bom_ref)
-            except ValueError:
-                bom_ref_purl = None
-
-            if bom_ref_purl and bom_ref_purl.version == old_version:
-                new_bom_ref_purl = PackageURL(
-                    type=bom_ref_purl.type,
-                    namespace=bom_ref_purl.namespace,
-                    name=bom_ref_purl.name,
-                    version=new_version,
-                    qualifiers=bom_ref_purl.qualifiers,
-                    subpath=bom_ref_purl.subpath,
-                )
-                new_bom_ref = str(new_bom_ref_purl)
-                component.bom_ref.value = new_bom_ref
-                logger.debug(f"Updated component bom-ref: {old_bom_ref} -> {new_bom_ref}")
 
         return True
     except Exception as e:
@@ -285,14 +268,7 @@ def _update_spdx_package_purl_version(package: Package, new_version: str) -> boo
         if ref.reference_type == "purl":
             try:
                 old_purl = PackageURL.from_string(ref.locator)
-                new_purl = PackageURL(
-                    type=old_purl.type,
-                    namespace=old_purl.namespace,
-                    name=old_purl.name,
-                    version=new_version,
-                    qualifiers=old_purl.qualifiers,
-                    subpath=old_purl.subpath,
-                )
+                new_purl = purl_at_version(old_purl, new_version)
                 old_locator = ref.locator
                 ref.locator = str(new_purl)
                 logger.debug(f"Updated SPDX package PURL version: {old_locator} -> {ref.locator}")
@@ -409,6 +385,33 @@ def _safe_xs_uris(urls: Any) -> list[XsUri]:
     return result
 
 
+def _organization(data: dict[str, Any] | None) -> OrganizationalEntity | None:
+    """The organization *data* describes, or None if it does not describe one.
+
+    Every source calls the list of people ``contacts``. ``contact``, which is what
+    CycloneDX calls it, is read as well.
+    """
+    data = data or {}
+    contacts = [
+        OrganizationalContact(name=c.get("name"), email=c.get("email"), phone=c.get("phone"))
+        for c in data.get("contacts") or data.get("contact") or []
+        if c.get("name") or c.get("email") or c.get("phone")
+    ]
+    urls = _safe_xs_uris(_normalize_urls_to_list(data.get("url")))
+    if not (data.get("name") or urls or contacts):
+        return None
+    return OrganizationalEntity(name=data.get("name"), urls=urls, contacts=contacts)
+
+
+def _for_another_place(organization: OrganizationalEntity) -> OrganizationalEntity:
+    """A copy of *organization* without its bom-refs, because each of those is unique in a document."""
+    organization = copy.deepcopy(organization)
+    for part in (organization, organization.address, *organization.contacts):
+        if part:
+            part.bom_ref.value = None
+    return organization
+
+
 def _is_cdx_version_at_least(spec_version: Optional[str], min_major: int, min_minor: int) -> bool:
     """Check if CycloneDX spec version meets minimum requirement.
 
@@ -426,6 +429,50 @@ def _is_cdx_version_at_least(spec_version: Optional[str], min_major: int, min_mi
     major = int(spec_parts[0]) if len(spec_parts) > 0 else 1
     minor = int(spec_parts[1]) if len(spec_parts) > 1 else 4
     return (major > min_major) or (major == min_major and minor >= min_minor)
+
+
+def _add_licenses_to_cyclonedx(bom: Bom, licenses: list[Any], override_sbom_metadata: bool) -> None:
+    """State the configured licenses in ``metadata.licenses``.
+
+    CycloneDX takes either one expression or a list, and only a listed license has
+    room for a text and a URL. So custom licenses make it a list, unless there is
+    an expression among the licenses. Then it is one expression, and what it refers
+    to is written as properties.
+
+    An expression in the document says how its licenses combine. It stays the only
+    statement unless it is to be replaced, as in SPDX.
+    """
+    has_expression = any(isinstance(lic, str) and any(op in lic for op in SPDX_LOGICAL_OPERATORS) for lic in licenses)
+    all_spdx = all(isinstance(lic, str) and _canonical_spdx_license_id(lic) for lic in licenses)
+    refs: LicenseRefs = {}
+    added: list[Any]
+    if has_expression or (all_spdx and len(licenses) > 1):
+        expression, extracted = _convert_backend_licenses_to_spdx_expression(licenses)
+        refs = license_refs(extracted)
+        added = [LicenseExpression(value=expression)]
+    else:
+        added = [license_obj for lic in licenses if (license_obj := _process_license_data(lic))]
+
+    if added and override_sbom_metadata:
+        bom.metadata.licenses.clear()
+    added = [lic for lic in added if lic not in bom.metadata.licenses]
+    if not added:
+        return
+    if stated := next((lic.value for lic in bom.metadata.licenses if isinstance(lic, LicenseExpression)), None):
+        logger.warning(
+            f"The SBOM states its license as {stated!r}, so the configured licenses were not added. "
+            "Set OVERRIDE_SBOM_METADATA to replace it"
+        )
+        return
+    for name, value in license_ref_properties(refs).items():
+        bom.metadata.properties.add(Property(name=name, value=value))
+    for license_obj in added:
+        value = license_obj.value if isinstance(license_obj, LicenseExpression) else license_obj.id or license_obj.name
+        get_audit_trail().record_license_added(value)
+    if bom.metadata.licenses:
+        # An expression cannot stand next to the ones the document lists.
+        added = [DisjunctiveLicense(name=lic.value) if isinstance(lic, LicenseExpression) else lic for lic in added]
+    bom.metadata.licenses.update(added)
 
 
 def _process_license_data(license_data: Any) -> Optional[Any]:
@@ -451,6 +498,8 @@ def _process_license_data(license_data: Any) -> Optional[Any]:
             except Exception:
                 # If expression parsing fails, treat as simple name
                 return DisjunctiveLicense(name=license_data)
+        elif spdx_id := _canonical_spdx_license_id(license_data):
+            return DisjunctiveLicense(id=spdx_id)
         else:
             # Simple license name
             return DisjunctiveLicense(name=license_data)
@@ -634,64 +683,20 @@ def augment_cyclonedx_sbom(
     # Add supplier information
     audit_trail = get_audit_trail()
 
-    if "supplier" in augmentation_data:
-        supplier_data = augmentation_data["supplier"]
-        supplier_name = supplier_data.get("name", "Unknown")
-
-        # Create backend supplier entity
-        backend_supplier = OrganizationalEntity(
-            name=supplier_data.get("name"),
-            urls=supplier_data.get("url", [])
-            if isinstance(supplier_data.get("url"), list)
-            else ([supplier_data.get("url")] if supplier_data.get("url") else []),
-            contacts=[],
-        )
-
-        # Add contacts if present
-        if "contact" in supplier_data:
-            for contact_data in supplier_data["contact"]:
-                contact = OrganizationalContact(
-                    name=contact_data.get("name"), email=contact_data.get("email"), phone=contact_data.get("phone")
-                )
-                backend_supplier.contacts.add(contact)
+    # The backend sends a supplier whether or not one is configured. An empty one
+    # says nothing, so it neither adds a supplier nor replaces the one there is.
+    if backend_supplier := _organization(augmentation_data.get("supplier")):
+        supplier_name = backend_supplier.name or "Unknown"
 
         # Merge with existing supplier or replace
-        if bom.metadata.supplier and not override_sbom_metadata:
-            # Preserve existing supplier, merge with backend data
-            existing_supplier = bom.metadata.supplier
-
-            # Keep existing name if present, otherwise use backend
-            merged_name = existing_supplier.name if existing_supplier.name else backend_supplier.name
-
-            # Merge URLs
-            merged_urls = set()
-            if existing_supplier.urls:
-                for url in existing_supplier.urls:
-                    merged_urls.add(str(url))
-            if backend_supplier.urls:
-                for url in backend_supplier.urls:
-                    merged_urls.add(str(url))
-
-            # Merge contacts (avoid duplicates by email)
-            merged_contacts = set()
-            existing_emails = set()
-
-            if existing_supplier.contacts:
-                for contact in existing_supplier.contacts:
-                    merged_contacts.add(contact)
-                    if contact.email:
-                        existing_emails.add(contact.email)
-
-            if backend_supplier.contacts:
-                for contact in backend_supplier.contacts:
-                    if not contact.email or contact.email not in existing_emails:
-                        merged_contacts.add(contact)
-
-            # Create merged supplier
-            bom.metadata.supplier = OrganizationalEntity(
-                name=merged_name,
-                urls=_safe_xs_uris(merged_urls),
-                contacts=list(merged_contacts),
+        if (existing_supplier := bom.metadata.supplier) and not override_sbom_metadata:
+            # The one the document names stays, and gets what it does not say itself.
+            # Contacts are the same if they have the same email.
+            existing_supplier.name = existing_supplier.name or backend_supplier.name
+            existing_supplier.urls.update(backend_supplier.urls)
+            existing_emails = {contact.email for contact in existing_supplier.contacts}
+            existing_supplier.contacts.update(
+                [c for c in backend_supplier.contacts if not c.email or c.email not in existing_emails]
             )
         else:
             # Use backend supplier
@@ -703,7 +708,7 @@ def augment_cyclonedx_sbom(
         # Also propagate supplier to the root component (metadata.component) if it exists
         # This is needed for NTIA compliance - the root component needs its own supplier field
         if bom.metadata.component and not bom.metadata.component.supplier:
-            bom.metadata.component.supplier = bom.metadata.supplier
+            bom.metadata.component.supplier = _for_another_place(bom.metadata.supplier)
             logger.debug("Propagated supplier to root component (metadata.component)")
 
         # Propagate supplier to lockfile components that don't have one
@@ -720,22 +725,7 @@ def augment_cyclonedx_sbom(
         manufacturer_name = manufacturer_data.get("name")
 
         # Skip if no manufacturer name provided
-        if manufacturer_name:
-            # Create backend manufacturer entity
-            backend_manufacturer = OrganizationalEntity(
-                name=manufacturer_name,
-                urls=_safe_xs_uris(_normalize_urls_to_list(manufacturer_data.get("url"))),
-                contacts=[],
-            )
-
-            # Add contacts if present
-            if "contacts" in manufacturer_data:
-                for contact_data in manufacturer_data["contacts"]:
-                    contact = OrganizationalContact(
-                        name=contact_data.get("name"), email=contact_data.get("email"), phone=contact_data.get("phone")
-                    )
-                    backend_manufacturer.contacts.add(contact)
-
+        if manufacturer_name and (backend_manufacturer := _organization(manufacturer_data)):
             # Determine version for field assignment
             is_v16_or_later = _is_cdx_version_at_least(spec_version, 1, 6)
             manufacturer_added = False
@@ -765,45 +755,8 @@ def augment_cyclonedx_sbom(
             audit_trail.record_author_added(author_data.get("name", "Unknown"), author_data.get("email"))
 
     # Add licenses if present
-    # Note: CycloneDX spec requires that if LicenseExpression is used, there can be ONLY ONE license
-    # See: https://github.com/CycloneDX/specification/pull/205
-    if "licenses" in augmentation_data:
-        license_count = len(augmentation_data["licenses"])
-
-        # Check if any license contains operators (is an expression)
-        has_expressions = any(
-            isinstance(lic, str) and any(op in lic for op in SPDX_LOGICAL_OPERATORS)
-            for lic in augmentation_data["licenses"]
-        )
-
-        if license_count == 0:
-            # No licenses to add
-            pass
-        elif has_expressions or license_count > 1:
-            # Combine all licenses into a single LicenseExpression
-            # This is required when: (a) any license has operators, or (b) we have multiple licenses
-            license_parts = []
-            for license_data in augmentation_data["licenses"]:
-                if isinstance(license_data, str):
-                    license_parts.append(license_data)
-                elif isinstance(license_data, dict):
-                    license_name = license_data.get("name", "")
-                    if license_name:
-                        license_parts.append(license_name)
-
-            if license_parts:
-                # Combine all licenses with OR (common pattern for dual/multi-licensing)
-                combined_expression = " OR ".join(license_parts)
-                bom.metadata.licenses.add(LicenseExpression(value=combined_expression))
-                audit_trail.record_license_added(combined_expression)
-        else:
-            # Single license, no operators - safe to use DisjunctiveLicense
-            license_data = augmentation_data["licenses"][0]
-            license_obj = _process_license_data(license_data)
-            if license_obj:
-                bom.metadata.licenses.add(license_obj)
-                license_str = license_data if isinstance(license_data, str) else license_data.get("name", "Unknown")
-                audit_trail.record_license_added(license_str)
+    if augmentation_data.get("licenses"):
+        _add_licenses_to_cyclonedx(bom, augmentation_data["licenses"], override_sbom_metadata)
 
     # Apply component name override if specified
     if component_name:
@@ -1070,7 +1023,9 @@ def _sanitize_license_ref_id(name: str) -> str:
     return sanitized
 
 
-def _convert_backend_licenses_to_spdx_expression(licenses: list[Any]) -> Tuple[str, List[ExtractedLicensingInfo]]:
+def _convert_backend_licenses_to_spdx_expression(
+    licenses: list[Any], defined: LicenseRefs | None = None
+) -> Tuple[str, List[ExtractedLicensingInfo]]:
     """
     Convert backend license data to SPDX license expression and ExtractedLicensingInfo objects.
 
@@ -1079,57 +1034,52 @@ def _convert_backend_licenses_to_spdx_expression(licenses: list[Any]) -> Tuple[s
 
     Args:
         licenses: List of license data from backend (strings or dicts)
+        defined: The LicenseRefs the document defines already
 
     Returns:
-        Tuple of (SPDX license expression string, list of ExtractedLicensingInfo objects for custom licenses)
+        Tuple of (SPDX license expression string, list of ExtractedLicensingInfo objects for the
+        licenses that have no SPDX id and that the document does not define already)
     """
     spdx_parts = []
-    extracted_licensing_infos = []
-    seen_refs = set()  # Track custom license refs to avoid duplicates
+    refs: LicenseRefs = dict(defined or {})
 
     for license_item in licenses:
-        if isinstance(license_item, str):
-            # Already SPDX expression or simple license name
-            spdx_parts.append(license_item)
+        if isinstance(license_item, dict) and license_item.get("spdx_id"):
+            license_item = license_item["spdx_id"]
+        if isinstance(license_item, str) and license_item.strip():
+            # SPDX expression, or the name of a license
+            spdx_parts.append(sanitize_license_expression(license_item.strip(), refs))
         elif isinstance(license_item, dict) and license_item.get("name"):
             # Custom license - create LicenseRef with proper sanitization
             original_name = license_item["name"]
             try:
-                sanitized_id = _sanitize_license_ref_id(original_name)
-                license_ref = f"LicenseRef-{sanitized_id}"
-
-                # Handle collisions by appending counter
-                if license_ref in seen_refs:
-                    counter = 2
-                    while f"{license_ref}-{counter}" in seen_refs:
-                        counter += 1
-                    license_ref = f"{license_ref}-{counter}"
-
-                seen_refs.add(license_ref)
-                spdx_parts.append(license_ref)
-                logger.debug(f"Created SPDX license reference: {license_ref} for '{original_name}'")
-
-                # Create ExtractedLicensingInfo object for this custom license
-                extracted_info = ExtractedLicensingInfo(
-                    license_id=license_ref,
-                    extracted_text=license_item.get("text", "License text not provided"),
-                    license_name=original_name,
-                    cross_references=[license_item["url"]] if license_item.get("url") else [],
-                    comment=license_item.get("comment"),
-                )
-                extracted_licensing_infos.append(extracted_info)
-                logger.debug(f"Created ExtractedLicensingInfo for {license_ref}")
-
+                license_ref = base_ref = f"LicenseRef-{_sanitize_license_ref_id(original_name)}"
             except ValueError as e:
                 logger.warning(f"Skipping invalid license name '{original_name}': {e}")
                 continue
+
+            info = ExtractedLicensingInfo(
+                license_id=license_ref,
+                extracted_text=license_item.get("text") or NO_LICENSE_TEXT,
+                license_name=original_name,
+                cross_references=[license_item["url"]] if license_item.get("url") else [],
+                comment=license_item.get("comment"),
+            )
+            # Handle collisions by appending counter
+            counter = 2
+            while license_ref in refs and refs[license_ref] != info:
+                license_ref = info.license_id = f"{base_ref}-{counter}"
+                counter += 1
+
+            refs[license_ref] = info
+            spdx_parts.append(license_ref)
+            logger.debug(f"Created SPDX license reference: {license_ref} for '{original_name}'")
 
     if not spdx_parts:
         return "NOASSERTION", []
 
     # Join with OR (common pattern for multi-licensing - user can choose any)
-    expression = " OR ".join(spdx_parts) if len(spdx_parts) > 1 else spdx_parts[0]
-    return expression, extracted_licensing_infos
+    return " OR ".join(spdx_parts), [info for ref, info in refs.items() if ref not in (defined or {})]
 
 
 def augment_spdx_sbom(
@@ -1185,11 +1135,11 @@ def augment_spdx_sbom(
         # Apply supplier to the described package only
         # Dependencies in the SBOM have their own suppliers, not the backend's supplier
         if main_package is not None:
-            if supplier_name and (not main_package.supplier or override_sbom_metadata):
+            if supplier_name and (is_unset(main_package.supplier) or override_sbom_metadata):
                 main_package.supplier = Actor(ActorType.ORGANIZATION, supplier_name)
 
             # Add homepage from supplier URLs
-            if supplier_data.get("url") and not main_package.homepage:
+            if supplier_data.get("url") and is_unset(main_package.homepage):
                 urls = supplier_data["url"] if isinstance(supplier_data["url"], list) else [supplier_data["url"]]
                 if urls and urls[0]:
                     main_package.homepage = urls[0]
@@ -1234,7 +1184,7 @@ def augment_spdx_sbom(
 
         # Apply manufacturer as originator on main package (manufacturer takes precedence)
         if main_package is not None and manufacturer_name:
-            if not main_package.originator or override_sbom_metadata:
+            if is_unset(main_package.originator) or override_sbom_metadata:
                 main_package.originator = Actor(ActorType.ORGANIZATION, manufacturer_name)
                 manufacturer_set_originator = True
                 logger.info(f"Set manufacturer as originator: {manufacturer_name}")
@@ -1283,7 +1233,7 @@ def augment_spdx_sbom(
                 # Skip if manufacturer already set originator (manufacturer takes precedence)
                 if manufacturer_set_originator:
                     logger.debug("Skipping author as originator: manufacturer takes precedence")
-                elif not main_package.originator or override_sbom_metadata:
+                elif is_unset(main_package.originator) or override_sbom_metadata:
                     originator_name = author_name
                     if author_email:
                         originator_name += f" ({author_email})"
@@ -1295,7 +1245,9 @@ def augment_spdx_sbom(
         logger.info(f"Adding {len(licenses_data)} license(s) to SPDX main package")
 
         # Convert backend licenses to SPDX format and get ExtractedLicensingInfo objects
-        spdx_license_expression, extracted_licensing_infos = _convert_backend_licenses_to_spdx_expression(licenses_data)
+        spdx_license_expression, extracted_licensing_infos = _convert_backend_licenses_to_spdx_expression(
+            licenses_data, license_refs_of(document)
+        )
 
         # Add extracted licensing info for custom licenses to document
         if extracted_licensing_infos:
@@ -1306,14 +1258,13 @@ def augment_spdx_sbom(
             )
 
         # Apply to main package only (dependencies have their own licenses)
-        if main_package is not None:
+        if main_package is not None and not is_unset(spdx_license_expression):
             # Set license_declared with the SPDX expression
             # Use license_declared as this represents what the package declares in its metadata
-            if not main_package.license_declared or override_sbom_metadata:
+            if is_unset(main_package.license_declared) or override_sbom_metadata:
                 # Parse the SPDX expression string into a proper Expression object
-                license_parser = LicenseExpressionParser()
                 try:
-                    parsed_expression = license_parser.parse_license_expression(spdx_license_expression)
+                    parsed_expression = parse_license_expression(spdx_license_expression)
                     main_package.license_declared = parsed_expression
                     logger.info(f"Set package license_declared: {spdx_license_expression}")
                 except Exception as e:
@@ -1517,8 +1468,8 @@ def _add_vcs_info_to_spdx(document: Document, augmentation_data: Dict[str, Any])
     # Build VCS URL with commit pinning (git+https://...@sha format)
     vcs_url_with_commit = build_vcs_url_with_commit(vcs_url, vcs_commit_sha)
 
-    # Set downloadLocation if not already set or is NOASSERTION
-    if not main_package.download_location or main_package.download_location == "NOASSERTION":
+    # Set downloadLocation if not already set
+    if is_unset(main_package.download_location):
         main_package.download_location = vcs_url_with_commit
         logger.debug(f"Set SPDX downloadLocation to VCS URL: {vcs_url_with_commit}")
 
@@ -1584,11 +1535,12 @@ def _construct_purl_from_vcs(vcs_url: str, vcs_commit_sha: str | None) -> str | 
 
     Maps common VCS hosts to their PURL types:
     - github.com -> pkg:github/owner/repo
-    - gitlab.com -> pkg:gitlab/owner/repo (includes self-hosted with "gitlab" in hostname)
+    - gitlab.com -> pkg:gitlab/owner/repo
     - bitbucket.org -> pkg:bitbucket/owner/repo
+    - another host with "gitlab" in its name -> pkg:gitlab/owner/repo?repository_url=host
 
     For GitLab nested groups (e.g., gitlab.com/group/subgroup/project),
-    the last path component is used as the repo name.
+    the last path component is the repo name and all before it the namespace.
 
     Args:
         vcs_url: Repository URL (e.g., https://github.com/owner/repo)
@@ -1597,44 +1549,34 @@ def _construct_purl_from_vcs(vcs_url: str, vcs_commit_sha: str | None) -> str | 
     Returns:
         PURL string or None if construction fails
     """
-    from urllib.parse import urlparse
+    from urllib.parse import unquote, urlparse
 
     if not vcs_url:
         return None
 
     # Parse the VCS URL
     parsed = urlparse(vcs_url)
-    host = parsed.netloc.lower()
-    path = parsed.path.strip("/")
+    host = parsed.netloc.rpartition("@")[2].lower()
+    path = unquote(parsed.path).strip("/")
 
     # Remove .git suffix if present
     if path.endswith(".git"):
         path = path[:-4]
 
     # Map hosts to PURL types
-    purl_type = None
-    if "github.com" in host:
-        purl_type = "github"
-    elif "gitlab.com" in host or "gitlab" in host:
-        purl_type = "gitlab"
-    elif "bitbucket.org" in host:
-        purl_type = "bitbucket"
+    known = {"github.com": "github", "gitlab.com": "gitlab", "bitbucket.org": "bitbucket"}
+    purl_type = next((known[name] for name in known if f".{parsed.hostname}".endswith(f".{name}")), None)
+    qualifiers = None
+    if not purl_type and "gitlab" in host:
+        # Without the host it would name a project on gitlab.com
+        purl_type, qualifiers = "gitlab", {"repository_url": host}
 
-    if purl_type and path:
-        # path should be owner/repo or owner/subgroup/repo (GitLab nested groups)
-        parts = path.split("/")
-        if len(parts) >= 2:
-            # For nested groups, use first part as namespace and last as name
-            namespace = parts[0]
-            name = parts[-1]  # Last component is always the repo name
-            version = truncate_sha(vcs_commit_sha, 7) if vcs_commit_sha else None
-
-            if version:
-                return f"pkg:{purl_type}/{namespace}/{name}@{version}"
-            else:
-                return f"pkg:{purl_type}/{namespace}/{name}"
-
-    return None
+    # path should be owner/repo or owner/subgroup/repo (GitLab nested groups)
+    namespace, _, name = path.rpartition("/")
+    if not purl_type or not namespace:
+        return None
+    version = truncate_sha(vcs_commit_sha, 7) if vcs_commit_sha else None
+    return str(PackageURL(purl_type, namespace, name, version, qualifiers))
 
 
 def _ensure_spdx_main_package_purl(document: Document, augmentation_data: dict[str, Any]) -> None:
@@ -1751,14 +1693,22 @@ def augment_spdx3_sbom(
         make_spdx3_creation_info,
         make_spdx3_spdx_id,
         parse_spdx3_file,
+        remove_spdx3_relationships,
+        spdx3_ids_stating_a_license,
+        spdx3_is_unset,
+        spdx3_license_from_string,
         spdx3_license_relationships,
-        spdx3_licenses_from_list,
         write_spdx3_file,
     )
 
     payload = parse_spdx3_file(input_file)
     doc = get_spdx3_document(payload)
     root_pkg = get_spdx3_root_package(payload)
+    if root_pkg is None:
+        logger.warning(
+            "SPDX 3 SBOM names no root package, so supplier, manufacturer, licenses, version, VCS, security contact "
+            "and lifecycle dates were not added"
+        )
 
     # Add sbomify tool
     tool_id = make_spdx3_spdx_id()
@@ -1769,21 +1719,26 @@ def augment_spdx3_sbom(
     if doc:
         doc.element.append(tool_id)
         if doc.creation_info and tool_id not in doc.creation_info.created_using:
+            # A copy of its own. Elements that point at one CreationInfo share
+            # the object, and the action did not take part in creating those.
+            doc.creation_info = copy.deepcopy(doc.creation_info)
             doc.creation_info.created_using.append(tool_id)
     logger.info("Added sbomify as processing tool")
 
-    # Apply supplier information
-    if "supplier" in augmentation_data and root_pkg:
-        supplier_data = augmentation_data["supplier"]
-        supplier_name = supplier_data.get("name")
-        if supplier_name and (not root_pkg.supplied_by or override_sbom_metadata):
+    # Apply supplier and manufacturer information
+    for role, attribute in (("supplier", "supplied_by"), ("manufacturer", "originated_by")):
+        organization = augmentation_data.get(role) or {}
+        name = organization.get("name")
+        if root_pkg and name and (spdx3_is_unset(getattr(root_pkg, attribute)) or override_sbom_metadata):
             org_id = make_spdx3_spdx_id()
-            org = Spdx3Org(spdx_id=org_id, name=supplier_name, creation_info=make_spdx3_creation_info())
+            org = Spdx3Org(spdx_id=org_id, name=name, creation_info=make_spdx3_creation_info())
+            if urls := _normalize_urls_to_list(organization.get("url")):
+                org.external_reference = [Spdx3ExtRef(Spdx3ExtRefType.ALT_WEB_PAGE, urls)]
             payload.add_element(org)
-            root_pkg.supplied_by = [org_id]
+            setattr(root_pkg, attribute, [org_id])
             if doc:
                 doc.element.append(org_id)
-            logger.info(f"Set supplier: {supplier_name}")
+            logger.info(f"Set {role}: {name}")
 
     # Apply authors
     if "authors" in augmentation_data and augmentation_data["authors"]:
@@ -1802,33 +1757,19 @@ def augment_spdx3_sbom(
 
     # Apply licenses
     if "licenses" in augmentation_data and augmentation_data["licenses"] and root_pkg:
-        licenses_data = augmentation_data["licenses"]
-        license_ids = []
-        for lic_data in licenses_data:
-            if isinstance(lic_data, dict):
-                spdx_id = lic_data.get("spdx_id") or lic_data.get("name", "")
-                if spdx_id:
-                    license_ids.append(spdx_id)
-            elif isinstance(lic_data, str):
-                license_ids.append(lic_data)
+        expression, extracted = _convert_backend_licenses_to_spdx_expression(augmentation_data["licenses"])
 
         # A package whose author stated a licence the 3.0.1 way, as a
         # relationship, has declared_license unset, so that field alone cannot
         # tell a declared package from an undeclared one.
-        stated = spdx3_license_relationships(payload, root_pkg.spdx_id)
-        if license_ids and (not (root_pkg.declared_license or stated) or override_sbom_metadata):
-            # Overriding means one declared licence, not two that disagree.
-            for relationship in stated:
-                payload.get_full_map().pop(relationship.spdx_id, None)
-                # And out of the document's own inventory. A document that
-                # lists its elements is asserting what it contains, so leaving
-                # the id there would have it claim an element the graph no
-                # longer holds, which no reader can resolve and no schema
-                # catches: JSON Schema cannot follow a cross-reference.
-                if doc and relationship.spdx_id in doc.element:
-                    doc.element.remove(relationship.spdx_id)
-            root_pkg.declared_license = spdx3_licenses_from_list(license_ids)
-            logger.info(f"Set license(s): {', '.join(license_ids)}")
+        relationships = spdx3_license_relationships(payload)
+        stated = root_pkg.declared_license or root_pkg.spdx_id in spdx3_ids_stating_a_license(payload, relationships)
+        if not is_unset(expression) and (not stated or override_sbom_metadata):
+            # One declared licence, not two that disagree.
+            remove_spdx3_relationships(payload, relationships.get(root_pkg.spdx_id, []))
+            root_pkg.declared_license = spdx3_license_from_string(expression)
+            payload.license_refs.update(license_refs(extracted))
+            logger.info(f"Set license(s): {expression}")
 
     # Apply component name override
     if component_name:
@@ -1845,16 +1786,7 @@ def augment_spdx3_sbom(
         if root_pkg.package_url:
             try:
                 old_purl = PackageURL.from_string(root_pkg.package_url)
-                root_pkg.package_url = str(
-                    PackageURL(
-                        type=old_purl.type,
-                        namespace=old_purl.namespace,
-                        name=old_purl.name,
-                        version=component_version,
-                        qualifiers=old_purl.qualifiers,
-                        subpath=old_purl.subpath,
-                    )
-                )
+                root_pkg.package_url = str(purl_at_version(old_purl, component_version))
                 logger.debug(f"Updated SPDX 3 package PURL version: {old_purl} -> {root_pkg.package_url}")
             except Exception as e:
                 logger.warning(f"Failed to update SPDX 3 package PURL version: {e}")
@@ -1867,7 +1799,7 @@ def augment_spdx3_sbom(
         download_url = vcs_url
         if vcs_commit_sha:
             download_url = f"git+{vcs_url}@{vcs_commit_sha}"
-        if not root_pkg.download_location or override_sbom_metadata:
+        if is_unset(root_pkg.download_location) or override_sbom_metadata:
             root_pkg.download_location = download_url
 
         # Add VCS external reference
@@ -1899,18 +1831,26 @@ def augment_spdx3_sbom(
             )
             logger.info(f"Added security contact: {security_contact}")
 
-    # Apply support period end date
-    support_end = augmentation_data.get("support_period_end")
-    if support_end and root_pkg:
-        try:
-            from datetime import datetime
+    # Apply release date and support period end date
+    from datetime import datetime
 
-            valid_until = datetime.fromisoformat(support_end)
-            if not root_pkg.valid_until_time or override_sbom_metadata:
-                root_pkg.valid_until_time = valid_until
-                logger.info(f"Set valid_until_time: {support_end}")
-        except ValueError:
-            logger.warning(f"Could not parse support_period_end date '{support_end}'")
+    for key, attribute in (("release_date", "release_time"), ("support_period_end", "valid_until_time")):
+        date = augmentation_data.get(key)
+        if date and root_pkg:
+            try:
+                parsed = datetime.fromisoformat(date)
+                if not getattr(root_pkg, attribute) or override_sbom_metadata:
+                    setattr(root_pkg, attribute, parsed)
+                    logger.info(f"Set {attribute}: {date}")
+            except ValueError:
+                logger.warning(f"Could not parse {key} date '{date}'")
+
+    # Apply end of life date, which SPDX 3 has no field for
+    if root_pkg and (end_of_life := augmentation_data.get("end_of_life")):
+        comment = f"End of life: {end_of_life}"
+        if comment not in (root_pkg.comment or ""):
+            root_pkg.comment = f"{root_pkg.comment} | {comment}" if root_pkg.comment else comment
+            logger.info(f"Added end of life: {end_of_life}")
 
     # Apply lifecycle phase
     lifecycle_phase = augmentation_data.get("lifecycle_phase")
@@ -2093,7 +2033,7 @@ def augment_sbom_from_file(
         elif data.get("spdxVersion"):
             # Parse as SPDX 2.x
             try:
-                document = spdx_parse_file(str(input_path))
+                document = load_spdx_document(str(input_path))
             except Exception as e:
                 raise SBOMValidationError(f"Failed to parse SPDX SBOM: {e}")
             logger.info("Processing SPDX SBOM")
@@ -2106,9 +2046,7 @@ def augment_sbom_from_file(
             # Write output
             output_path = Path(output_file)
             try:
-                spdx_write_file(document, str(output_path), validate=False)
-                sanitize_spdx_json_file(str(output_path))
-                restore_spdx_document_describes(str(output_path))
+                write_spdx_document(document, str(output_path))
             except PermissionError:
                 raise PermissionError(f"Permission denied writing output file: {output_file}")
             except OSError as e:

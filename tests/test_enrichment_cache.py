@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import sqlite3
 import time
+from contextlib import closing
 from typing import List, Optional
 
 import pytest
@@ -12,6 +14,7 @@ from packageurl import PackageURL
 from sbomify_action._enrichment import cache
 from sbomify_action._enrichment.metadata import NormalizedMetadata
 from sbomify_action._enrichment.registry import SourceRegistry
+from sbomify_action._enrichment.sources import LifecycleSource, PURLSource
 
 
 @pytest.fixture(autouse=True)
@@ -24,6 +27,19 @@ def isolated_cache(tmp_path, monkeypatch):
     cache.close()
     yield
     cache.close()
+
+
+@pytest.mark.parametrize("name", ["metadata.sqlite", "metadata-2.sqlite"])
+def test_answers_an_older_build_stored_are_not_read(name):
+    """They have lost the operator between the licences, or are failures stored as "no metadata"."""
+    cache.cache_dir().mkdir(parents=True)
+    with closing(sqlite3.connect(cache.cache_dir() / name)) as conn:
+        conn.execute(cache._SCHEMA)
+        payload = cache._serialize(NormalizedMetadata(licenses=["GPL-2.0-only", "MIT"]))
+        conn.execute("INSERT INTO entries VALUES (?, ?, ?, ?)", ("deps.dev", "pkg:pypi/lib@1", payload, time.time()))
+        conn.commit()
+
+    assert cache.get("deps.dev", "pkg:pypi/lib@1") == (False, None)
 
 
 class RecordingSource:
@@ -134,6 +150,40 @@ class TestExpiry:
         monkeypatch.setenv("SBOMIFY_ENRICHMENT_CACHE_TTL", "-5")
         assert cache.get("src", "k")[0] is True
 
+    @pytest.mark.parametrize(
+        "ttl, left", [(None, {"new", "new miss"}), ("0", {"new", "new miss"}), ("99999999", {"new", "new miss", "old"})]
+    )
+    def test_a_run_deletes_what_no_run_will_use_again(self, monkeypatch, ttl, left):
+        now = time.time()
+        ages = {
+            "new": (_metadata(), cache.DEFAULT_HIT_TTL_SECONDS - 60),
+            "old": (_metadata(), cache.DEFAULT_HIT_TTL_SECONDS + 60),
+            "new miss": (None, cache.DEFAULT_MISS_TTL_SECONDS - 60),
+            "old miss": (None, cache.DEFAULT_MISS_TTL_SECONDS + 60),
+        }
+        for key, (metadata, age) in ages.items():
+            monkeypatch.setattr(time, "time", lambda age=age: now - age)
+            cache.set("src", key, metadata)
+        monkeypatch.setattr(time, "time", lambda: now)
+        if ttl:
+            monkeypatch.setenv("SBOMIFY_ENRICHMENT_CACHE_TTL", ttl)
+
+        cache.close()
+        cache.get("src", "new")
+
+        assert {key for (key,) in cache._conn.execute("SELECT key FROM entries")} == left
+
+    def test_a_cache_another_run_is_writing_to_is_used_as_it_is(self, monkeypatch):
+        cache.set("src", "k", _metadata())
+        cache.close()
+        connect = sqlite3.connect
+        monkeypatch.setattr(sqlite3, "connect", lambda path, timeout, **kwargs: connect(path, timeout=0, **kwargs))
+        with closing(connect(cache.cache_dir() / cache._FILE_NAME)) as other:
+            other.execute("BEGIN IMMEDIATE")
+            assert cache.get("src", "k")[0] is True
+        cache.set("src", "k2", None)
+        assert cache.get("src", "k2") == (True, None)
+
 
 class TestDisabling:
     def test_env_var_disables_reads_and_writes(self, monkeypatch):
@@ -206,8 +256,9 @@ class TestTransientFailuresAreNotPersisted:
         assert registry.fetch_metadata(PURL, session) is None
         assert cache.get(source.name, PURL.to_string()) == (False, None)
 
+        asked = len(source.calls)
         registry.fetch_metadata(PURL, session)
-        assert len(source.calls) == 2, "a transient failure must not stop the next run retrying"
+        assert len(source.calls) > asked, "a transient failure must not stop the next run retrying"
 
     @pytest.mark.parametrize("status", [429, 500, 503])
     def test_clearlydefined_raises_rather_than_returning_none(self, status):
@@ -270,14 +321,27 @@ class TestCachesEverySource:
             "conan.io",
             "pub.dev",
             "sources.debian.org",
-            "purl",
             "clearlydefined.io",
             "repology.org",
-            "sbomify-lifecycle-db",
         ):
             cache.set(name, "pkg:generic/x@1", _metadata(supplier=name))
             hit, got = cache.get(name, "pkg:generic/x@1")
             assert hit and got.supplier == name
+
+    @pytest.mark.parametrize(
+        "source, purl", [(PURLSource, "pkg:deb/debian/lib@1"), (LifecycleSource, "pkg:pypi/django@4.2")]
+    )
+    def test_an_answer_that_ships_with_the_action_is_not_stored(self, source, purl):
+        """A corrected one would be hidden for a month by what an older version said."""
+        stale = _metadata(supplier="what an older version said")
+        cache.set(source().name, purl, stale)
+        registry = SourceRegistry()
+        registry.register(source())
+
+        found = registry.fetch_all([PackageURL.from_string(purl)], requests.Session())
+
+        assert found[0] and found[0].supplier != stale.supplier
+        assert cache.get(source().name, purl) == (True, stale)
 
 
 class TestStats:

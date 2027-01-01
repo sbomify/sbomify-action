@@ -53,14 +53,23 @@ Plugin architecture is in sbomify_action/_enrichment/:
 import json
 import os
 import re as _re
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from cyclonedx.model import ExternalReference, ExternalReferenceType, HashAlgorithm, HashType, Property, XsUri
+from cyclonedx.model import (
+    AttachedText,
+    ExternalReference,
+    ExternalReferenceType,
+    HashAlgorithm,
+    HashType,
+    Property,
+    XsUri,
+)
 from cyclonedx.model.bom import Bom
 from cyclonedx.model.component import Component, ComponentType
 from cyclonedx.model.contact import OrganizationalContact, OrganizationalEntity
-from cyclonedx.model.license import LicenseAcknowledgement, LicenseExpression
+from cyclonedx.model.license import DisjunctiveLicense, LicenseAcknowledgement, LicenseExpression
 from spdx_tools.spdx.model import (  # type: ignore[attr-defined]
     Actor,
     ActorType,
@@ -73,9 +82,6 @@ from spdx_tools.spdx.model import (  # type: ignore[attr-defined]
     SpdxNoAssertion,
     SpdxNone,
 )
-from spdx_tools.spdx.parser.jsonlikedict.license_expression_parser import LicenseExpressionParser
-from spdx_tools.spdx.parser.parse_anything import parse_file as spdx_parse_file
-from spdx_tools.spdx.writer.write_anything import write_file as spdx_write_file
 
 from . import format_display_name
 
@@ -87,6 +93,7 @@ from ._enrichment.sanitization import (
     sanitize_description,
     sanitize_email,
     sanitize_license,
+    sanitize_license_text,
     sanitize_supplier,
     sanitize_url,
 )
@@ -104,15 +111,26 @@ from .generation import (
 )
 from .logging_config import logger
 from .serialization import (
+    NO_LICENSE_TEXT,
+    LicenseRefs,
+    _canonical_spdx_license_id,
+    _to_license_ref,
     get_spdx_root_package,
+    is_unset,
+    license_ref_properties,
+    license_refs_in,
+    license_refs_of,
+    license_refs_used_in,
     link_root_dependencies,
     load_cyclonedx_bom,
-    restore_spdx_document_describes,
+    load_spdx_document,
+    parse_license_expression,
     sanitize_dependency_graph,
+    sanitize_license_expression,
     sanitize_purls,
-    sanitize_spdx_json_file,
     sanitize_spdx_purls,
     serialize_cyclonedx_bom,
+    write_spdx_document,
 )
 from .validation import validate_sbom_file_auto
 
@@ -339,13 +357,47 @@ def _enrich_lockfile_packages(document: Document) -> int:
     return len(lockfile_packages)
 
 
+#: The fields of NormalizedMetadata an added field has its value from: the first one that is set.
+_VALUE_FROM = {
+    "license": ("licenses",),
+    "license_declared": ("licenses",),
+    "publisher": ("maintainer_name",),
+    "manufacturer": ("maintainer_name",),
+    "originator": ("maintainer_name",),
+    "filename": ("distribution_filename",),
+    "bsi": ("distribution_filename",),
+    "hash": ("hashes",),
+    "checksum": ("hashes",),
+    "repository": ("repository_url",),
+    "sourceInfo": ("repository_url",),
+    "distribution": ("registry_url",),
+    "downloadLocation": ("registry_url", "download_url", "repository_url"),
+    "issue-tracker": ("issue_tracker_url",),
+    "externalRef (registry)": ("registry_url",),
+    "externalRef (documentation)": ("documentation_url",),
+    "externalRef (issue-tracker)": ("issue_tracker_url",),
+    "externalRef (vcs)": ("repository_url",),
+    "cdx": ("cle_eos", "cle_eol", "cle_release_date"),
+    "comment": ("cle_eos", "cle_eol", "cle_release_date"),
+}
+
+#: What follows from the type of a component alone is from no source, but from us.
+_DERIVED = "sbomify"
+
+
+def _source_of(added_field: str, metadata: NormalizedMetadata) -> str:
+    """The source an added field came from, which is not always the first that knew the package."""
+    name = _re.split("[ :]", added_field)[0]
+    if name == "bsi" and not metadata.distribution_filename:
+        return _DERIVED
+    fields = _VALUE_FROM.get(added_field) or _VALUE_FROM.get(name, (name,))
+    field_name = next((f for f in fields if getattr(metadata, f)), "")
+    return metadata.field_sources.get(field_name) or metadata.source or "unknown"
+
+
 def _add_enrichment_source_property(component: Component, source: str) -> None:
-    """Add enrichment source property to a CycloneDX component."""
-    property_name = "sbomify:enrichment:source"
-    for prop in component.properties:
-        if prop.name == property_name:
-            return
-    component.properties.add(Property(name=property_name, value=source))
+    """Add enrichment source property to a CycloneDX component, which has one for each source."""
+    component.properties.add(Property(name="sbomify:enrichment:source", value=source))
 
 
 def _add_enrichment_source_comment(package: Package, source: str) -> None:
@@ -360,10 +412,17 @@ def _add_enrichment_source_comment(package: Package, source: str) -> None:
         package.comment = enrichment_note
 
 
+def _with_nested(components: Iterable[Component]) -> Iterator[Component]:
+    """Each component, followed by the ones inside it."""
+    for component in components:
+        yield component
+        yield from _with_nested(component.components)
+
+
 def _extract_components_from_cyclonedx(bom: Bom) -> List[Tuple[Component, str]]:
     """Extract components from CycloneDX BOM."""
     components = []
-    for component in bom.components:
+    for component in _with_nested(bom.components):
         if component.purl:
             components.append((component, str(component.purl)))
     return components
@@ -717,9 +776,62 @@ def _apply_component_hashes(component: Component, hashes: Dict[str, str]) -> Lis
     return added
 
 
-def _apply_metadata_to_cyclonedx_component(
-    component: Component, metadata: NormalizedMetadata, source: str = "unknown"
-) -> List[str]:
+def _stated_licenses(metadata: NormalizedMetadata, defined: LicenseRefs) -> list[str]:
+    """
+    The licenses in *metadata*, each as an SPDX expression.
+
+    Args:
+        metadata: Normalized metadata from the sources
+        defined: The LicenseRefs in use so far. Gets the ones the result uses
+    """
+    for ref, info in license_refs_used_in({"licenses": metadata.licenses}).items():
+        defined.setdefault(ref, info)
+
+    stated = []
+    for lic in metadata.licenses:
+        value = sanitize_license(lic)
+        if is_unset(value) or not value:
+            continue
+        if lic in metadata.license_texts and defined[lic].extracted_text is None:
+            defined[lic].extracted_text = sanitize_license_text(metadata.license_texts[lic])
+            defined[lic].license_name = lic
+        operators = _re.findall(r" (and|or|with) ", value, _re.IGNORECASE)
+        if all(map(str.isupper, operators)):
+            value = sanitize_license_expression(value, defined)
+        elif {"and", "or"} & set(operators) or sanitize_license_expression(value, {}) != value:
+            # The name of a license. Reading "or later" in it as an operator would
+            # make it say something else, and so would grouping "A and B or C", so
+            # the whole of it is what we refer to.
+            value = _to_license_ref(value, defined)
+        stated.append(value)
+    return list(dict.fromkeys(stated))
+
+
+def _all_of(expressions: list[str]) -> str:
+    """
+    One expression for licenses whose source does not say how they combine.
+
+    Reading a choice into them could tell somebody that they may ignore one.
+    """
+    if len(expressions) == 1:
+        return expressions[0]
+    return " AND ".join(f"({expression})" if " OR " in expression else expression for expression in expressions)
+
+
+def _listed_license(expression: str, refs: LicenseRefs) -> DisjunctiveLicense | None:
+    """*expression* as an entry in a CycloneDX list of licenses, or None if it is more than one license."""
+    declared = LicenseAcknowledgement.DECLARED
+    if expression in refs and (text := refs[expression].extracted_text) is not None:
+        name = str(refs[expression].license_name)
+        return DisjunctiveLicense(
+            name=name, text=AttachedText(content=text) if text != name else None, acknowledgement=declared
+        )
+    if spdx_id := _canonical_spdx_license_id(expression):
+        return DisjunctiveLicense(id=spdx_id, acknowledgement=declared)
+    return None
+
+
+def _apply_metadata_to_cyclonedx_component(component: Component, metadata: NormalizedMetadata) -> List[str]:
     """
     Apply NormalizedMetadata to a CycloneDX component.
 
@@ -728,7 +840,6 @@ def _apply_metadata_to_cyclonedx_component(
     Args:
         component: Component to enrich
         metadata: Normalized metadata to apply
-        source: Data source name for audit trail
 
     Returns:
         List of added field names for logging
@@ -760,19 +871,19 @@ def _apply_metadata_to_cyclonedx_component(
     # Licenses (sanitized) — marked as "declared" because enrichment pulls
     # the license straight from the upstream registry (PyPI trove classifier,
     # package metadata, etc.), which is BSI §5.2.4's "original license".
-    has_licenses = component.licenses is not None and len(component.licenses) > 0
-    if not has_licenses and metadata.licenses:
-        sanitized_licenses: list[str] = [s for lic in metadata.licenses if (s := sanitize_license(lic)) is not None]
-        if sanitized_licenses:
-            if len(sanitized_licenses) == 1:
-                license_expression = sanitized_licenses[0]
-            else:
-                license_expression = " OR ".join(sanitized_licenses)
-            license_expr = LicenseExpression(
-                value=license_expression,
-                acknowledgement=LicenseAcknowledgement.DECLARED,
-            )
-            component.licenses.add(license_expr)
+    if not component.licenses:
+        refs: LicenseRefs = {}
+        stated = _stated_licenses(metadata, refs)
+        listed = [_listed_license(lic, refs) for lic in stated]
+        if None in listed or (len(stated) == 1 and _canonical_spdx_license_id(stated[0])):
+            expression = _all_of(stated)
+            component.licenses.add(LicenseExpression(value=expression, acknowledgement=LicenseAcknowledgement.DECLARED))
+            for name, value in license_ref_properties(license_refs_in(expression, refs)).items():
+                component.properties.add(Property(name=name, value=value))
+        else:
+            # A list, because the source does not say how they combine
+            component.licenses.update(listed)
+        if stated:
             added_fields.append("license")
 
     # Publisher - use maintainer_name (author), not supplier (distribution platform)
@@ -875,24 +986,15 @@ def _apply_metadata_to_cyclonedx_component(
         if _add_cle_property("cdx:lifecycle:milestone:generalAvailability", metadata.cle_release_date):
             added_fields.append("cdx:lifecycle:milestone:generalAvailability")
 
-    # Record to audit trail if any fields were added
-    if added_fields:
-        audit_trail.record_component_enriched(purl_str, added_fields, source)
+    # Record to audit trail, each field with the source it is from
+    for field_name in added_fields:
+        audit_trail.record_component_enriched(purl_str, [field_name], _source_of(field_name, metadata))
 
     return added_fields
 
 
-def _is_spdx_license_empty(license_value: object) -> bool:
-    """Check if an SPDX license field is empty or NOASSERTION."""
-    if license_value is None:
-        return True
-    if isinstance(license_value, (SpdxNoAssertion, SpdxNone)):
-        return True
-    return False
-
-
 def _apply_metadata_to_spdx_package(
-    package: Package, metadata: NormalizedMetadata, source: str = "unknown"
+    package: Package, metadata: NormalizedMetadata, defined: LicenseRefs | None = None
 ) -> List[str]:
     """
     Apply NormalizedMetadata to an SPDX package.
@@ -902,7 +1004,7 @@ def _apply_metadata_to_spdx_package(
     Args:
         package: Package to enrich
         metadata: Normalized metadata to apply
-        source: Data source name for audit trail
+        defined: The LicenseRefs of the document. Gets the ones the package now uses
 
     Returns:
         List of added field names for logging
@@ -919,14 +1021,14 @@ def _apply_metadata_to_spdx_package(
             added_fields.append("description")
 
     # Homepage (sanitized)
-    if not package.homepage and metadata.homepage:
+    if is_unset(package.homepage) and metadata.homepage:
         sanitized_homepage = sanitize_url(metadata.homepage, field_name="homepage")
         if sanitized_homepage:
             package.homepage = sanitized_homepage
             added_fields.append("homepage")
 
     # Download location (sanitized)
-    if not package.download_location or package.download_location == "NOASSERTION":
+    if is_unset(package.download_location):
         download_url = metadata.registry_url or metadata.download_url or metadata.repository_url
         sanitized_download = sanitize_url(download_url, field_name="download_location") if download_url else None
         if sanitized_download:
@@ -939,28 +1041,13 @@ def _apply_metadata_to_spdx_package(
         _added_sums = _apply_spdx_checksums(package, metadata.hashes)
         added_fields.extend(_added_sums)
 
-    # Licenses (sanitized) - use helper to avoid boolean evaluation of LicenseExpression
-    if _is_spdx_license_empty(package.license_declared) and metadata.licenses:
-        sanitized_licenses: list[str] = [s for lic in metadata.licenses if (s := sanitize_license(lic)) is not None]
-        if sanitized_licenses:
-            if len(sanitized_licenses) == 1:
-                license_expression = sanitized_licenses[0]
-            else:
-                license_expression = " OR ".join(sanitized_licenses)
-
-            license_parser = LicenseExpressionParser()
-            try:
-                parsed_expression = license_parser.parse_license_expression(license_expression)
-                package.license_declared = parsed_expression
-                added_fields.append(f"license_declared ({license_expression})")
-            except Exception as e:
-                logger.warning(f"Failed to parse license expression '{license_expression}': {e}")
-                source = metadata.source or "enrichment"
-                if package.license_comment:
-                    package.license_comment += f" | Licenses from {source}: {license_expression}"
-                else:
-                    package.license_comment = f"Licenses from {source}: {license_expression}"
-                added_fields.append(f"license_comment ({license_expression})")
+    # Licenses (sanitized)
+    if is_unset(package.license_declared) and (
+        stated := _stated_licenses(metadata, {} if defined is None else defined)
+    ):
+        license_expression = _all_of(stated)
+        package.license_declared = parse_license_expression(license_expression)
+        added_fields.append(f"license_declared ({license_expression})")
 
     # Source info (sanitized)
     if not package.source_info and metadata.repository_url:
@@ -970,7 +1057,7 @@ def _apply_metadata_to_spdx_package(
             added_fields.append("sourceInfo")
 
     # Originator (sanitized)
-    if not package.originator and metadata.maintainer_name:
+    if is_unset(package.originator) and metadata.maintainer_name:
         sanitized_name = sanitize_supplier(metadata.maintainer_name)
         if sanitized_name:
             originator_str = sanitized_name
@@ -982,7 +1069,7 @@ def _apply_metadata_to_spdx_package(
             added_fields.append(f"originator ({sanitized_name})")
 
     # Supplier (sanitized)
-    if not package.supplier and metadata.supplier:
+    if is_unset(package.supplier) and metadata.supplier:
         sanitized_supplier = sanitize_supplier(metadata.supplier)
         if sanitized_supplier:
             package.supplier = Actor(ActorType.ORGANIZATION, sanitized_supplier)
@@ -1046,9 +1133,9 @@ def _apply_metadata_to_spdx_package(
             package.comment = cle_comment
             added_fields.append("comment (CLE)")
 
-    # Record to audit trail if any fields were added
-    if added_fields:
-        audit_trail.record_component_enriched(purl_str, added_fields, source)
+    # Record to audit trail, each field with the source it is from
+    for field_name in added_fields:
+        audit_trail.record_component_enriched(purl_str, [field_name], _source_of(field_name, metadata))
 
     return added_fields
 
@@ -1315,6 +1402,7 @@ def _enrich_cyclonedx_bom_with_plugin_architecture(bom: Bom, enricher: Enricher)
         "descriptions_added": 0,
         "licenses_added": 0,
         "publishers_added": 0,
+        "suppliers_added": 0,
         "homepages_added": 0,
         "repositories_added": 0,
         "distributions_added": 0,
@@ -1323,53 +1411,54 @@ def _enrich_cyclonedx_bom_with_plugin_architecture(bom: Bom, enricher: Enricher)
         "sources": sources,
     }
 
-    total_components = len(bom.components)
-    progress_interval = max(1, total_components // 4)  # Report progress at 25%, 50%, 75%
+    found = enricher.fetch_all_metadata(
+        [
+            str(component.purl)
+            for component in _with_nested(bom.components)
+            if component.purl and component.type.name.lower() != COMPONENT_TYPE_OPERATING_SYSTEM
+        ]
+    )
 
-    for idx, component in enumerate(bom.components):
-        # Log progress at intervals (CI-friendly, no progress bars)
-        if idx > 0 and idx % progress_interval == 0:
-            logger.info(f"  Processed {idx}/{total_components} components...")
+    for component in _with_nested(bom.components):
         added_fields: list[str] = []
-        enrichment_source = None
         purl_str = str(component.purl) if component.purl else None
 
         # Handle OS type components
         if component.type.name.lower() == COMPONENT_TYPE_OPERATING_SYSTEM:
             added_fields = _enrich_os_component(component)
             if added_fields:
-                enrichment_source = "purl"
                 stats["os_components_enriched"] += 1
                 stats["components_enriched"] += 1
                 for field_name in added_fields:
                     if "publisher" in field_name:
                         stats["publishers_added"] += 1
-                _add_enrichment_source_property(component, enrichment_source)
+                _add_enrichment_source_property(component, "purl")
             continue
 
         # Use plugin architecture for components with PURLs
         if purl_str:
-            metadata = enricher.fetch_metadata(purl_str, merge_results=True)
+            metadata = found[purl_str]
             if metadata and metadata.has_data():
                 primary_source = metadata.source.split(", ")[0] if metadata.source else "unknown"
-                added_fields = _apply_metadata_to_cyclonedx_component(component, metadata, source=primary_source)
+                added_fields = _apply_metadata_to_cyclonedx_component(component, metadata)
                 if added_fields:
-                    enrichment_source = metadata.source
                     # Track by primary source
                     sources[primary_source] = sources.get(primary_source, 0) + 1
+                for source in {_source_of(field_name, metadata) for field_name in added_fields} - {_DERIVED}:
+                    _add_enrichment_source_property(component, source)
 
         if added_fields:
             stats["components_enriched"] += 1
-            if enrichment_source:
-                _add_enrichment_source_property(component, enrichment_source.split(", ")[0])
             for field_name in added_fields:
                 if "description" in field_name:
                     stats["descriptions_added"] += 1
-                elif "licenses" in field_name:
+                elif "license" in field_name:
                     stats["licenses_added"] += 1
                 elif "publisher" in field_name:
                     stats["publishers_added"] += 1
-                elif "homepage" in field_name or "tracker" in field_name:
+                elif "supplier" in field_name:
+                    stats["suppliers_added"] += 1
+                elif "homepage" in field_name:
                     stats["homepages_added"] += 1
                 elif "repository" in field_name:
                     stats["repositories_added"] += 1
@@ -1405,36 +1494,30 @@ def _enrich_spdx_document_with_plugin_architecture(document: Document, enricher:
         "sources": sources,
     }
 
-    total_packages = len(document.packages)
-    progress_interval = max(1, total_packages // 4)  # Report progress at 25%, 50%, 75%
+    theirs = license_refs_of(document)
+    defined = dict(theirs)
+    # Find PURL in external references
+    purls = [
+        next((ref.locator for ref in package.external_references if ref.reference_type == "purl"), None)
+        for package in document.packages
+    ]
+    found = enricher.fetch_all_metadata([purl_str for purl_str in purls if purl_str])
 
-    for idx, package in enumerate(document.packages):
-        # Log progress at intervals (CI-friendly, no progress bars)
-        if idx > 0 and idx % progress_interval == 0:
-            logger.info(f"  Processed {idx}/{total_packages} packages...")
+    for package, purl_str in zip(document.packages, purls):
         added_fields: list[str] = []
-        enrichment_source = None
-
-        # Find PURL in external references
-        purl_str = None
-        for ref in package.external_references:
-            if ref.reference_type == "purl":
-                purl_str = ref.locator
-                break
 
         if purl_str:
-            metadata = enricher.fetch_metadata(purl_str, merge_results=True)
+            metadata = found[purl_str]
             if metadata and metadata.has_data():
                 primary_source = metadata.source.split(", ")[0] if metadata.source else "unknown"
-                added_fields = _apply_metadata_to_spdx_package(package, metadata, source=primary_source)
+                added_fields = _apply_metadata_to_spdx_package(package, metadata, defined=defined)
                 if added_fields:
-                    enrichment_source = metadata.source
                     sources[primary_source] = sources.get(primary_source, 0) + 1
+                for field_name in added_fields:
+                    _add_enrichment_source_comment(package, _source_of(field_name, metadata))
 
         if added_fields:
             stats["components_enriched"] += 1
-            if enrichment_source:
-                _add_enrichment_source_comment(package, enrichment_source.split(", ")[0])
             for field_name in added_fields:
                 if "description" in field_name:
                     stats["descriptions_added"] += 1
@@ -1451,6 +1534,10 @@ def _enrich_spdx_document_with_plugin_architecture(document: Document, enricher:
                 elif "externalRef" in field_name:
                     stats["external_refs_added"] += 1
 
+    for info in (info for ref, info in defined.items() if ref not in theirs):
+        if info.extracted_text is None:
+            info.extracted_text = NO_LICENSE_TEXT
+        document.extracted_licensing_info.append(info)
     return stats
 
 
@@ -1471,8 +1558,11 @@ def _enrich_spdx3_sbom(input_path: Path, output_path: Path, enricher: Enricher) 
         make_spdx3_creation_info,
         make_spdx3_spdx_id,
         parse_spdx3_file,
+        remove_spdx3_relationships,
         spdx3_ids_stating_a_license,
+        spdx3_is_unset,
         spdx3_license_from_string,
+        spdx3_license_relationships,
         write_spdx3_file,
     )
 
@@ -1493,7 +1583,9 @@ def _enrich_spdx3_sbom(input_path: Path, output_path: Path, enricher: Enricher) 
 
     # Once, not once per package: asking per package walks the whole payload
     # each time, which over a large document is packages times elements.
-    already_declared = spdx3_ids_stating_a_license(payload)
+    declarations = spdx3_license_relationships(payload)
+    already_declared = spdx3_ids_stating_a_license(payload, declarations)
+    replaced: list[Any] = []
 
     spdx3_sources: Dict[str, int] = {}
     stats: Dict[str, Any] = {
@@ -1507,13 +1599,14 @@ def _enrich_spdx3_sbom(input_path: Path, output_path: Path, enricher: Enricher) 
     }
 
     doc = get_spdx3_document(payload)
+    found = enricher.fetch_all_metadata([package.package_url for package in packages if package.package_url])
 
     for package in packages:
         purl_str = package.package_url
         if not purl_str:
             continue
 
-        metadata = enricher.fetch_metadata(purl_str, merge_results=True)
+        metadata = found[purl_str]
         if not metadata or not metadata.has_data():
             continue
 
@@ -1535,7 +1628,7 @@ def _enrich_spdx3_sbom(input_path: Path, output_path: Path, enricher: Enricher) 
                 added_fields.append("homepage")
 
         # Download location
-        if metadata.download_url and not package.download_location:
+        if metadata.download_url and is_unset(package.download_location):
             dl = sanitize_url(metadata.download_url)
             if dl:
                 package.download_location = dl
@@ -1546,16 +1639,14 @@ def _enrich_spdx3_sbom(input_path: Path, output_path: Path, enricher: Enricher) 
         # licence the 3.0.1 way, as a relationship, so it alone is not enough
         # to tell an undeclared package from a declared one.
         if metadata.licenses and not package.declared_license and package.spdx_id not in already_declared:
-            # Use first license
-            license_str = metadata.licenses[0] if metadata.licenses else None
-            if license_str:
-                lic = sanitize_license(license_str)
-                if lic:
-                    package.declared_license = spdx3_license_from_string(lic)
-                    added_fields.append("declared_license")
+            if stated := _stated_licenses(metadata, payload.license_refs):
+                package.declared_license = spdx3_license_from_string(_all_of(stated))
+                # What is there says NOASSERTION, and the package has a licence now.
+                replaced += declarations.get(package.spdx_id, [])
+                added_fields.append("declared_license")
 
         # Supplier
-        if metadata.supplier and not package.supplied_by:
+        if metadata.supplier and spdx3_is_unset(package.supplied_by):
             supplier_name = sanitize_supplier(metadata.supplier)
             if supplier_name:
                 org_id = make_spdx3_spdx_id()
@@ -1612,6 +1703,8 @@ def _enrich_spdx3_sbom(input_path: Path, output_path: Path, enricher: Enricher) 
                     stats["suppliers_added"] += 1
                 elif "externalRef" in field_name:
                     stats["external_refs_added"] += 1
+
+    remove_spdx3_relationships(payload, replaced)
 
     # Print summary
     from .console import print_enrichment_summary
@@ -1710,27 +1803,6 @@ def _enrich_cyclonedx_sbom(data: Dict[str, Any], input_path: Path, output_path: 
     if spec_version is None:
         raise SBOMValidationError("CycloneDX SBOM is missing required 'specVersion' field")
 
-    # Handle tools format conversion for 1.5+
-    if "metadata" in data and "tools" in data["metadata"]:
-        tools_data = data["metadata"]["tools"]
-        if isinstance(tools_data, list):
-            spec_parts = spec_version.split(".")
-            major = int(spec_parts[0]) if len(spec_parts) > 0 else 1
-            minor = int(spec_parts[1]) if len(spec_parts) > 1 else 0
-            is_v15_or_later = (major > 1) or (major == 1 and minor >= 5)
-
-            if is_v15_or_later:
-                logger.debug("Converting tools from legacy array to components format")
-                components = []
-                for tool_data in tools_data:
-                    component_data = tool_data.copy()
-                    if "vendor" in component_data:
-                        component_data["group"] = component_data.pop("vendor")
-                    if "type" not in component_data:
-                        component_data["type"] = "application"
-                    components.append(component_data)
-                data["metadata"]["tools"] = {"components": components, "services": []}
-
     # Parse BOM, repairing the licence shapes the deserializer refuses
     # (Trivy puts non-SPDX ids in license.id, cdxgen puts a bare string in
     # license.text).
@@ -1782,7 +1854,7 @@ def _enrich_spdx_sbom(input_path: Path, output_path: Path, enricher: Enricher) -
     logger.info("Processing SPDX SBOM")
 
     try:
-        document = spdx_parse_file(str(input_path))
+        document = load_spdx_document(str(input_path))
     except Exception as e:
         raise SBOMValidationError(f"Failed to parse SPDX SBOM: {e}")
 
@@ -1795,9 +1867,7 @@ def _enrich_spdx_sbom(input_path: Path, output_path: Path, enricher: Enricher) -
     packages = _extract_packages_from_spdx(document)
     if not packages:
         logger.warning("No packages with PURLs found in SBOM, skipping enrichment")
-        spdx_write_file(document, str(output_path), validate=False)
-        sanitize_spdx_json_file(str(output_path))
-        restore_spdx_document_describes(str(output_path))
+        write_spdx_document(document, str(output_path))
         return
 
     logger.info(f"Found {len(packages)} packages to enrich")
@@ -1824,9 +1894,7 @@ def _enrich_spdx_sbom(input_path: Path, output_path: Path, enricher: Enricher) -
 
     # Write output
     try:
-        spdx_write_file(document, str(output_path), validate=False)
-        sanitize_spdx_json_file(str(output_path))
-        restore_spdx_document_describes(str(output_path))
+        write_spdx_document(document, str(output_path))
         logger.info(f"Enriched SBOM written to: {output_path}")
     except Exception as e:
         raise Exception(f"Failed to write enriched SBOM: {e}")

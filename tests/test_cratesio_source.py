@@ -8,6 +8,7 @@ import requests
 from packageurl import PackageURL
 
 from sbomify_action._enrichment.exceptions import TransientSourceError
+from sbomify_action._enrichment.registry import SourceRegistry
 from sbomify_action._enrichment.sources.cratesio import CratesIOSource, clear_cache
 
 
@@ -183,9 +184,8 @@ class TestCratesIOSourceFetch:
         mock_response.status_code = 500
         mock_session.get.return_value = mock_response
 
-        metadata = source.fetch(purl, mock_session)
-
-        assert metadata is None
+        with pytest.raises(TransientSourceError):
+            source.fetch(purl, mock_session)
 
     def test_fetch_timeout(self, mock_session):
         """Test handling of timeout."""
@@ -217,9 +217,8 @@ class TestCratesIOSourceFetch:
         mock_response.json.side_effect = json.JSONDecodeError("Invalid JSON", "", 0)
         mock_session.get.return_value = mock_response
 
-        metadata = source.fetch(purl, mock_session)
-
-        assert metadata is None
+        with pytest.raises(TransientSourceError):
+            source.fetch(purl, mock_session)
 
 
 class TestCratesIOSourceLicenseParsing:
@@ -461,7 +460,8 @@ class TestCratesIOSourceRepositoryNormalization:
 
     def test_github_url_normalized(self, mock_session):
         """Test that GitHub URLs are normalized to git+ format."""
-        source = CratesIOSource()
+        registry = SourceRegistry()
+        registry.register(CratesIOSource())
         purl = PackageURL.from_string("pkg:cargo/serde@1.0.0")
 
         mock_response = Mock()
@@ -474,7 +474,7 @@ class TestCratesIOSourceRepositoryNormalization:
         }
         mock_session.get.return_value = mock_response
 
-        metadata = source.fetch(purl, mock_session)
+        metadata = registry.fetch_metadata(purl, mock_session)
 
         assert metadata is not None
         # normalize_vcs_url should add git+ prefix

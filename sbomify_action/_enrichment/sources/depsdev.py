@@ -1,19 +1,16 @@
 """deps.dev data source for package metadata (Google Open Source Insights)."""
 
-import json
 from typing import Any, Dict, List, Optional
-from urllib.parse import quote
 
 import requests
 from packageurl import PackageURL
 
 from sbomify_action.logging_config import logger
 
-from ..exceptions import TransientSourceError
 from ..license_utils import normalize_license_list
 from ..metadata import NormalizedMetadata
-from ..sanitization import normalize_vcs_url
-from ..utils import get_qualified_name
+from ..session import PARALLEL_REQUESTS
+from ..utils import get_json, get_qualified_name, path_segment
 from .purl import PURL_TYPE_TO_SUPPLIER
 
 DEPSDEV_API_BASE = "https://api.deps.dev/v3"
@@ -49,6 +46,8 @@ class DepsDevSource:
     Priority: 40 (medium-high - reliable Google-backed source)
     Supports: pypi, npm, cargo, maven, golang, gem, nuget packages
     """
+
+    max_parallel = PARALLEL_REQUESTS
 
     @property
     def name(self) -> str:
@@ -93,44 +92,29 @@ class DepsDevSource:
             logger.debug(f"Cache hit (deps.dev): {package_name}")
             return _cache[cache_key]
 
-        try:
-            # URL encode the package name
-            encoded_name = quote(package_name, safe="")
+        # URL encode the package name
+        encoded_name = path_segment(package_name, safe="")
 
-            if version:
-                # Get specific version info
-                encoded_version = quote(version, safe="")
-                url = f"{DEPSDEV_API_BASE}/systems/{system}/packages/{encoded_name}/versions/{encoded_version}"
-            else:
-                # Get package info (default version)
-                url = f"{DEPSDEV_API_BASE}/systems/{system}/packages/{encoded_name}"
+        if version:
+            # Get specific version info
+            encoded_version = path_segment(version, safe="")
+            url = f"{DEPSDEV_API_BASE}/systems/{system}/packages/{encoded_name}/versions/{encoded_version}"
+        else:
+            # Get package info (default version)
+            url = f"{DEPSDEV_API_BASE}/systems/{system}/packages/{encoded_name}"
 
-            logger.debug(f"Fetching deps.dev metadata for: {purl}")
-            response = session.get(url, timeout=DEFAULT_TIMEOUT)
+        logger.debug(f"Fetching deps.dev metadata for: {purl}")
+        data = get_json(session, url, self.name, timeout=DEFAULT_TIMEOUT)
 
-            metadata = None
-            if response.status_code == 200:
-                data = response.json()
-                metadata = self._normalize_response(purl.name, purl.type, data)
-            elif response.status_code == 404:
-                logger.debug(f"Package not found in deps.dev: {purl}")
-            else:
-                logger.warning(f"Failed to fetch deps.dev metadata for {purl}: HTTP {response.status_code}")
+        metadata = None
+        if data is None:
+            logger.debug(f"Package not found in deps.dev: {purl}")
+        else:
+            metadata = self._normalize_response(purl.name, purl.type, data)
 
-            # Cache result
-            _cache[cache_key] = metadata
-            return metadata
-
-        except requests.exceptions.Timeout:
-            logger.warning(f"Timeout fetching deps.dev metadata for {purl}")
-            raise TransientSourceError(f"Timeout from {self.name}") from None
-        except requests.exceptions.RequestException as e:
-            logger.warning(f"Error fetching deps.dev metadata for {purl}: {e}")
-            raise TransientSourceError(f"RequestException from {self.name}") from None
-        except json.JSONDecodeError as e:
-            logger.warning(f"JSON decode error for deps.dev {purl}: {e}")
-            _cache[cache_key] = None
-            return None
+        # Cache result
+        _cache[cache_key] = metadata
+        return metadata
 
     def _normalize_response(
         self, package_name: str, purl_type: str, data: Dict[str, Any]
@@ -179,10 +163,6 @@ class DepsDevSource:
                     elif project_id.startswith("gitlab.com/"):
                         repository_url = f"https://{project_id}"
                         break
-
-        # Normalize repository URL to SPDX VCS standard format
-        if repository_url:
-            repository_url = normalize_vcs_url(repository_url)
 
         # Get supplier from PURL type mapping
         supplier = PURL_TYPE_TO_SUPPLIER.get(purl_type)

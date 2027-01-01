@@ -25,6 +25,7 @@ classifiers = [
 dependencies = [
     "click>=8.0,<9",
     "requests>=2.32.3,<3",
+    "urllib3>=2.2,<3",
     "cyclonedx-bom>=7.2.1,<10",
     "cyclonedx-python-lib>=11.5.0,<12",
     "sentry-sdk>=3.0.2,<4",

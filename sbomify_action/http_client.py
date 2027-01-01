@@ -1,5 +1,6 @@
 """HTTP client utilities with consistent user agent."""
 
+import os
 from typing import Optional
 
 
@@ -44,3 +45,19 @@ def get_default_headers(token: Optional[str] = None, content_type: Optional[str]
     if content_type:
         headers["Content-Type"] = content_type
     return headers
+
+
+def github_auth_headers() -> dict[str, str]:
+    """Authorization header for the GitHub API when a token is available.
+
+    The API is rate limited to 60 requests/hour per IP when unauthenticated,
+    and CI runners share IPs, so lookups fail intermittently there. An
+    authenticated call gets 5000/hour.
+
+    No token is required. The token of a job on another server, GitHub
+    Enterprise or Gitea, is that server's and not for this one.
+    """
+    if os.environ.get("GITHUB_API_URL", "").rstrip("/") not in ("", "https://api.github.com"):
+        return {}
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    return {"Authorization": f"Bearer {token}"} if token else {}

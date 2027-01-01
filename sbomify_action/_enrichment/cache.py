@@ -46,6 +46,14 @@ DEFAULT_HIT_TTL_SECONDS = 30 * 24 * 3600  # 30 days
 # run rather than being remembered as absent for a month.
 DEFAULT_MISS_TTL_SECONDS = 24 * 3600  # 1 day
 
+# Raise the number when the same answer from an upstream is normalized
+# differently, or answers normalized the old way live on for a month. An older
+# build that shares the directory keeps to its own file.
+#   2: licenses keep the operator between them, and full texts their own id.
+#   3: "no metadata" is something the source said, not a failure to ask it.
+#   4: PyPI packages have the license they state as an SPDX expression.
+_FILE_NAME = "metadata-4.sqlite"
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS entries (
     source     TEXT NOT NULL,
@@ -80,6 +88,14 @@ def _ttl(name: str, default: int) -> int:
     return value if value >= 0 else default
 
 
+def _hit_ttl() -> int:
+    return _ttl("SBOMIFY_ENRICHMENT_CACHE_TTL", DEFAULT_HIT_TTL_SECONDS)
+
+
+def _miss_ttl() -> int:
+    return _ttl("SBOMIFY_ENRICHMENT_CACHE_MISS_TTL", DEFAULT_MISS_TTL_SECONDS)
+
+
 def cache_dir() -> Path:
     """Resolve the cache directory, matching the license-db convention.
 
@@ -89,6 +105,22 @@ def cache_dir() -> Path:
     if explicit:
         return Path(explicit) / "enrichment"
     return Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "sbomify" / "enrichment"
+
+
+def _delete_expired(conn: sqlite3.Connection) -> None:
+    """Drop the rows nobody will use again, or the file only ever grows.
+
+    A run with a shorter TTL than the default leaves those of the runs without one.
+    """
+    now = time.time()
+    try:
+        with conn:
+            conn.execute(
+                "DELETE FROM entries WHERE fetched_at <= CASE WHEN payload IS NULL THEN ? ELSE ? END",
+                (now - max(_miss_ttl(), DEFAULT_MISS_TTL_SECONDS), now - max(_hit_ttl(), DEFAULT_HIT_TTL_SECONDS)),
+            )
+    except sqlite3.Error as e:
+        logger.debug(f"Expired enrichment cache rows not deleted: {e}")
 
 
 def _connect() -> Optional[sqlite3.Connection]:
@@ -101,17 +133,19 @@ def _connect() -> Optional[sqlite3.Connection]:
         directory.mkdir(parents=True, exist_ok=True)
         # check_same_thread=False: the registry may be driven from a worker
         # thread; access is serialised by _lock regardless.
-        conn = sqlite3.connect(str(directory / "metadata.sqlite"), timeout=5.0, check_same_thread=False)
+        conn = sqlite3.connect(str(directory / _FILE_NAME), timeout=5.0, check_same_thread=False)
         # WAL lets concurrent runs share one cache file without blocking.
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute(_SCHEMA)
         conn.commit()
         _conn = conn
-        logger.debug(f"Enrichment cache at {directory / 'metadata.sqlite'}")
+        logger.debug(f"Enrichment cache at {directory / _FILE_NAME}")
     except Exception as e:  # pragma: no cover - depends on the filesystem
         logger.debug(f"Enrichment cache unavailable, continuing without it: {e}")
         _conn = None
+    else:
+        _delete_expired(conn)
     return _conn
 
 
@@ -156,11 +190,7 @@ def get(source: str, key: str) -> Tuple[bool, Optional[NormalizedMetadata]]:
         return False, None
 
     payload, fetched_at = row
-    ttl = (
-        _ttl("SBOMIFY_ENRICHMENT_CACHE_TTL", DEFAULT_HIT_TTL_SECONDS)
-        if payload is not None
-        else _ttl("SBOMIFY_ENRICHMENT_CACHE_MISS_TTL", DEFAULT_MISS_TTL_SECONDS)
-    )
+    ttl = _hit_ttl() if payload is not None else _miss_ttl()
     # No truthiness guard: TTL 0 means "expire immediately", not "never
     # expire". Setting a TTL to zero is a reasonable way to bypass one half of
     # the cache, and reading it as unlimited would do the exact opposite of

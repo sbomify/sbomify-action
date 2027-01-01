@@ -25,6 +25,7 @@ from pathlib import Path
 
 import jsonschema
 import pytest
+from spdx_tools.spdx3.model.licensing import DisjunctiveLicenseSet
 
 from sbomify_action.spdx3 import (
     _ACTION_AGENT_ID,
@@ -34,7 +35,6 @@ from sbomify_action.spdx3 import (
     parse_spdx3_data,
     parse_spdx3_file,
     spdx3_license_from_string,
-    spdx3_licenses_from_list,
     write_spdx3_file,
 )
 
@@ -490,7 +490,8 @@ class TestLicencesAreRelationshipsNotProperties:
         assert self._licence_of(written, "hasDeclaredLicense") == "MIT OR Apache-2.0"
 
     def test_a_licence_set_composes_back_into_one_expression(self, tmp_path):
-        written = self._write_with_licence(spdx3_licenses_from_list(["MIT", "Apache-2.0"]), tmp_path)
+        members = [spdx3_license_from_string("MIT"), spdx3_license_from_string("Apache-2.0")]
+        written = self._write_with_licence(DisjunctiveLicenseSet(member=members), tmp_path)
 
         assert self._licence_of(written, "hasDeclaredLicense") == "MIT OR Apache-2.0"
 
@@ -630,8 +631,8 @@ class TestEnrichAndAugmentProduceValidDocuments:
         metadata.source = "test"
 
         class _Enricher:
-            def fetch_metadata(self, purl, merge_results=True):
-                return metadata
+            def fetch_all_metadata(self, purls):
+                return dict.fromkeys(purls, metadata)
 
         source_path, out = tmp_path / "in.json", tmp_path / "out.json"
         source_path.write_text(json.dumps(source))
@@ -676,8 +677,95 @@ class TestEnrichAndAugmentProduceValidDocuments:
 
         assert self._declared(enriched) == ["MIT"]
 
+    @pytest.mark.parametrize("originator, override", [(False, False), (True, True), (True, False)])
+    def test_augment_writes_every_field_it_is_given(self, originator, override, tmp_path, validator):
+        from sbomify_action.augmentation import augment_spdx3_sbom
+
+        source = self._undeclared()
+        package = _elements(source, "software_Package")[0]
+        stated = package["originatedBy"]
+        for name in ("releaseTime", "validUntilTime", *([] if originator else ["originatedBy"])):
+            package.pop(name, None)
+        data = {
+            "supplier": {"name": "Acme Corp", "url": ["https://acme.example"]},
+            "manufacturer": {"name": "Acme Works", "url": "https://works.example"},
+            "release_date": "2026-01-31",
+            "support_period_end": "2028-01-31",
+            "end_of_life": "2030-01-31",
+        }
+        path = tmp_path / "sbom.json"
+        path.write_text(json.dumps(source))
+        for _ in range(2):
+            augment_spdx3_sbom(str(path), str(path), data, override_sbom_metadata=override)
+
+        document = json.loads(path.read_text())
+        assert _errors(validator, document) == []
+        by_id = {element.get("spdxId"): element for element in document["@graph"]}
+        package = _elements(document, "software_Package")[0]
+        assert by_id[package["suppliedBy"]]["name"] == "Acme Corp"
+        assert by_id[package["suppliedBy"]]["externalRef"][0]["locator"] == ["https://acme.example"]
+        if originator and not override:
+            assert package["originatedBy"] == stated
+        else:
+            assert by_id[package["originatedBy"][0]]["name"] == "Acme Works"
+            assert by_id[package["originatedBy"][0]]["externalRef"][0]["locator"] == ["https://works.example"]
+        assert package["releaseTime"] == "2026-01-31T00:00:00Z"
+        assert package["validUntilTime"] == "2028-01-31T00:00:00Z"
+        assert package["comment"] == "End of life: 2030-01-31"
+
     def test_augment_does_not_second_guess_either(self, tmp_path):
         assert self._declared(self._augmented(json.loads(FIXTURE.read_text()), tmp_path)) == ["MIT"]
+
+    @pytest.mark.parametrize("step", ["_enriched", "_augmented"])
+    @pytest.mark.parametrize(
+        "nothing",
+        [
+            "https://spdx.org/rdf/3.0.1/terms/Licensing/NoAssertion",
+            "https://spdx.org/rdf/3.0.1/terms/Licensing/None",
+            "expandedlicensing_NoAssertionLicense",
+            "expandedlicensing_NoneLicense",
+            "NOASSERTION",
+            "NONE",
+        ],
+    )
+    def test_no_assertion_is_no_declaration(self, nothing, step, tmp_path, validator):
+        source = json.loads(FIXTURE.read_text())
+        declared = next(e for e in source["@graph"] if e.get("relationshipType") == "hasDeclaredLicense")
+        if nothing.isupper():
+            expression = {
+                "type": "simplelicensing_LicenseExpression",
+                "spdxId": "urn:acme:nothing",
+                "creationInfo": "_:creationinfo",
+                "simplelicensing_licenseExpression": nothing,
+            }
+            source["@graph"].append(expression)
+        declared["to"] = ["urn:acme:nothing" if nothing.isupper() else nothing]
+        _elements(source, "SpdxDocument")[0]["element"] = ["urn:acme:pkg1", declared["spdxId"]]
+        assert _errors(validator, source) == []
+
+        written = getattr(self, step)(source, tmp_path)
+
+        assert self._declared(written) == [self.LICENCE if step == "_enriched" else "MIT"]
+        assert declared["spdxId"] not in _elements(written, "SpdxDocument")[0]["element"]
+        assert _errors(validator, written) == []
+
+    @pytest.mark.parametrize("step", ["_enriched", "_augmented"])
+    def test_a_licence_stated_the_way_the_draft_does_is_a_declaration(self, step, tmp_path):
+        source = self._undeclared()
+        _elements(source, "software_Package")[0]["declaredLicense"] = {"type": "ListedLicense", "licenseId": "ISC"}
+
+        assert self._declared(getattr(self, step)(source, tmp_path)) == ["ISC"]
+
+    @pytest.mark.parametrize("step", ["_enriched", "_augmented"])
+    def test_no_assertion_is_no_supplier(self, step, tmp_path):
+        source = json.loads(FIXTURE.read_text())
+        nobody = "https://spdx.org/rdf/3.0.1/terms/Core/NoAssertionElement"
+        _elements(source, "software_Package")[0]["suppliedBy"] = nobody
+
+        written = getattr(self, step)(source, tmp_path)
+
+        by_id = {e.get("spdxId"): e for e in written["@graph"]}
+        assert by_id[_elements(written, "software_Package")[0]["suppliedBy"]]["name"] == "Acme Corp"
 
     def test_overriding_replaces_the_declaration_rather_than_adding_one(self, tmp_path):
         """Two hasDeclaredLicense relationships that disagree are worse than

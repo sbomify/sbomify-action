@@ -1,14 +1,19 @@
 """Tests for SBOM validation module."""
 
 import json
+import random
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+import jsonschema
 
 from sbomify_action.spdx3 import extract_spdx3_version
 from sbomify_action.validation import (
     ValidationResult,
     detect_sbom_format_and_version,
+    get_schema_for_format,
     validate_sbom_data,
     validate_sbom_file,
     validate_sbom_file_auto,
@@ -371,6 +376,33 @@ class TestSchemaRegistry(unittest.TestCase):
         retrieved = registry.get_or_retrieve(uri)
         self.assertIsNotNone(retrieved)
 
+    def test_signed_cyclonedx_document_gets_a_verdict(self):
+        """The signature is described in a schema of its own, for every version that has one."""
+        for version in ("1.4", "1.5", "1.6", "1.7"):
+            document = {"bomFormat": "CycloneDX", "specVersion": version, "version": 1}
+            signed = {**document, "signature": {"algorithm": "ES256", "value": "c2lnbmF0dXJl"}}
+            own_algorithm = {**document, "signature": {"algorithm": "urn:acme:alg", "value": "c2lnbmF0dXJl"}}
+            no_value = {**document, "signature": {"algorithm": "ES256"}}
+            no_such_algorithm = {**document, "signature": {"algorithm": "ES257", "value": "c2lnbmF0dXJl"}}
+            with self.subTest(version=version):
+                self.assertTrue(validate_sbom_data(signed, "cyclonedx", version).valid)
+                self.assertTrue(validate_sbom_data(own_algorithm, "cyclonedx", version).valid)
+                self.assertIs(validate_sbom_data(no_value, "cyclonedx", version).valid, False)
+                self.assertIs(validate_sbom_data(no_such_algorithm, "cyclonedx", version).valid, False)
+
+    def test_cyclonedx_1_7_algorithm_family_gets_a_verdict(self):
+        """1.7 lists the algorithm families and the elliptic curves in a second schema."""
+
+        def document(algorithm):
+            properties = {"assetType": "algorithm", "algorithmProperties": algorithm}
+            component = {"type": "cryptographic-asset", "name": "key", "cryptoProperties": properties}
+            return {"bomFormat": "CycloneDX", "specVersion": "1.7", "components": [component]}
+
+        known = document({"algorithmFamily": "ECDSA", "ellipticCurve": "nist/P-256"})
+        self.assertTrue(validate_sbom_data(known, "cyclonedx", "1.7").valid)
+        unknown = document({"algorithmFamily": "no such family"})
+        self.assertIs(validate_sbom_data(unknown, "cyclonedx", "1.7").valid, False)
+
 
 class TestValidationWithRealSchemas(unittest.TestCase):
     """Tests using real schema files from the project."""
@@ -670,6 +702,171 @@ class TestTheUnversionedContextAlias(unittest.TestCase):
         result = validate_sbom_data(document, "spdx", extract_spdx3_version(document))
 
         self.assertNotIn("is not supported", result.error_message or "")
+
+
+class TestUniqueItems(unittest.TestCase):
+    """Duplicates are found by hashing, and reported exactly as jsonschema reports them."""
+
+    SCHEMA = {"uniqueItems": True}
+
+    def _message(self, items: list) -> str | None:
+        with patch("sbomify_action.validation.get_schema_for_format", return_value=self.SCHEMA):
+            return validate_sbom_data(items, "cyclonedx", "1.6").error_message
+
+    def _stock_message(self, items: list) -> str | None:
+        return next((e.message for e in jsonschema.Draft7Validator(self.SCHEMA).iter_errors(items)), None)
+
+    def test_the_verdict_is_the_one_jsonschema_gives(self):
+        deep: list = []
+        for _ in range(5000):
+            deep = [deep]
+        cases = [
+            ("equal numbers", [1, 1.0], False),
+            ("true is not one", [1, True], True),
+            ("false is not zero", [0, False], True),
+            ("a number is not its text", [1, "1"], True),
+            ("null twice", [None, None], False),
+            ("equal numbers in objects", [{"a": 1}, {"a": 1.0}], False),
+            ("true is not one in objects", [{"a": 1}, {"a": True}], True),
+            ("true is not one in nested arrays", [{"a": [[1]]}, {"a": [[True]]}], True),
+            ("a duplicate behind a lookalike", [{"a": 1}, {"a": True}, {"a": 1.0}], False),
+            ("key order", [{"a": 1, "b": {"c": 2, "d": 3}}, {"b": {"d": 3, "c": 2}, "a": 1}], False),
+            ("array order", [{"a": [1, 2]}, {"a": [2, 1]}], True),
+            ("an object is not its pairs", [{"a": 1}, [["a", 1]]], True),
+            ("empty object and empty array", [{}, []], True),
+            ("a missing key is not null", [{"a": None}, {}], True),
+            ("too deep to copy", [deep, {}], True),
+        ]
+        for name, items, unique in cases:
+            with self.subTest(name):
+                self.assertEqual(self._message(items) is None, unique)
+                self.assertEqual(self._message(items), self._stock_message(items))
+
+    def test_random_arrays_match_jsonschema(self):
+        rng = random.Random(0)
+
+        def value(depth: int):
+            kind = rng.randrange(5) if depth else 0
+            if kind == 1:
+                return [value(depth - 1) for _ in range(rng.randrange(3))]
+            if kind >= 2:
+                return {key: value(depth - 1) for key in rng.sample("abc", rng.randrange(3))}
+            return rng.choice([0, 0.0, 1, 1.0, True, False, None, "", "1", "a"])
+
+        verdicts = set()
+        for _ in range(3000):
+            items = [value(3) for _ in range(rng.randrange(2, 6))]
+            expected = self._stock_message(items)
+            verdicts.add(expected is None)
+            self.assertEqual(self._message(items), expected)
+        self.assertEqual(verdicts, {True, False})
+
+    def test_components_are_not_compared_pair_by_pair(self):
+        compared = 0
+
+        class Name(str):
+            __hash__ = str.__hash__
+
+            def __eq__(self, other):
+                nonlocal compared
+                compared += 1
+                return str.__eq__(self, other)
+
+        document = {
+            "bomFormat": "CycloneDX",
+            "specVersion": "1.6",
+            "version": 1,
+            "components": [{"type": "library", "name": Name(f"package-{i}")} for i in range(100)],
+        }
+
+        self.assertIs(validate_sbom_data(document, "cyclonedx", "1.6").valid, True)
+        self.assertLess(compared, 100, "one comparison per pair would be 4950")
+
+
+class TestSPDX3ElementClasses(unittest.TestCase):
+    """An element is checked against the class it names, and a bad one gets jsonschema's own errors."""
+
+    def _document(self, version: str) -> dict:
+        shared = {"creationInfo": "_:ci"}
+        return {
+            "@context": f"https://spdx.org/rdf/{version}/spdx-context.jsonld",
+            "@graph": [
+                {
+                    "type": "CreationInfo",
+                    "@id": "_:ci",
+                    "specVersion": version,
+                    "created": "2026-01-01T00:00:00Z",
+                    "createdBy": ["urn:acme:agent"],
+                },
+                {"type": "software_Package", "spdxId": "urn:acme:package", "name": "package", **shared},
+                {
+                    "type": "Relationship",
+                    "spdxId": "urn:acme:relationship",
+                    "from": "urn:acme:package",
+                    "relationshipType": "contains",
+                    "to": ["urn:acme:file"],
+                    **shared,
+                },
+            ],
+        }
+
+    def test_a_valid_document_is_not_tried_against_every_class(self):
+        """Each class that refuses an element costs at least one error object."""
+        for version, limit in (("3.0.0", 700), ("3.0.1", 100)):
+            with (
+                self.subTest(version),
+                patch.object(
+                    jsonschema.ValidationError,
+                    "__init__",
+                    autospec=True,
+                    side_effect=jsonschema.ValidationError.__init__,
+                ) as error,
+            ):
+                document = self._document(version)
+                for element in document["@graph"][1:]:
+                    # Written out in full, as spdx3.write_spdx3_file does.
+                    element["creationInfo"] = {k: v for k, v in document["@graph"][0].items() if k != "@id"}
+
+                self.assertIs(validate_sbom_data(document, "spdx", version).valid, True)
+                self.assertLess(error.call_count, limit)
+
+    def test_a_bad_document_gets_the_errors_jsonschema_gives(self):
+        def package(document: dict) -> dict:
+            return document["@graph"][1]
+
+        def relationship(document: dict) -> dict:
+            return document["@graph"][2]
+
+        breakages = {
+            "unknown property": lambda d: package(d).update(nonsense=True),
+            "missing property": lambda d: package(d).pop("creationInfo"),
+            "wrong value type": lambda d: package(d).update(name=1),
+            "unknown class": lambda d: package(d).update(type="software_Nonsense"),
+            "a definition that is not a class": lambda d: package(d).update(type="IRI"),
+            "a class name that is not text": lambda d: package(d).update(type=["software_Package"]),
+            "no class": lambda d: package(d).pop("type"),
+            "a property of another class": lambda d: package(d).update({"from": "urn:acme:package"}),
+            "a reference that is not an IRI": lambda d: relationship(d).update({"from": "package"}),
+            "a reference that is a number": lambda d: relationship(d).update(to=[1]),
+            "a bad element inside another": lambda d: relationship(d).update({"from": {"type": "software_Package"}}),
+            "no references": lambda d: relationship(d).update(to=[]),
+            "an element that is text": lambda d: d["@graph"].append("urn:acme:package"),
+            "a graph that is not a list": lambda d: d.update({"@graph": {}}),
+            "two bad elements": lambda d: (package(d).update(name=1), relationship(d).pop("to")),
+        }
+        for version in ("3.0.0", "3.0.1"):
+            stock = jsonschema.Draft202012Validator(get_schema_for_format("spdx", version))
+            for name, breakage in breakages.items():
+                with self.subTest(name, version=version):
+                    document = self._document(version)
+                    breakage(document)
+                    expected = next(stock.iter_errors(document))
+
+                    result = validate_sbom_data(document, "spdx", version)
+
+                    self.assertIs(result.valid, False)
+                    self.assertEqual(result.error_message, expected.message)
+                    self.assertEqual(result.error_path, ".".join(map(str, expected.absolute_path)) or None)
 
 
 if __name__ == "__main__":

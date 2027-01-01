@@ -356,7 +356,7 @@ def main():
 
     # List unique invalid licenses for reference
     print("\n" + "=" * 70)
-    print("UNIQUE INVALID LICENSES (for license_normalizer.py)")
+    print("UNIQUE INVALID LICENSES (for license_utils.py)")
     print("=" * 70)
     for lic in sorted(all_invalid_licenses.keys()):
         print(f'    "{lic.lower()}": "???",  # TODO: map to valid SPDX')

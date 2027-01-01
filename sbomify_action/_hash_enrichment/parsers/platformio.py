@@ -6,6 +6,7 @@ from typing import Any
 
 import requests
 
+from sbomify_action._enrichment.utils import path_segment
 from sbomify_action._platformio import InstalledLibrary, installed_libraries
 from sbomify_action.http_client import get_default_headers
 from sbomify_action.logging_config import logger
@@ -48,9 +49,9 @@ def _archive_sha256(release: dict[str, Any]) -> str | None:
 
 
 def _fetch_sha256(library: InstalledLibrary) -> str | None:
-    url = f"{REGISTRY_API}/{library.owner}/library/{library.name}"
     for version in _registry_versions(library.version):
         try:
+            url = f"{REGISTRY_API}/{path_segment(str(library.owner))}/library/{path_segment(library.name)}"
             response = requests.get(
                 url, params={"version": version}, headers=get_default_headers(), timeout=DEFAULT_TIMEOUT
             )

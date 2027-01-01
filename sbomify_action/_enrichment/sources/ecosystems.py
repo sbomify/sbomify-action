@@ -1,6 +1,6 @@
 """ecosyste.ms data source for multi-ecosystem package metadata."""
 
-import json
+import re
 from typing import Any, Dict, List, Optional
 
 import requests
@@ -8,11 +8,10 @@ from packageurl import PackageURL
 
 from sbomify_action.logging_config import logger
 
-from ..exceptions import TransientSourceError
-from ..license_utils import normalize_license_list
+from ..license_utils import _OPERATOR, normalize_license_list
 from ..metadata import NormalizedMetadata
-from ..sanitization import normalize_vcs_url
-from ..utils import purl_to_string
+from ..session import PARALLEL_REQUESTS
+from ..utils import get_json, purl_to_string
 from .purl import PURL_TYPE_TO_SUPPLIER
 
 ECOSYSTEMS_API_BASE = "https://packages.ecosyste.ms/api/v1"
@@ -31,6 +30,27 @@ def clear_cache() -> None:
     _cache.clear()
 
 
+def _raw_licenses(purl_type: str, data: Dict[str, Any]) -> List[str]:
+    """The licenses of a package, as one expression if the answer says how they combine.
+
+    ``normalized_licenses`` has the SPDX ids and nothing else. What stands between
+    them, and an exception or a license without an id, is only in ``licenses``,
+    which is what the registry has.
+    """
+    listed = [lic for lic in data.get("normalized_licenses") or [] if lic]
+    stated = str(data.get("licenses") or "").strip()
+    if purl_type == "cargo":
+        # How a Cargo.toml used to write OR
+        stated = stated.replace("/", " OR ")
+    elif purl_type == "composer" and "," in stated:
+        # An array in a composer.json is a choice: https://getcomposer.org/doc/04-schema.md#license
+        parts = [part.strip() for part in stated.split(",")]
+        stated = " OR ".join(f"({p})" if " " in p and not p.startswith("(") else p for p in parts if p)
+    if re.search(r" (?:AND|OR|WITH) ", stated) or (len(listed) > 1 and re.search(_OPERATOR, stated)):
+        return [stated]
+    return listed or ([stated] if stated else [])
+
+
 class EcosystemsSource:
     """
     Data source for ecosyste.ms package metadata API.
@@ -42,6 +62,8 @@ class EcosystemsSource:
     Priority: 45 (medium - generic source)
     Supports: Most package types except OS packages
     """
+
+    max_parallel = PARALLEL_REQUESTS
 
     @property
     def name(self) -> str:
@@ -78,59 +100,32 @@ class EcosystemsSource:
             logger.debug(f"Cache hit (ecosyste.ms): {purl.name}")
             return _cache[cache_key]
 
-        try:
-            url = f"{ECOSYSTEMS_API_BASE}/packages/lookup"
-            params = {"purl": purl_str}
+        url = f"{ECOSYSTEMS_API_BASE}/packages/lookup"
+        params = {"purl": purl_str}
 
-            logger.debug(f"Fetching ecosyste.ms metadata for: {purl_str}")
-            response = session.get(url, params=params, timeout=DEFAULT_TIMEOUT)
+        logger.debug(f"Fetching ecosyste.ms metadata for: {purl_str}")
+        data = get_json(session, url, self.name, params=params, timeout=DEFAULT_TIMEOUT)
 
-            metadata = None
-            if response.status_code == 200:
-                data = response.json()
-                if purl.type == "github" and isinstance(data, list):
-                    # A pkg:github purl names a repository. ecosyste.ms also
-                    # answers with any registry package published from it --
-                    # typically a Go module proxy entry for a C++ library --
-                    # whose licence and registry URL are not this component's.
-                    # Only a GitHub Action is the repository itself.
-                    data = [entry for entry in data if isinstance(entry, dict) and entry.get("ecosystem") == "actions"]
-                # API returns an array, take first result
-                if isinstance(data, list) and len(data) > 0:
-                    metadata = self._normalize_response(purl.type, data[0])
-                elif isinstance(data, dict):
-                    metadata = self._normalize_response(purl.type, data)
-                else:
-                    logger.debug(f"No package data found in ecosyste.ms for: {purl_str}")
-            elif response.status_code == 404:
-                logger.debug(f"Package not found in ecosyste.ms: {purl_str}")
-            elif response.status_code == 429 or response.status_code >= 500:
-                # Transient: must not be persisted as "no metadata".
-                if response.status_code == 429:
-                    logger.warning(
-                        f"Rate limit exceeded for ecosyste.ms: {purl_str}. "
-                        "Consider using an API key for higher rate limits."
-                    )
-                else:
-                    logger.warning(f"ecosyste.ms upstream error for {purl_str}: HTTP {response.status_code}")
-                raise TransientSourceError(f"HTTP {response.status_code} from {self.name}")
-            else:
-                logger.warning(f"Failed to fetch ecosyste.ms metadata for {purl_str}: HTTP {response.status_code}")
+        if purl.type == "github" and isinstance(data, list):
+            # A pkg:github purl names a repository. ecosyste.ms also
+            # answers with any registry package published from it --
+            # typically a Go module proxy entry for a C++ library --
+            # whose licence and registry URL are not this component's.
+            # Only a GitHub Action is the repository itself.
+            data = [entry for entry in data if isinstance(entry, dict) and entry.get("ecosystem") == "actions"]
 
-            # Cache result
-            _cache[cache_key] = metadata
-            return metadata
+        metadata = None
+        # API returns an array, take first result
+        if isinstance(data, list) and len(data) > 0:
+            metadata = self._normalize_response(purl.type, data[0])
+        elif isinstance(data, dict):
+            metadata = self._normalize_response(purl.type, data)
+        else:
+            logger.debug(f"No package data found in ecosyste.ms for: {purl_str}")
 
-        except requests.exceptions.Timeout:
-            logger.warning(f"Timeout fetching ecosyste.ms metadata for {purl_str}")
-            raise TransientSourceError(f"Timeout from {self.name}") from None
-        except requests.exceptions.RequestException as e:
-            logger.warning(f"Error fetching ecosyste.ms metadata for {purl_str}: {e}")
-            raise TransientSourceError(f"RequestException from {self.name}") from None
-        except json.JSONDecodeError as e:
-            logger.warning(f"JSON decode error for ecosyste.ms {purl_str}: {e}")
-            _cache[cache_key] = None
-            return None
+        # Cache result
+        _cache[cache_key] = metadata
+        return metadata
 
     def _normalize_response(self, purl_type: str, data: Dict[str, Any]) -> Optional[NormalizedMetadata]:
         """
@@ -147,15 +142,7 @@ class EcosystemsSource:
             return None
 
         # Extract and normalize licenses
-        raw_licenses: List[str] = []
-        if data.get("normalized_licenses"):
-            raw_licenses = [lic for lic in data["normalized_licenses"] if lic]
-        elif data.get("licenses"):
-            # licenses might be a string
-            lic_str = str(data["licenses"]).strip()
-            if lic_str:
-                raw_licenses = [lic_str]
-        licenses, license_texts = normalize_license_list(raw_licenses)
+        licenses, license_texts = normalize_license_list(_raw_licenses(purl_type, data))
 
         # Extract maintainer info
         maintainer_name = None
@@ -192,10 +179,7 @@ class EcosystemsSource:
         if issue_tracker_url:
             field_sources["issue_tracker_url"] = self.name
 
-        # Normalize repository URL to consistent SPDX VCS format
         repository_url = data.get("repository_url")
-        if repository_url:
-            repository_url = normalize_vcs_url(repository_url)
 
         metadata = NormalizedMetadata(
             description=data.get("description"),

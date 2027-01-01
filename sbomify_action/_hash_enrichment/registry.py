@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+from ..enrichment import _is_valid_hex_hash
 from ..logging_config import logger
 from .models import PackageHash
 from .protocol import LockfileHashParser
@@ -66,7 +67,11 @@ class ParserRegistry:
 
         logger.debug(f"Using {parser.name} to parse {lock_file_name}")
         try:
-            hashes = parser.parse(lock_file_path)
+            parsed = parser.parse(lock_file_path)
+            # One value that is no hash would make the whole SBOM invalid.
+            hashes = [h for h in parsed if _is_valid_hex_hash(h.algorithm.value.lower(), h.value.lower())]
+            if len(hashes) < len(parsed):
+                logger.warning(f"{lock_file_name}: left out {len(parsed) - len(hashes)} checksum(s) that are no hash")
             logger.debug(f"Extracted {len(hashes)} hash(es) from {lock_file_name}")
             return hashes
         except Exception as e:
