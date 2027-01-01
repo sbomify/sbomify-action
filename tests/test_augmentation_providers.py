@@ -14,6 +14,7 @@ from sbomify_action._augmentation import (
     create_default_registry,
 )
 from sbomify_action._augmentation.providers import JsonConfigProvider, SbomifyApiProvider
+from sbomify_action.augmentation import augment_sbom_from_file
 
 
 class TestAugmentationMetadata:
@@ -332,6 +333,8 @@ class TestAugmentationMetadata:
                 {"name": "Acme", "contacts": [{"name": "Jane"}]},
             ),
             ("supplier", {"name": "Acme", "contacts": "Jane"}, {"name": "Acme", "contacts": []}),
+            ("supplier", {"name": 5, "url": "https://a.example"}, {"name": "5", "url": ["https://a.example"]}),
+            ("supplier", {"address": {"city": "Berlin"}}, {"address": {"city": "Berlin"}}),
             ("lifecycle_phase", 5, "5"),
             ("vcs_ref", 2026, "2026"),
         ],
@@ -355,6 +358,28 @@ class TestAugmentationMetadata:
         assert not getattr(metadata, key)
         assert metadata.end_of_life == "2028-12-31"
         assert f"json-config: left out what does not have the documented form in {key}" in caplog.text
+
+    @pytest.mark.parametrize("sbom", ["syft.cdx.json", "syft.spdx.json", "spdx3_conformant.json"])
+    @pytest.mark.parametrize("wrong", [{"a": 1}, [5]])
+    def test_what_cannot_be_read_inside_a_value_does_not_end_the_run(self, sbom, wrong, tmp_path, monkeypatch, caplog):
+        person = {"name": wrong, "email": wrong, "phone": wrong}
+        organization = {"name": "Acme", "url": wrong, "contacts": [person]}
+        license_data = {"name": "Acme EULA", "url": wrong, "text": wrong, "comment": wrong}
+        config = {
+            "supplier": organization,
+            "manufacturer": organization,
+            "authors": [person, {"name": "Jane", "email": []}],
+            "licenses": ["MIT", "", license_data, {"name": wrong}],
+        }
+        (tmp_path / "sbomify.json").write_text(json.dumps(config))
+        input_file = Path(__file__).parent / "test-data" / sbom
+        monkeypatch.chdir(tmp_path)
+
+        augment_sbom_from_file(str(input_file), "out.json", override_sbom_metadata=True)
+
+        assert "Acme EULA" in Path("out.json").read_text()
+        for key in ("supplier.url", "manufacturer.contacts.email", "authors.name", "licenses", "licenses.text"):
+            assert f"json-config: left out what does not have the documented form in {key}\n" in caplog.text
 
 
 class TestJsonConfigProvider:

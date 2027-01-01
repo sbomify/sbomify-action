@@ -5,25 +5,43 @@ from typing import Any, Dict, List, Optional
 
 from sbomify_action.logging_config import logger
 
+#: What is read of an organization, a person or a license.
+_PARTS = {"name", "email", "phone", "url", "contacts", "contact", "text", "comment", "spdx_id"}
+
 
 def _usable(key: str, value: Any, source: str | None) -> Any:
     """The value in the form augmentation reads it in. What has another one is left out, with a warning."""
     if not value:
-        return value
-    usable = None
+        return value if isinstance(value, str) else None
     name = key.rpartition(".")[2]
     if name in ("supplier", "manufacturer") and isinstance(value, dict):
-        return {k: _usable(f"{key}.{k}", v, source) if k in ("contacts", "contact") else v for k, v in value.items()}
+        return _usable_parts(key, value, source)
+    usable = None
+    # One that is not in a list is a list of one
+    entries = value if isinstance(value, list) else [value]
     if name in ("authors", "contacts", "contact", "licenses"):
-        # One that is not in a list is a list of one
-        entries = value if isinstance(value, list) else [value]
-        usable = [entry for entry in entries if isinstance(entry, (dict, str) if name == "licenses" else dict)]
-        if len(usable) == len(entries):
-            return usable
+        usable = [
+            _usable_parts(key, entry, source)
+            for entry in entries
+            if isinstance(entry, dict) or name == "licenses" and _is_text(entry)
+        ]
+    elif key in ("supplier.url", "manufacturer.url"):
+        usable = [entry for entry in entries if _is_text(entry)]
     elif name not in ("supplier", "manufacturer") and not isinstance(value, (dict, list)):
         return str(value)
-    logger.warning(f"Augmentation data from {source}: left out what does not have the documented form in {key}")
+    if usable is None or len(usable) < len(entries):
+        logger.warning(f"Augmentation data from {source}: left out what does not have the documented form in {key}")
     return usable
+
+
+def _is_text(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _usable_parts(key: str, value: Any, source: str | None) -> Any:
+    if not isinstance(value, dict):
+        return value
+    return {k: _usable(f"{key}.{k}", v, source) if k in _PARTS else v for k, v in value.items()}
 
 
 @dataclass
