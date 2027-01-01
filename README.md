@@ -254,7 +254,7 @@ In this repository:
 
 **Enrichment time.** The package registries are asked for an hour at most in one run, so that a slow one does not hold up a build. When the hour is over the SBOM is written with what was found, and a warning says how many packages were not looked up. Those may lack a supplier, which is one of the NTIA minimum elements, and a license, so set `SBOMIFY_ENRICHMENT_TIME_LIMIT` to more seconds if that happens. `0` asks no registry.
 
-**Private packages.** Enrichment asks public services about every package in the SBOM, by its name and version. Set `SBOMIFY_ENRICHMENT_EXCLUDE` to leave some out: a comma separated list, where each entry is a part of the package URL, such as `pkg:npm/@acme/` or `registry.acme.example`, and `*` stands for anything. These packages keep what the SBOM already says about them, and the log says how many there are.
+**Private packages.** Enrichment asks public services about every package in the SBOM, by its name and version. Set `SBOMIFY_ENRICHMENT_EXCLUDE` to leave some out: a comma separated list, where each entry is a part of the package URL, such as `pkg:npm/@acme/` or `registry.acme.example`. `*` stands for anything, and `-`, `_` and `.` are the same. These packages keep what the SBOM already says about them. The log says how many there are, and which entries match none.
 
 **Trivy** is currently not shipped, after [compromised releases in March 2026](https://sbomify.com/2026/03/26/trivy-compromise-hardening-sbomify-action/). The remaining generators cover every supported ecosystem.
 

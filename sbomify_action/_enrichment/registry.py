@@ -55,10 +55,25 @@ def clear_failures() -> None:
     _throttled.clear()
 
 
-def _is_excluded(purl: PackageURL) -> bool:
-    entries = re.split(r"[\s,]+", os.environ.get(EXCLUDE_ENV_VAR, "").lower())
-    text = unquote(purl.to_string()).lower()
-    return any(fnmatchcase(text, f"*{unquote(entry)}*") for entry in entries if entry)
+def _plain(text: str) -> str:
+    """The text as it is compared. A PURL writes a Python name with "-" for "_", and a Dart name the other way round."""
+    return re.sub("[-_.]+", "-", unquote(text).lower())
+
+
+def _excluded(purls: List[PackageURL]) -> set[int]:
+    """Which of the packages no service may be asked about."""
+    entries = filter(None, re.split(r"[\s,]+", os.environ.get(EXCLUDE_ENV_VAR, "")))
+    texts = [_plain(purl.to_string()) for purl in purls]
+    matches = {
+        entry: {i for i, text in enumerate(texts) if fnmatchcase(text, f"*{_plain(entry)}*")} for entry in entries
+    }
+    excluded = set().union(*matches.values())
+    if excluded:
+        logger.info(f"{len(excluded)} package(s) match {EXCLUDE_ENV_VAR} and are not looked up in any service")
+    # No warning: one setting can serve many projects, and a Yocto build enriches each package on its own
+    if unused := [entry for entry, matched in matches.items() if not matched]:
+        logger.info(f"No package here matches {', '.join(unused)} in {EXCLUDE_ENV_VAR}")
+    return excluded
 
 
 def _still_missing(result: Optional[NormalizedMetadata]) -> set[str]:
@@ -184,9 +199,7 @@ class SourceRegistry:
         """
         results: List[Optional[NormalizedMetadata]] = [None] * len(purls)
         late: set[int] = set()
-        excluded = {i for i, purl in enumerate(purls) if _is_excluded(purl)}
-        if excluded:
-            logger.info(f"{len(excluded)} package(s) match {EXCLUDE_ENV_VAR} and are not looked up in any service")
+        excluded = _excluded(purls)
 
         for source in sorted(self._sources, key=lambda s: s.priority):
             due = []

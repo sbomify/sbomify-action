@@ -168,6 +168,26 @@ def test_no_service_is_asked_about_an_excluded_package(monkeypatch, exclude, ask
     assert [bool(metadata) for metadata in found] == [False, False, True, False]
 
 
+@pytest.mark.parametrize(
+    "name, purl",
+    [
+        ("my_internal_pkg", "pkg:pypi/my_internal_pkg@1.0"),
+        ("pkg:pypi/My.Internal_Pkg@1.0", "pkg:pypi/my-internal-pkg@1.0"),
+        ("my__internal_*", "pkg:pypi/my-internal-pkg@1.0"),
+        ("acme-ui", "pkg:pub/acme_ui@1.0"),
+    ],
+)
+def test_a_package_is_excluded_however_its_name_is_written(monkeypatch, caplog, name, purl):
+    monkeypatch.setenv(EXCLUDE_ENV_VAR, f"{name}, acme-tpyo")
+    service = _Source("service", 1, NormalizedMetadata(description="a public package"))
+
+    with caplog.at_level("INFO"):
+        found = _registry(service).fetch_all([PackageURL.from_string(purl)], Mock())
+
+    assert found == [None] and not service.called
+    assert f"No package here matches acme-tpyo in {EXCLUDE_ENV_VAR}" in caplog.text
+
+
 def test_can_contribute_is_permissive_without_a_declaration():
     class Bare:
         name = "bare"
