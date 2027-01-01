@@ -111,7 +111,7 @@ class DependencyTrackConfig(DestinationConfig):
 
 
 def _report_redirect(response: requests.Response, **_kwargs: Any) -> None:
-    """Say where the API key goes. requests only holds back Authorization from another host."""
+    """Warn when DTRACK_API_URL is not the final address, and name the host to set."""
     if response.is_redirect:
         target = urlsplit(urljoin(response.url, response.headers["Location"]))
         logger.warning(
